@@ -76,6 +76,31 @@
     user-select: none; -webkit-user-select: none; }
   #vnc-fs-wheelbtns button:active { background: rgba(0, 0, 0, .62);
     border-color: rgba(255, 255, 255, .45); }
+  /* 全屏直触模式下的右上角小呼出钮(不挡画面、不误触桌面) */
+  #vnc-fs-menu { display: none; position: absolute;
+    right: calc(10px + env(safe-area-inset-right)); top: calc(10px + env(safe-area-inset-top));
+    z-index: 45; width: 38px; height: 38px; border-radius: 50%; padding: 0;
+    background: rgba(0, 0, 0, .42); color: rgba(232, 241, 250, .92);
+    border: 1px solid rgba(255, 255, 255, .24); font-size: 16px; line-height: 1;
+    touch-action: none; }
+  body.vnc-fs.fs-touch #vnc-fs-menu { display: block; }
+  /* 全屏放大倍率的快捷复位胶囊(仅在放大 >1.05x 时出现) */
+  #vnc-fs-zoom { display: none; position: absolute;
+    right: calc(56px + env(safe-area-inset-right)); top: calc(14px + env(safe-area-inset-top));
+    z-index: 45; padding: 5px 10px; border-radius: 999px;
+    background: rgba(0, 0, 0, .52); color: #e8f1fa;
+    border: 1px solid rgba(255, 255, 255, .26); font-size: 12px; line-height: 1;
+    font-variant-numeric: tabular-nums; touch-action: none; }
+  body.vnc-fs #vnc-fs-zoom.show { display: inline-flex; align-items: center; gap: 4px; }
+  /* 全屏直触点击波纹反馈 */
+  .fs-ripple { position: fixed; z-index: 10040; width: 28px; height: 28px;
+    margin: -14px 0 0 -14px; border-radius: 50%; pointer-events: none;
+    border: 2px solid var(--acc); background: rgba(255, 255, 255, .15);
+    animation: fs-ripple-out .38s ease-out forwards; }
+  .fs-ripple.right { border-color: var(--warn); }
+  @keyframes fs-ripple-out { 0% { transform: scale(.4); opacity: .95; } 100% { transform: scale(1.6); opacity: 0; } }
+  /* H.264 视频流画面元素 */
+  #screen .stream-media { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
 
   /* 连接维护 */
   #vnc-clients { font-size: 12px; color: var(--fg); font-variant-numeric: tabular-nums; }
@@ -110,10 +135,10 @@
   .padbtn.mini { flex: 1; padding: 9px 4px; font-size: 12px; color: var(--dim); }
   .padbtn:active { border-color: var(--acc); background: #1a2735; }
   .padbtn.on { background: var(--warn); color: #241a04; font-weight: 700; border-color: var(--warn); }
-  /* 代表鼠标的那个小圆圈: 颜色跟着主题色走(原来是写死的默认蓝) */
-  #pad-cursor { position: fixed; z-index: 65; width: 26px; height: 26px; margin: -13px 0 0 -13px;
+  /* 代表鼠标的那个小圆圈: 颜色跟着主题色走; 用 transform 走 GPU 合成层, 避免 120Hz 触摸移动触发重排 */
+  #pad-cursor { position: fixed; left: 0; top: 0; z-index: 65; width: 26px; height: 26px; margin: -13px 0 0 -13px;
     border: 2px solid var(--acc); border-radius: 50%; pointer-events: none;
-    box-shadow: 0 0 6px rgba(0,0,0,.6); }
+    box-shadow: 0 0 6px rgba(0,0,0,.6); will-change: transform; }
   #pad-cursor::after { content: ''; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px;
     margin: -2px 0 0 -2px; border-radius: 50%; background: var(--acc); }
   .setrow { display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -204,14 +229,14 @@
   <button id="vnc-input-alert-close" aria-label="关闭输入错误提示">×</button>
 </div>
 <div class="vnc-toolbar">
+  <button id="vnc-engine" class="on" title="默认 H.264 / WebRTC 极速流，点击可切换回 VNC 备用">H.264</button>
   <button id="vnc-kbbtn">键盘</button>
   <button id="vnc-keybtn">按键</button>
   <button id="vnc-padbtn" class="on">触控板</button>
   <button id="vnc-clipbtn">剪贴板</button>
-  <button id="vnc-saver" title="跨网络卡顿时降低图传数据量；再点恢复原画质">省流</button>
   <button id="vnc-shot" title="把当前远程画面保存为图片到手机">截图</button>
   <button id="vnc-setbtn">设置</button>
-  <button id="vnc-fs" title="全屏横屏观看(只展示画面和声音)">⛶ 全屏</button>
+  <button id="vnc-fs" title="全屏横屏观看与直触交互">⛶ 全屏</button>
 </div>
 <div id="keybar" class="hide">
   <button class="kb mod" data-mod="ctrl">Ctrl</button>
@@ -260,9 +285,13 @@
        noVNC 完全收不到事件, 所以画面就真的只是"看", 不会误触远程桌面。
        #vnc-fs-ui 是控件(退出/声音/信息), 默认隐藏, 点屏幕才淡入。 -->
   <div id="vnc-fs-tap" class="hide"></div>
+  <button id="vnc-fs-zoom" title="点击复位 1x 缩放" aria-label="复位缩放">1.0× ↺</button>
+  <button id="vnc-fs-menu" title="显示全屏控制栏" aria-label="显示全屏控制栏">☰</button>
   <div id="vnc-fs-ui" class="hide">
     <button id="vnc-fs-exit" title="退出全屏">‹</button>
     <span id="vnc-fs-info"></span>
+    <button id="vnc-fs-touch" title="切换全屏只看 / 触屏直控(单指点击拖拽、长按右键、双指滚动缩放)">触控</button>
+    <button id="vnc-fs-kb" title="在全屏中呼出软键盘">键盘</button>
     <button id="vnc-fs-audio" title="声音">🔕</button>
     <button id="vnc-fs-wheel" title="在画面右侧显示滚轮按钮(翻文档用)">滚轮</button>
   </div>
@@ -283,21 +312,16 @@
   <div id="set-panel" style="display:none;position:absolute;right:8px;top:8px;width:302px;
        max-height:calc(100% - 16px);overflow-y:auto;
        background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;z-index:70">
-    <div class="setrow"><span>远程桌面连接数</span>
-      <b id="vnc-clients">查询中…</b>
-    </div>
-    <p class="setnote" id="vnc-clients-note">x11vnc 是共享模式，连它的客户端越多，
-      画面越卡、越容易反复重连。正常只有你自己 1 个。</p>
-    <div class="setrow"><span>连接维护</span>
-      <button id="vnc-reset" class="cbtn">清理并重启</button>
-    </div>
-    <p class="setnote">清掉所有遗留连接并重启控制台。手机锁屏/切网留下的半死连接
-      要等 90 秒才自动消失，这期间会拖慢画面 —— 点一下立刻清干净，只留你自己。</p>
-    <div class="setrow"><span>画质</span>
-      <div class="seg q">
-        <button data-q="3">低</button><button data-q="6">中</button><button data-q="9">高</button>
+    <div class="setrow"><span>画质档位</span>
+      <div class="seg sp" id="set-stream-preset">
+        <button data-sp="cellular">4G省流</button>
+        <button data-sp="smooth">流畅</button>
+        <button data-sp="hd">高清</button>
+        <button data-sp="ultra">极速60</button>
+        <button data-sp="native">原画</button>
       </div>
     </div>
+    <p class="setnote" id="stream-info-note">极速流使用本机核显 VAAPI 硬件编码 H.264，画质更锐利、帧率可达 30~60fps，弱网自动逐级降档，支持全屏直接触控交互。</p>
     <div class="setrow"><span>声音去向</span>
       <div class="seg ao">
         <button data-ao="pc">电脑输出</button><button data-ao="silent">模拟输出</button>
@@ -368,14 +392,11 @@
       <input type="checkbox" id="set-bgkeep"></label>
     <p class="setnote">关掉(默认)时切后台 4 秒会主动断开, 免得在 x11vnc 侧留下半死连接
       拖慢画面; 打开则保持连接, 但来回切会更费电、也可能残留僵尸客户端。</p>
+    <label class="setrow"><span>点输入框自动唤出键盘</span>
+      <input type="checkbox" id="set-smartkb"></label>
+    <p class="setnote">开启时：点一次聚焦输入框，停顿约 0.5 秒再点同一处自动弹出手机键盘，再点一次收回；关闭后只通过工具栏或全屏菜单的「键盘」按钮开关。</p>
     <label class="setrow"><span>触控板提示文字</span>
       <input type="checkbox" id="set-hints"></label>
-    <label class="setrow"><span>右上角显示延迟</span>
-      <input type="checkbox" id="set-ping"></label>
-    <label class="setrow"><span>边缘助弹</span>
-      <input type="checkbox" id="set-edge"></label>
-    <p class="setnote">贴边已经能直接触到屏幕最边缘, 一般不用开这个; 万一换到会夹客户端
-      坐标的 x11vnc 版本, 再打开它由服务端用 xdotool 钉住。</p>
     <label class="setrow"><span>Dock 贴到底边就弹出(推荐开)</span>
       <input type="checkbox" id="set-dock"></label>
     <div class="setrow"><span>Dock 弹出延迟</span>
@@ -392,6 +413,9 @@
     <p class="setnote">Ubuntu 默认要求"把指针顶住屏幕边缘"才弹 Dock, 但远程注入的指针
       触发不了那个压力判定, 会让 Dock 彻底不弹。勾选即关闭该要求, 改用"贴到边缘就弹"
       的驻留判定。画质/触控板/滚动只存在本机。</p>
+    <div class="setrow"><span>服务维护</span>
+      <button id="vnc-reset" class="cbtn">重启控制台</button>
+    </div>
     <div style="display:flex;justify-content:flex-end;margin-top:8px">
       <button id="set-close" style="padding:6px 16px;border-radius:8px;border:1px solid var(--line);
         background:var(--card2);color:var(--dim);font-size:12px">关闭</button>

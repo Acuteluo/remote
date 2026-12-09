@@ -22,6 +22,10 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
+import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=2';
+import { WebRTCClient } from '/static/webrtc.js?v=2';
+import { attachHardwareKeyboard } from '/static/hw_keyboard.js?v=2';
+import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
 
 const $ = (id) => document.getElementById(id);
 const statusEl = $('vnc-status');
@@ -49,7 +53,11 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    speed: 1,          // 触控板指针速度档位
                    keepAwake: true,   // 手机端屏幕常亮
                    bgKeep: false,     // 切后台时保持连接
-                   fsWheel: false };  // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
+                   fsWheel: false,    // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
+                   engine: 'stream',  // 默认硬件加速 H.264 极速流(不支持时自动回退 VNC)
+                   streamPreset: 'ultra', // 默认极速60; 4G/5G 弱网由服务端自动逐级降档保流畅
+                   fsTouch: false,    // 全屏直接触控交互模式(false=只看, true=触屏直控)
+                   smartKb: true };   // 点同一位置二次轻点自动唤出/收回软键盘(默认开)
 const S = Object.assign({}, DEFAULTS,
   JSON.parse(localStorage.getItem('meow_vnc') || '{}'));
 // 兼容旧版本存的 natural(语义与 scrollDir 相反)
@@ -59,10 +67,17 @@ if (S.scrollDir === undefined && typeof S.natural === 'boolean') {
 delete S.natural;
 const saveS = () => localStorage.setItem('meow_vnc', JSON.stringify(S));
 
-const QUALITY_MAP = { 3: 5, 6: 2, 9: 1 };   // qualityLevel -> compressionLevel
+const QUALITY_MAP = { 1: 4, 3: 3, 6: 2, 9: 1 };   // qualityLevel -> compressionLevel(省流靠降 JPEG 质量, 避免高 zlib 拖慢 x11vnc CPU)
 
 // ================= 连接管理(自动重连) =================
 let rfb = null;
+let streamCli = null;
+let streamMode = false;
+let webrtcReady = false;
+let streamMeta = null;
+let streamCapLabel = '';
+let streamLastBtnMask = 0;
+let remoteTextCursor = false;
 let connected = false;
 let wantConnected = true;
 let reconnectDelay = 1000;
@@ -72,6 +87,7 @@ let everConnected = false; // 连上过一次之后, 重连过程就不再弹中
 let reconnectTimer = 0;
 let hideTimer = 0;
 let autoSaver = false;
+let autoSaverLevel = 0;    // 0=关闭, 1=轻度省流(q=3), 2=重度省流(q=1, 应对高延迟/DERP拥堵)
 let slowSamples = 0, fastSamples = 0;
 let viewerId = '', streamRtt = null;
 // 进远程桌面的加载进度: 页面 -> 建立连接 -> 首帧画面(见 loadtip.js)
@@ -89,7 +105,7 @@ let networkError = '';
 //
 // 注意这和 noVNC 自己的协议无关: noVNC 只吃二进制 RFB 字节流, 文本帧会把协议
 // 顶乱 —— 所以下面 CountingWS 里那层监听会把它拦掉(stopImmediatePropagation)。
-let clockOff = 0, clockOk = false, frameSentAt = 0, frameArrivedAt = 0;
+let clockOff = 0, clockOk = false, frameSentAt = 0, frameArrivedAt = 0, streamBufMs = 0;
 let curFrameAge = null;      // 最近一帧**到达时**的"年龄"(ms)
 
 // 延时显示(约定): **<1s 用整数毫秒**(3ms / 999ms), **>=1s 用秒**
@@ -123,7 +139,7 @@ async function syncClock() {
   if (best) { clockOff = best.off; clockOk = true; }
 }
 syncClock();
-setInterval(syncClock, 30000);      // 手机网络会变, 定期重新对一次
+setInterval(() => { if (!document.hidden) syncClock(); }, 30000);      // 手机网络会变, 定期重新对一次(后台暂停)
 
 let wsRxBytes = 0;          // 收到的总字节(累加)
 let fbFrames = 0;           // FramebufferUpdate 次数(累加)
@@ -132,9 +148,19 @@ let rateAt = 0, rateBytes0 = 0, rateFrames0 = 0;
 function connect() {
   clearTimeout(reconnectTimer);
   resetDragLock(true);
+  if (streamCli) { try { streamCli.disconnect(); } catch (e) {} streamCli = null; }
   if (rfb) { try { rfb.disconnect(); } catch (e) {} rfb = null; }
+  streamMode = false;
+  streamMeta = null;
+  streamCapLabel = '';
+  streamLastBtnMask = 0;
+  remoteTextCursor = false;
   connected = false;
   networkError = '';
+  if ((S.engine === 'stream' || S.engine === 'webrtc') && (webrtcReady || StreamClient.supported())) {
+    connectStream();
+    return;
+  }
   if (!everConnected) {
     // 首次连接才在中央提示; 重连时不弹 —— 否则每次抖动都会闪一下中央文字
     overlay.style.display = 'flex';
@@ -224,7 +250,7 @@ function connect() {
     if (window.LoadTip) LoadTip.step('建立连接');
     connected = true;
     // 先按真实鼠标位置摆好 ○; 拿不到再退回居中(virtInit)
-    virtInitFromServer().then((ok) => { if (!ok) virtInit(); });
+    virtInitFromServer().then((ok) => { if (!ok && !virt.ok) virtInit(); });
     openTimeChannel();
     connectedAt = Date.now();
     everConnected = true;
@@ -233,7 +259,6 @@ function connect() {
     $('vnc-reconnect').style.display = 'none';
     setStatus('已连接');
     if ($('vnc-input-alert').dataset.kind === 'network') clearInputAlert();
-    virtInit();
     $('pad-cursor').style.display = 'block';
     startPing();                       // 右上角实时延迟
   });
@@ -261,6 +286,7 @@ function connect() {
       setStatus('未连接');
     }, 5000);
     $('pad-cursor').style.display = 'none';
+    closeTimeChannel();
     releaseOverlay();
     stopPing();
     renderPing(null);
@@ -274,6 +300,131 @@ function connect() {
   });
 }
 
+function connectStream() {
+  streamMode = true;
+  if (!everConnected) {
+    overlay.style.display = 'flex';
+    overlayMsg.className = '';
+    overlayMsg.textContent = '正在启动 H.264 极速视频流…';
+  } else {
+    overlay.style.display = 'none';
+  }
+  $('vnc-reconnect').style.display = 'none';
+  setStatus(everConnected ? '重连中…' : '启动极速流…');
+  releaseOverlay();
+
+  viewerId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  streamRtt = null;
+  closeTimeChannel();
+
+  // 仅当用户显式切到 webrtc 模式且网关就绪时走 go2rtc WebRTC;
+  // 默认 stream 模式直连本机 /ws/stream (无 RTSP 中转、无冷启动等待、延迟最低)。
+  const useWebrtc = (S.engine === 'webrtc') && webrtcReady && WebRTCClient.supported();
+  const ClientCtor = useWebrtc ? WebRTCClient : StreamClient;
+  const cli = new ClientCtor($('screen'), {
+    onConnect(meta, cap) {
+      if (streamCli !== cli) return;
+      const firstConnect = !connected;
+      streamMeta = meta;
+      streamCapLabel = (cap && cap.label ? cap.label : '')
+        + (!useWebrtc && meta && meta.encoder === 'h264_vaapi' ? ' · VAAPI' : '');
+      if (window.LoadTip) LoadTip.step('建立连接');
+      connected = true;
+      if (firstConnect) {
+        connectedAt = Date.now();
+        everConnected = true;
+        clearTimeout(discoTimer);
+        overlay.style.display = 'none';
+        $('vnc-reconnect').style.display = 'none';
+        setStatus('已连接');
+        if ($('vnc-input-alert').dataset.kind === 'network') clearInputAlert();
+        invalidateRect();
+        virtInitFromServer().then((ok) => { if (!ok && !virt.ok) virtInit(); });
+        $('pad-cursor').style.display = 'block';
+        startPing();
+      }
+      syncEngineUI();
+      renderFsInfo();
+    },
+    onCursor(isText) {
+      if (streamCli !== cli) return;
+      remoteTextCursor = !!isText;
+    },
+    onFrame(tsMs, bytes, bufMs = 0) {
+      if (streamCli !== cli) return;
+      fbFrames++;
+      wsRxBytes += bytes;
+      frameSentAt = tsMs || 0;
+      frameArrivedAt = Date.now();
+      streamBufMs = typeof bufMs === 'number' && isFinite(bufMs) ? Math.max(0, bufMs) : 0;
+      if (window.LoadTip) LoadTip.step('首帧画面');
+    },
+    onError(msg) {
+      if (streamCli !== cli) return;
+      if (useWebrtc) {
+        // WebRTC UDP 建连失败时自动回退到本机 H.264 WS 极速流, 不中断体验
+        S.engine = 'stream';
+        saveS();
+        showPadToast('WebRTC 不可用，已自动切回 H.264 极速流');
+        connectStream();
+        return;
+      }
+      networkError = msg || '极速视频流异常';
+      showInputAlert(networkError + '（可切回 VNC）', 'network');
+    },
+    onDisconnect(detail) {
+      if (streamCli !== cli) return;
+      connected = false;
+      resetDragLock(false);
+      releaseHold();
+      clearTimeout(discoTimer);
+      const why = detail && detail.clean === false ? '异常断开' : '连接关闭';
+      setStatus(`重连中…(${why})`);
+      discoTimer = setTimeout(() => {
+        if (connected) return;
+        overlay.style.display = 'flex';
+        overlayMsg.className = detail && detail.clean ? '' : 'err';
+        overlayMsg.textContent = networkError || '极速视频流中断，正在自动重连…';
+        $('vnc-reconnect').style.display = 'inline-block';
+        setStatus('未连接');
+      }, 5000);
+      $('pad-cursor').style.display = 'none';
+      stopPing();
+      renderPing(null);
+      if (wantConnected && !document.hidden) scheduleReconnect();
+    },
+  });
+
+  streamCli = cli;
+  // 轻量 RFB 兼容垫片: 复用键盘快捷键、组合键、Alt+Tab 长按与生命周期管理
+  rfb = {
+    _rfbConnectionState: 'connected',
+    _viewOnly: false,
+    sendKey(ks, code, down) { if (streamCli === cli) cli.sendKey(ks, down); },
+    sendCtrlAltDel() {
+      if (streamCli !== cli) return;
+      cli.sendKey(0xffe3, true); cli.sendKey(0xffe9, true); cli.sendKey(0xffff, true);
+      cli.sendKey(0xffff, false); cli.sendKey(0xffe9, false); cli.sendKey(0xffe3, false);
+    },
+    disconnect() { cli.disconnect(); },
+  };
+  if (useWebrtc) {
+    cli.connect(viewerId);
+    // 若 5 秒内 UDP 未连通(如防火墙拦截 8555), 自动回退到 H.264 WS 极速流, 绝不卡死
+    setTimeout(() => {
+      if (streamCli === cli && !connected && !cli.closed) {
+        S.engine = 'stream';
+        saveS();
+        showPadToast('WebRTC UDP 超时，已自动切回 H.264 极速流');
+        connectStream();
+      }
+    }, 5000);
+  } else {
+    cli.connect(viewerId, S.streamPreset || 'ultra');
+  }
+  syncEngineUI();
+}
+
 function scheduleReconnect() {
   clearTimeout(reconnectTimer);
   if (navigator.onLine === false) { setStatus('网络已断开，等待恢复…'); return; }
@@ -282,10 +433,12 @@ function scheduleReconnect() {
   // —— 手机看到的就是隔 1 秒闪一次重连, 桌面也被这些连接拖得更卡。
   if (connectedAt && Date.now() - connectedAt > 5000) reconnectDelay = 1000;
   connectedAt = 0;
-  const d = reconnectDelay;
-  reconnectDelay = Math.min(Math.round(reconnectDelay * 1.8), 15000);
+  const base = reconnectDelay;
+  // 加 ±15% 抖动, 避免多端同时断网恢复时一齐重连撞车
+  const d = Math.max(500, Math.round(base * (0.85 + Math.random() * 0.3)));
+  reconnectDelay = Math.min(Math.round(base * 1.8), 15000);
   overlayMsg.className = '';
-  overlayMsg.textContent = `连接断开, ${Math.round(d / 1000)} 秒后自动重连…`;
+  overlayMsg.textContent = `连接断开, ${Math.max(1, Math.round(d / 1000))} 秒后自动重连…`;
   reconnectTimer = setTimeout(connect, d);
 }
 
@@ -312,6 +465,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => {
   wantConnected = false;
   clearTimeout(reconnectTimer);
+  closeTimeChannel();
   if (rfb) { try { rfb.disconnect(); } catch (e) {} }
 });
 window.addEventListener('offline', () => {
@@ -356,6 +510,13 @@ function renderFsInfo() {
   const el = $('vnc-fs-info');
   if (!el) return;
   const parts = [];
+  if (streamMode) {
+    const pNames = { cellular: '4G省流', smooth: '流畅', hd: '高清', ultra: '极速60', native: '原画' };
+    const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
+    const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
+    parts.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
+      + (pLabel ? '·' + pLabel + autoTag : ''));
+  }
   if (connected) parts.push(lastFps.toFixed(0) + 'fps');
   if (connected) parts.push('画面 ' + fmtLag(curFrameAge) + ' 前');
   if (lastKbs) {
@@ -372,27 +533,40 @@ function renderFsInfo() {
 // 以前显示的是 WebSocket 心跳往返 —— 那量的是控制帧 RTT, 不是画面有多旧
 // (心跳很快但画面卡住的情况完全存在), 两回事。
 // 帧率 0 不上色: 桌面静止时 x11vnc 本来就不发帧, 那不是故障。
+let lastRateText = '', lastRateCls = '', lastRateTitle = '';
 function paintRate() {
+  if (document.hidden) return;
   const el = $('vnc-rate');
   if (!el) return;
   // 帧龄 = 这一帧**到达时**有多旧(不含 noVNC 解码/绘制那几毫秒)。
   // 屏幕静止时没有新帧, 数字就停在上一次的值 —— 那正是"你看到的画面有多旧"。
   // 夹到 0 以上: 同采集模块 —— 画面延时和时钟对齐误差(±RTT/2)是同一个量级,
   // 直接相减经常是负数。负数表示"低于测量分辨率", 不是没数据。
-  curFrameAge = (clockOk && frameSentAt && frameArrivedAt)
-    ? Math.max(0, frameArrivedAt + clockOff - frameSentAt) : null;
-  if (!connected) {
-    el.textContent = '画面 --';
-    el.className = 'ping bad';
-    return;
+  // 真实画面延时 = 网络传输帧龄 + 本地视频播放缓冲(MSE/WebRTC 抖动缓冲), 绝不虚报 0ms
+  if (streamMode && !frameSentAt && frameArrivedAt) {
+    curFrameAge = Math.max(0, streamBufMs);
+  } else {
+    const netAge = (clockOk && frameSentAt && frameArrivedAt)
+      ? Math.max(0, frameArrivedAt + clockOff - frameSentAt) : null;
+    curFrameAge = netAge == null ? null : netAge + (streamMode ? streamBufMs : 0);
   }
-  el.textContent = `${lastFps.toFixed(0)}fps · ${fmtLag(curFrameAge)} 前`;
-  el.title = `本地帧率 ${lastFps.toFixed(1)} fps(每秒真正收到的画面帧数)`
-    + `，码率 ${lastKbs >= 1024 ? (lastKbs / 1024).toFixed(2) + ' MB/s'
-                               : lastKbs.toFixed(0) + ' KB/s'}\n`
-    + `画面延时 ${fmtLag(curFrameAge)}：从服务端收到 x11vnc 的画面数据, 算到你这边`
-    + '显示出来。\n桌面静止时不会有新帧, 这个数就停在上一次的值。';
-  el.className = 'ping ' + lvLagVnc(curFrameAge);
+  let text, cls, title;
+  if (!connected) {
+    text = '画面 --';
+    cls = 'ping bad';
+    title = '';
+  } else {
+    text = `${lastFps.toFixed(0)}fps · ${fmtLag(curFrameAge)} 前`;
+    cls = 'ping ' + lvLagVnc(curFrameAge);
+    title = `本地帧率 ${lastFps.toFixed(1)} fps(每秒真正收到的画面帧数)`
+      + `，码率 ${lastKbs >= 1024 ? (lastKbs / 1024).toFixed(2) + ' MB/s'
+                                 : lastKbs.toFixed(0) + ' KB/s'}\n`
+      + `画面延时 ${fmtLag(curFrameAge)}：从服务端收到 x11vnc 的画面数据, 算到你这边`
+      + '显示出来。\n桌面静止时不会有新帧, 这个数就停在上一次的值。';
+  }
+  if (text !== lastRateText) { el.textContent = text; lastRateText = text; }
+  if (cls !== lastRateCls) { el.className = cls; lastRateCls = cls; }
+  if (title && title !== lastRateTitle) { el.title = title; lastRateTitle = title; }
 }
 
 // 画面时间戳的旁路通道。
@@ -403,15 +577,16 @@ function openTimeChannel() {
   closeTimeChannel();
   try {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    timeWs = new WebSocket(`${proto}://${location.host}/ws/vnc-time?viewer=${encodeURIComponent(viewerId)}`);
-    timeWs.onmessage = (ev) => {
+    const w = new WebSocket(`${proto}://${location.host}/ws/vnc-time?viewer=${encodeURIComponent(viewerId)}`);
+    timeWs = w;
+    w.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return;
       try {
         const j = JSON.parse(ev.data);
         if (j.t === 'f') frameSentAt = j.s || 0;
       } catch (e) { /* 忽略 */ }
     };
-    timeWs.onclose = () => { if (timeWs === this) timeWs = null; };
+    w.onclose = () => { if (timeWs === w) timeWs = null; };
   } catch (e) { timeWs = null; }
 }
 function closeTimeChannel() {
@@ -910,10 +1085,12 @@ function setKb(open) {
 }
 $('vnc-kbbtn').addEventListener('click', () => setKb(!kbOpen));
 // 按钮会阻止自然失焦，因此触控板、滚轮和画面操作要显式收起软键盘。
+const smartKb = createSmartKeyboardToggle();
 function dismissKbForInteraction(e) {
   if (!kbOpen) return;
   const target = e.target;
-  if (target === kb || target?.closest?.('#vnc-kbbtn, #keybar')) return;
+  // 画面直触和全屏直触由 smartKb 自行决定"再点一次收回键盘", 不在 pointerdown 抢先关闭
+  if (target === kb || target?.closest?.('#vnc-kbbtn, #keybar, #vnc-fs-kb, #vnc-fs-tap, #screen')) return;
   setKb(false);
 }
 document.addEventListener('pointerdown', dismissKbForInteraction, { capture: true });
@@ -933,6 +1110,18 @@ kb.addEventListener('blur', () => {
   }
   kb.value = '';
   kbLast = '';
+});
+
+// 蓝牙 / 物理外接键盘自动识别: 无需点「键盘」按钮(不弹出手机软键盘), 直接敲键即达远端
+attachHardwareKeyboard({
+  isConnected: () => canSend(),
+  isBlocked: () => {
+    const cp = $('clip-panel'), sp = $('set-panel');
+    return (cp && cp.style.display !== 'none') || (sp && sp.style.display !== 'none');
+  },
+  sendKey: (ks, code, down) => { if (canSend()) rfb.sendKey(ks, code, down); },
+  sendText: (text) => sendText(text),
+  onDetected: () => showPadToast('已自动识别外接/蓝牙键盘，可直接输入'),
 });
 
 // 快捷键条显示/隐藏
@@ -991,6 +1180,11 @@ function scheduleScreenFit() {
 function canvasRect() {
   const now = performance.now();
   if (cRect && now - cRectAt < 400) return cRect;
+  if (streamMode && streamCli) {
+    cRect = streamCli.getMediaRect();
+    cRectAt = now;
+    return cRect;
+  }
   const c = canvasEl();
   if (!c) return null;
   cRect = c.getBoundingClientRect();
@@ -999,6 +1193,7 @@ function canvasRect() {
 }
 
 function ready() {
+  if (streamMode) return !!(streamCli && connected);
   return rfb && connected && rfb._sock && rfb._display &&
          rfb._rfbConnectionState === 'connected';
 }
@@ -1039,8 +1234,38 @@ function toFb() {
   return { x, y };
 }
 
+function virtToNorm() {
+  const r = canvasRect();
+  if (!r || !r.width || !r.height) return null;
+  let fx = Math.max(0, Math.min(1, (virt.x - r.left) / r.width));
+  let fy = Math.max(0, Math.min(1, (virt.y - r.top) / r.height));
+  if (virt.y < r.bottom - EDGE_EXIT) edgeLatch &= ~1;
+  else if (virt.y >= r.bottom - EDGE_ENTER) edgeLatch |= 1;
+  if (edgeLatch & 1) fy = 1;
+  return { fx, fy };
+}
+
 function sendPointer(m) {
   if (!ready()) return;
+  if (streamMode && streamCli) {
+    const n = virtToNorm();
+    if (!n) return;
+    lastFbPointer = n;
+    const prev = streamLastBtnMask;
+    const cur = m & 0x7;
+    streamLastBtnMask = cur;
+    if (cur !== prev) {
+      // 同步变化的左/中/右键状态 (X11: 1=左, 2=中, 3=右)
+      for (const [bit, xbtn] of [[BTN_LEFT, 1], [0x2, 2], [BTN_RIGHT, 3]]) {
+        if ((cur & bit) !== (prev & bit)) {
+          streamCli.sendButton(xbtn, !!(cur & bit), n.fx, n.fy);
+        }
+      }
+    } else {
+      streamCli.sendMove(n.fx, n.fy);
+    }
+    return;
+  }
   const p = toFb();
   if (!p) return;
   lastFbPointer = p;
@@ -1065,6 +1290,13 @@ function click(b) {
 
 function wheelStep(dirY, dirX) {
   if (!ready()) return;
+  if (typeof streamMode !== 'undefined' && streamMode && streamCli) {
+    const pos = fsOn() ? lastFbPointer : virtToNorm();
+    const fx = pos && pos.fx != null ? pos.fx : null;
+    const fy = pos && pos.fy != null ? pos.fy : null;
+    streamCli.sendWheel(dirX || 0, dirY || 0, fx, fy);
+    return;
+  }
   let bit = 0;
   if (dirY < 0) bit = WHEEL_UP; else if (dirY > 0) bit = WHEEL_DOWN;
   else if (dirX < 0) bit = WHEEL_LEFT; else if (dirX > 0) bit = WHEEL_RIGHT;
@@ -1185,6 +1417,34 @@ function syncVirtFromEvent(e) {
   const el = $('screen');
   if (el) el.addEventListener(t, syncVirtFromEvent, { passive: true });
 });
+// 普通视图直接点击画面: 第 1 次点聚焦输入框, 第 2 次再点同一位置自动唤出软键盘, 第 3 次收回
+(() => {
+  const el = $('screen');
+  if (!el) return;
+  let tapDown = null;
+  el.addEventListener('pointerdown', (e) => {
+    if (fsOn() || streamMode) return;
+    tapDown = { x: e.clientX, y: e.clientY, t0: Date.now(), wasKb: kbOpen };
+  }, { passive: true });
+  el.addEventListener('pointerup', (e) => {
+    if (!tapDown || fsOn() || streamMode) { tapDown = null; return; }
+    const d = Math.hypot(e.clientX - tapDown.x, e.clientY - tapDown.y);
+    const dt = Date.now() - tapDown.t0;
+    const wasKb = tapDown.wasKb;
+    tapDown = null;
+    if (d < 12 && dt < 450) {
+      if (S.smartKb !== false) {
+        const act = smartKb.onTap(e.clientX, e.clientY, Date.now(), wasKb, remoteTextCursor);
+        if (act === 'open') setKb(true);
+        else if (act === 'close') setKb(false);
+      } else if (wasKb) {
+        setKb(false);
+      }
+    } else {
+      smartKb.reset();
+    }
+  }, { passive: true });
+})();
 
 function virtClamp() {
   const r = canvasRect();
@@ -1197,8 +1457,9 @@ function placeCursor() {
   if (!virt.ok) return;
   const r = canvasRect();
   if (!r) return;
-  padCursor.style.left = Math.min(r.right, Math.max(r.left, virt.x)) + 'px';
-  padCursor.style.top = Math.min(r.bottom, Math.max(r.top, virt.y)) + 'px';
+  const cx = Math.min(r.right, Math.max(r.left, virt.x));
+  const cy = Math.min(r.bottom, Math.max(r.top, virt.y));
+  padCursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
 }
 
 window.addEventListener('resize', () => {
@@ -1679,37 +1940,51 @@ function onRemoteClipboard(text) {
 }
 
 // ================= 设置面板 =================
+let activeStreamPreset = '';
 function applyQuality() {
+  if (typeof streamMode !== 'undefined' && streamMode && streamCli) {
+    // 手动点「省流」直接锁 4G省流; 自动弱网时交给服务端 GCC 阶梯升降档(也可在严重拥堵时提示)
+    const want = S.dataSaver ? 'cellular'
+      : autoSaverLevel >= 2 ? 'cellular'
+      : autoSaverLevel === 1 ? 'smooth'
+      : (S.streamPreset || 'ultra');
+    if (want !== activeStreamPreset) {
+      activeStreamPreset = want;
+      streamCli.setPreset(want);
+    }
+    return;
+  }
   if (!rfb) return;
-  const q = S.dataSaver || autoSaver ? 3 : S.quality;
+  let q = S.quality;
+  if (S.dataSaver) q = Math.min(q, 3);
+  if (autoSaverLevel >= 2) q = Math.min(q, 1);
+  else if (autoSaverLevel === 1 || autoSaver) q = Math.min(q, 3);
   rfb.qualityLevel = q;
   rfb.compressionLevel = QUALITY_MAP[q] ?? 2;
 }
 function applySaverUI() {
-  const enabled = S.dataSaver || autoSaver;
-  $('vnc-saver').classList.toggle('on', enabled);
-  $('vnc-saver').setAttribute('aria-pressed', enabled ? 'true' : 'false');
-  $('vnc-saver').textContent = autoSaver && !S.dataSaver ? '自动省流' : '省流';
-  $('vnc-saver').title = autoSaver ? '高延迟自动降低画质；网络恢复后还原' : '手动降低画质和传输量';
-  document.querySelectorAll('#set-panel .seg.q button').forEach((b) => {
-    b.title = enabled ? '省流中实际画质为低档；此处保留网络恢复后的画质选择' : '';
-  });
+  // 旧「省流」按钮已移除; 4G/5G 弱网改由 5 档画质预设 + 服务端自动阶梯升降档统一接管
 }
 function updateAutoSaver(ms) {
-  slowSamples = ms >= 450 ? slowSamples + 1 : 0;
-  fastSamples = ms <= 200 ? fastSamples + 1 : 0;
-  const next = slowSamples >= 2 ? true : fastSamples >= 4 ? false : autoSaver;
-  if (next === autoSaver) return;
+  // 仅保留供备用 VNC 模式自动降质与 network_error_check 兼容
+  if (typeof streamMode !== 'undefined' && streamMode) return;
+  const age = (lastFps > 0 && typeof curFrameAge === 'number') ? curFrameAge : 0;
+  const metric = Math.max(ms, age);
+  slowSamples = metric >= 400 ? slowSamples + 1 : 0;
+  fastSamples = metric <= 220 ? fastSamples + 1 : 0;
+  let nextLevel = autoSaverLevel;
+  if (metric >= 900) nextLevel = 2;
+  else if (slowSamples >= 2) nextLevel = Math.max(nextLevel, 1);
+  else if (fastSamples >= 3 && nextLevel > 0) {
+    nextLevel -= 1;
+    fastSamples = 0;
+  }
+  const next = nextLevel > 0;
+  if (nextLevel === autoSaverLevel && next === autoSaver) return;
+  autoSaverLevel = nextLevel;
   autoSaver = next;
   applyQuality();
-  applySaverUI();
 }
-$('vnc-saver').addEventListener('click', () => {
-  S.dataSaver = !S.dataSaver;
-  saveS();
-  applyQuality();
-  applySaverUI();
-});
 function applyPadH() {
   $('pad-area').style.height = S.padH + 'px';
   $('set-padh-v').textContent = S.padH + 'px';
@@ -1734,17 +2009,87 @@ applyPadH();
 applyHints();
 applyScrollUI();
 applyKeybar();
-applySaverUI();
 $('set-padh').value = S.padH;
 $('set-hints').checked = S.hints;
-$('set-ping').checked = S.showPing;
-$('set-edge').checked = S.edgeNudge;
+$('set-smartkb').checked = S.smartKb !== false;
 $('set-awake').checked = S.keepAwake;
 $('set-bgkeep').checked = S.bgKeep;
 applyTypeUI();
-document.querySelectorAll('#set-panel .seg.q button').forEach((b) => {
-  b.classList.toggle('on', Number(b.dataset.q) === S.quality);
+
+// ---- 极速视频流(H.264)引擎切换与画质预设 ----
+function syncEngineUI() {
+  const btn = $('vnc-engine');
+  if (btn) {
+    const isRtc = S.engine === 'webrtc' && webrtcReady && WebRTCClient.supported();
+    const isStream = !isRtc && S.engine === 'stream' && StreamClient.supported();
+    btn.classList.toggle('on', isStream || isRtc);
+    btn.textContent = isRtc ? 'WebRTC' : isStream ? 'H.264' : 'VNC';
+    btn.title = isRtc
+      ? '当前: WebRTC UDP，点击切换引擎'
+      : isStream
+        ? `当前: H.264 极速流 (${streamCapLabel || '硬件解码'})，点击切换引擎`
+        : '当前: VNC 备用模式，点击切换回 H.264 极速流';
+  }
+  document.querySelectorAll('#set-stream-preset button').forEach((b) => {
+    b.classList.toggle('on', b.dataset.sp === (S.streamPreset || 'ultra'));
+  });
+}
+if ($('vnc-engine')) {
+  $('vnc-engine').addEventListener('click', () => {
+    // H.264(默认最低延迟) -> WebRTC(若网关就绪) -> VNC(兜底) 循环切换
+    if (S.engine === 'stream') {
+      if (webrtcReady && WebRTCClient.supported()) {
+        S.engine = 'webrtc';
+        showPadToast('已切换到 WebRTC UDP 模式');
+      } else {
+        S.engine = 'vnc';
+        showPadToast('已切回 VNC 备用模式');
+      }
+    } else if (S.engine === 'webrtc') {
+      S.engine = 'vnc';
+      showPadToast('已切回 VNC 备用模式');
+    } else {
+      if (!StreamClient.supported()) {
+        showInputAlert('当前浏览器不支持 H.264 硬件解码，将继续使用 VNC', 'network');
+        return;
+      }
+      S.engine = 'stream';
+      showPadToast('已切换到 H.264 极速流');
+    }
+    saveS();
+    syncEngineUI();
+    connect();
+  });
+}
+document.querySelectorAll('#set-stream-preset button').forEach((b) => {
+  b.addEventListener('click', () => {
+    S.streamPreset = b.dataset.sp;
+    activeStreamPreset = S.streamPreset;
+    saveS();
+    syncEngineUI();
+    if (streamMode && streamCli) {
+      streamCli.setPreset(S.streamPreset);
+      showPadToast('画质已切换为: ' + b.textContent);
+    }
+  });
 });
+// 打开设置面板时顺带探测服务端硬编信息, 显示给用户确认
+function refreshStreamInfo() {
+  const note = $('stream-info-note');
+  fetch('/api/stream/info', { cache: 'no-store' }).then((r) => r.json()).then((j) => {
+    if (!j || !j.ok) return;
+    const prevRtc = webrtcReady;
+    webrtcReady = !!(j.webrtc && j.webrtc.ready);
+    if (note) {
+      const cap = detectStreamMode();
+      const rtcTag = webrtcReady ? 'WebRTC UDP 已就绪' : 'WebRTC 未启动(可跑 scripts/setup_webrtc.sh)';
+      note.textContent = `服务端: ${j.hwaccel ? 'Intel VAAPI 硬编' : 'libx264'} · 本机解码: ${cap ? cap.label : 'VNC'} · ${rtcTag}`;
+    }
+    if (!prevRtc && webrtcReady && S.engine === 'stream' && !connected) connect();
+  }).catch(() => {});
+}
+syncEngineUI();
+refreshStreamInfo();
 
 $('vnc-setbtn').addEventListener('click', () => {
   const p = $('set-panel');
@@ -1752,48 +2097,19 @@ $('vnc-setbtn').addEventListener('click', () => {
   // 持久性的开关要能看出"现在是开着的": 和剪贴板/键盘那些一样点亮(主题色铺满)
   $('vnc-setbtn').classList.toggle('on', p.style.display === 'block');
   if (p.style.display === 'block') {
-    refreshDockState(); refreshVncClients(); refreshVolume(); refreshBrightness();
+    refreshDockState(); refreshVolume(); refreshBrightness(); refreshStreamInfo();
   }
 });
 
 // ---- 连接维护: 看当前有几个客户端, 一键清理并重启 ----
 // x11vnc 是 -shared, 客户端越多共享更新循环越慢 -> "延迟正常但画面一直重连"。
 // 手机锁屏/切网留下的半死连接要等 90s 读超时才消失, 这期间就一直在拖慢画面。
-const elClients = $('vnc-clients');
-const elClientsNote = $('vnc-clients-note');
 const elReset = $('vnc-reset');
-
-async function refreshVncClients() {
-  if (!elClients) return;
-  let n = null;
-  try {
-    const r = await fetch('/api/vnc/clients', { cache: 'no-store' });
-    const j = await r.json();
-    if (j.ok) n = j.clients;
-  } catch (e) { /* 服务没起来就算了 */ }
-  if (n === null || typeof n !== 'number') {
-    elClients.textContent = '查询失败';
-    elClients.className = '';
-    return;
-  }
-  elClients.textContent = n + ' 个';
-  elClients.className = n > 2 ? 'bad' : n > 1 ? 'warn' : '';
-  if (elClientsNote) {
-    elClientsNote.textContent = n > 1
-      ? `检测到 ${n} 个客户端（正常只有你自己 1 个）。多出来的会拖慢画面、让画面反复重连。`
-        + `同一时刻最多保留 ${2} 个：新的顶上来、旧的自动踢掉；` 
-        + `实在清不掉的遗留连接会在约 1 分钟内被自动清理。也可以点下面的「清理并重启」立刻处理。`
-      : 'x11vnc 是共享模式，连它的客户端越多，画面越卡、越容易反复重连。'
-        + '正常只有你自己 1 个；同一时刻最多保留 2 个（新的顶上、旧的踢掉），'
-        + '多出来的遗留连接会自动清理。';
-  }
-}
 
 if (elReset) {
   elReset.addEventListener('click', async () => {
     elReset.disabled = true;
     elReset.textContent = '重启中…';
-    if (elClientsNote) elClientsNote.textContent = '正在清理并重启控制台…';
     // 关键: **不能"探到 200 就 reload"**。服务是延迟 ~1.2s 才重启的, 700ms 时
     // 探到的 200 是**旧进程**在应答, 这时 reload 正好撞进重启窗口 —— 页面直接
     // 打不开, 只能硬刷新(用户报的 bug)。
@@ -1938,12 +2254,8 @@ if (elBri) {
   });
 }
 $('set-hints').addEventListener('change', (e) => { S.hints = e.target.checked; applyHints(); saveS(); });
-$('set-ping').addEventListener('change', (e) => {
-  S.showPing = e.target.checked; saveS(); startPing();
-});
-$('set-edge').addEventListener('change', (e) => {
-  S.edgeNudge = e.target.checked; saveS();
-  if (!S.edgeNudge) stopEdge(); else edgeUpdate();
+$('set-smartkb').addEventListener('change', (e) => {
+  S.smartKb = e.target.checked; saveS(); smartKb.reset();
 });
 
 // ---------------- 输入方式 / 输入响应 ----------------
@@ -2134,7 +2446,7 @@ document.querySelectorAll('#set-dockdelay button').forEach((b) => {
 })();
 
 noFocusSteal();   // 所有按钮都不抢焦点(否则点一下键, 软键盘就收起)
-startPing();      // 右上角延迟: 不依赖 VNC 是否连上, 开机就测
+// connect() 成功后会启动 startPing(); 避免页面刚打开时连发两次 /api/vnc/network
 
 // 静态资源刷新即生效，server.py 必须重启。用输入能力版本明确区分新旧进程。
 (async function checkServerVersion() {
@@ -2301,16 +2613,38 @@ function audioHb() {
   fetch('/api/audio/hb', { cache: 'no-store' }).catch(() => {});
 }
 
+let lowAudio = null;
+
 function setAudio(on) {
   audioOn = on;
   clearInterval(audioHbTimer);
   audioHbTimer = 0;
+  if (lowAudio) { lowAudio.stop(); lowAudio = null; }
   if (on) {
     audioHb();                          // 立刻报一次(要早于服务端开流判断)
     audioHbTimer = setInterval(audioHb, 5000);
     audioEl.volume = 1;                 // 音量交给手机音量键(见文件上方说明)
     audioEl.pause();
-    if (mseSupported()) {
+    if (streamMode && streamCli && typeof streamCli.setMuted === 'function') {
+      // WebRTC 模式下直接解除视频流的原生 Opus 音轨静音, 零额外带宽、音画严格同步
+      streamCli.setMuted(false);
+    } else if (LowLatencyAudioPlayer.supported()) {
+      const player = new LowLatencyAudioPlayer({
+        onError: () => {
+          // 低延迟 WebAudio 通道不可用时, 自动无感回退到传统 <audio> MP3 流
+          if (lowAudio === player) {
+            lowAudio.stop();
+            lowAudio = null;
+            if (audioOn) startPlainAudio();
+          }
+        },
+      });
+      lowAudio = player;
+      if (!player.start('sys')) {
+        lowAudio = null;
+        startPlainAudio();
+      }
+    } else if (mseSupported()) {
       startMse().catch(() => {
         // MSE 万一不被支持/报错, 退回普通播放, 保证一定有声音
         stopMse();
@@ -2320,6 +2654,9 @@ function setAudio(on) {
       startPlainAudio();
     }
   } else {
+    if (streamMode && streamCli && typeof streamCli.setMuted === 'function') {
+      streamCli.setMuted(true);
+    }
     stopMse();
     audioEl.pause();
     audioEl.removeAttribute('src');
@@ -2336,14 +2673,12 @@ if (audioBtn) audioBtn.addEventListener('click', () => setAudio(!audioOn));
 const shotBtn = $('vnc-shot');
 if (shotBtn) {
   shotBtn.addEventListener('click', () => {
-    const cv = document.querySelector('#screen canvas');
-    if (!cv || !cv.width) { shotBtn.textContent = '无画面'; setTimeout(() => { shotBtn.textContent = '截图'; }, 1200); return; }
-    const ts = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    const name = `meow-${ts.getFullYear()}${pad(ts.getMonth() + 1)}${pad(ts.getDate())}-`
-               + `${pad(ts.getHours())}${pad(ts.getMinutes())}${pad(ts.getSeconds())}.png`;
-    cv.toBlob((b) => {
-      if (!b) return;
+    const saveBlob = (b) => {
+      if (!b) { shotBtn.textContent = '无画面'; setTimeout(() => { shotBtn.textContent = '截图'; }, 1200); return; }
+      const ts = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const name = `meow-${ts.getFullYear()}${pad(ts.getMonth() + 1)}${pad(ts.getDate())}-`
+                 + `${pad(ts.getHours())}${pad(ts.getMinutes())}${pad(ts.getSeconds())}.png`;
       const a = document.createElement('a');
       a.href = URL.createObjectURL(b);
       a.download = name;
@@ -2353,7 +2688,14 @@ if (shotBtn) {
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       shotBtn.textContent = '已保存';
       setTimeout(() => { shotBtn.textContent = '截图'; }, 1200);
-    }, 'image/png');
+    };
+    if (streamMode && streamCli) {
+      streamCli.capturePngBlob(saveBlob);
+      return;
+    }
+    const cv = document.querySelector('#screen canvas');
+    if (!cv || !cv.width) { saveBlob(null); return; }
+    cv.toBlob(saveBlob, 'image/png');
   });
 }
 
@@ -2367,6 +2709,7 @@ function sayBye() {
   if (byeSent) return;
   byeSent = true;
   if (audioOn) setAudio(false);
+  closeTimeChannel();
   try { if (rfb) rfb.disconnect(); } catch (e) { /* ignore */ }
 }
 window.addEventListener('pagehide', sayBye);
@@ -2414,6 +2757,45 @@ async function fsEnter() {
     fsFake = true;                  // iPhone Safari 之类: 退化成 CSS 伪全屏
   }
   document.body.classList.add('vnc-fs');
+  let fsMoveRaf = 0, fsPendingPt = null;
+function fsQueueMove(pt) {
+  fsPendingPt = pt;
+  if (fsMoveRaf) return;
+  fsMoveRaf = requestAnimationFrame(() => {
+    fsMoveRaf = 0;
+    if (fsPendingPt) {
+      const p = fsPendingPt;
+      fsPendingPt = null;
+      fsSendMove(p);
+    }
+  });
+}
+function fsFlushMove() {
+  if (fsMoveRaf) { cancelAnimationFrame(fsMoveRaf); fsMoveRaf = 0; }
+  if (fsPendingPt) {
+    const p = fsPendingPt;
+    fsPendingPt = null;
+    fsSendMove(p);
+  }
+}
+function fsSendClick(btn, pt) {
+  if (!ready() || !pt) return;
+  if (streamMode && streamCli) {
+    lastFbPointer = pt;
+    // 原子点击: 单包发完 move+down+up, 减少一半网络往返与序列化开销
+    streamCli.sendClick(btn === BTN_RIGHT ? 3 : 1, pt.fx, pt.fy);
+  } else {
+    fsSendButton(btn, true, pt);
+    fsSendButton(btn, false, pt);
+  }
+}
+if ($('vnc-fs-zoom')) {
+  $('vnc-fs-zoom').addEventListener('click', (e) => {
+    e.stopPropagation();
+    zReset();
+  });
+}
+fsTouchApply();
   $('vnc-fs-tap').classList.remove('hide');
   $('vnc-fs-ui').classList.remove('hide');
   fsWheelApply();                   // 上次开着滚轮钮的话, 进全屏就自动挂上
@@ -2428,6 +2810,7 @@ async function fsEnter() {
 
 function fsExit() {
   document.body.classList.remove('vnc-fs');
+  document.body.classList.remove('fs-touch');
   $('vnc-fs-tap').classList.add('hide');
   $('vnc-fs-ui').classList.remove('show');
   $('vnc-fs-ui').classList.add('hide');
@@ -2453,16 +2836,200 @@ if ($('vnc-fs')) {
 if ($('vnc-fs-exit')) {
   $('vnc-fs-exit').addEventListener('click', fsExit);
 }
-// 点屏幕**只让控件淡入**(并重新计时 3.5 秒自动收起), **不退出全屏**。
-// 退出全屏只有 ‹ 一个入口 —— 之前写成"控件已经出来了再点一下 = 退出",
-// 结果手指想收起控件/想继续看画面时反而退出了全屏(用户明确否掉了这个行为)。
+// 点屏幕: 「只看」模式下淡入顶部控件; 「触控」模式下触摸直达远端桌面(右上角 ☰ 呼出控件)
 if ($('vnc-fs-tap')) {
   $('vnc-fs-tap').addEventListener('pointerdown', (e) => {
+    if (S.fsTouch) return;
     e.preventDefault();
     e.stopPropagation();
     fsShowUi();
   });
 }
+// ---- 全屏直触交互模式 (只看 <-> 触控) ----
+// 支持 H.264 极速流与 VNC 双引擎:
+//   - 单指轻点: 精确点击(即使放大 4x 也按真实渲染矩形换算)
+//   - 单指长按(450ms): 右键菜单
+//   - 单指拖动: 按住左键拖拽(选文字/拖窗口/拉滑块)
+//   - 双指上下/左右滑: 滚轮滚动; 双指捏合: 缩放; 双指轻点: 右键
+function fsTouchApply() {
+  const on = !!S.fsTouch && fsOn();
+  document.body.classList.toggle('fs-touch', on);
+  const btn = $('vnc-fs-touch');
+  if (btn) {
+    btn.classList.toggle('on', !!S.fsTouch);
+    btn.textContent = S.fsTouch ? '触控中' : '触控';
+    btn.title = S.fsTouch ? '当前: 全屏直接触控(点此切回只看模式)' : '开启全屏直接触控交互';
+  }
+}
+if ($('vnc-fs-touch')) {
+  $('vnc-fs-touch').addEventListener('click', (e) => {
+    e.stopPropagation();
+    S.fsTouch = !S.fsTouch;
+    saveS();
+    let fsMoveRaf = 0, fsPendingPt = null;
+function fsQueueMove(pt) {
+  fsPendingPt = pt;
+  if (fsMoveRaf) return;
+  fsMoveRaf = requestAnimationFrame(() => {
+    fsMoveRaf = 0;
+    if (fsPendingPt) {
+      const p = fsPendingPt;
+      fsPendingPt = null;
+      fsSendMove(p);
+    }
+  });
+}
+function fsFlushMove() {
+  if (fsMoveRaf) { cancelAnimationFrame(fsMoveRaf); fsMoveRaf = 0; }
+  if (fsPendingPt) {
+    const p = fsPendingPt;
+    fsPendingPt = null;
+    fsSendMove(p);
+  }
+}
+function fsSendClick(btn, pt) {
+  if (!ready() || !pt) return;
+  if (streamMode && streamCli) {
+    lastFbPointer = pt;
+    // 原子点击: 单包发完 move+down+up, 减少一半网络往返与序列化开销
+    streamCli.sendClick(btn === BTN_RIGHT ? 3 : 1, pt.fx, pt.fy);
+  } else {
+    fsSendButton(btn, true, pt);
+    fsSendButton(btn, false, pt);
+  }
+}
+if ($('vnc-fs-zoom')) {
+  $('vnc-fs-zoom').addEventListener('click', (e) => {
+    e.stopPropagation();
+    zReset();
+  });
+}
+fsTouchApply();
+    showPadToast(S.fsTouch ? '全屏直触已开启：点击/拖拽/长按右键，右上角 ☰ 呼出菜单' : '已切回全屏只看模式');
+    fsShowUi();
+  });
+}
+if ($('vnc-fs-menu')) {
+  $('vnc-fs-menu').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const ui = $('vnc-fs-ui');
+    if (ui && ui.classList.contains('show')) {
+      ui.classList.remove('show');
+      clearTimeout(fsHideTimer);
+    } else {
+      fsShowUi();
+    }
+  });
+}
+if ($('vnc-fs-kb')) {
+  $('vnc-fs-kb').addEventListener('click', (e) => {
+    e.stopPropagation();
+    setKb(!kbOpen);
+    fsShowUi();
+  });
+}
+function fsRipple(x, y, isRight) {
+  const d = document.createElement('div');
+  d.className = 'fs-ripple' + (isRight ? ' right' : '');
+  d.style.left = x + 'px';
+  d.style.top = y + 'px';
+  document.body.appendChild(d);
+  setTimeout(() => d.remove(), 420);
+}
+function fsClientToRemote(clientX, clientY, allowClamp = false) {
+  // getBoundingClientRect() 已自动包含全屏缩放/平移 transform, 换算结果在任意缩放下都 0 像素误差
+  const r = streamMode && streamCli ? streamCli.getMediaRect() : (() => {
+    const c = canvasEl();
+    return c ? c.getBoundingClientRect() : null;
+  })();
+  if (!r || !r.width || !r.height) return null;
+  // 点击画面外的黑边区域不接受输入, 不再把光标吸到屏幕边缘
+  if (!allowClamp && (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom)) {
+    return null;
+  }
+  const fx = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+  const fy = Math.max(0, Math.min(1, (clientY - r.top) / r.height));
+  return { fx, fy };
+}
+function fsSendMove(pt) {
+  if (!ready() || !pt) return;
+  if (streamMode && streamCli) {
+    lastFbPointer = pt;
+    streamCli.sendMove(pt.fx, pt.fy);
+  } else {
+    const d = rfb._display;
+    const x = Math.round(pt.fx * d.width);
+    const y = Math.round(pt.fy * d.height);
+    lastFbPointer = { x, y };
+    RFB.messages.pointerEvent(rfb._sock, x, y, mask & 0xff);
+  }
+}
+function fsSendButton(btn, down, pt) {
+  if (!ready() || !pt) return;
+  if (streamMode && streamCli) {
+    lastFbPointer = pt;
+    const xbtn = btn === BTN_RIGHT ? 3 : 1;
+    streamCli.sendButton(xbtn, down, pt.fx, pt.fy);
+  } else {
+    const d = rfb._display;
+    const x = Math.round(pt.fx * d.width);
+    const y = Math.round(pt.fy * d.height);
+    lastFbPointer = { x, y };
+    if (down) mask |= btn; else mask &= ~btn;
+    RFB.messages.pointerEvent(rfb._sock, x, y, mask & 0xff);
+  }
+}
+function fsSendWheel(dx, dy, pt) {
+  if (!ready() || !pt) return;
+  if (streamMode && streamCli) {
+    lastFbPointer = pt;
+    streamCli.sendWheel(dx, dy, pt.fx, pt.fy);
+  } else {
+    const d = rfb._display;
+    lastFbPointer = { x: Math.round(pt.fx * d.width), y: Math.round(pt.fy * d.height) };
+    if (dy) wheelStep(dy > 0 ? 1 : -1, 0);
+    if (dx) wheelStep(0, dx > 0 ? 1 : -1);
+  }
+}
+let fsMoveRaf = 0, fsPendingPt = null;
+function fsQueueMove(pt) {
+  fsPendingPt = pt;
+  if (fsMoveRaf) return;
+  fsMoveRaf = requestAnimationFrame(() => {
+    fsMoveRaf = 0;
+    if (fsPendingPt) {
+      const p = fsPendingPt;
+      fsPendingPt = null;
+      fsSendMove(p);
+    }
+  });
+}
+function fsFlushMove() {
+  if (fsMoveRaf) { cancelAnimationFrame(fsMoveRaf); fsMoveRaf = 0; }
+  if (fsPendingPt) {
+    const p = fsPendingPt;
+    fsPendingPt = null;
+    fsSendMove(p);
+  }
+}
+function fsSendClick(btn, pt) {
+  if (!ready() || !pt) return;
+  if (streamMode && streamCli) {
+    lastFbPointer = pt;
+    // 原子点击: 单包发完 move+down+up, 减少一半网络往返与序列化开销
+    streamCli.sendClick(btn === BTN_RIGHT ? 3 : 1, pt.fx, pt.fy);
+  } else {
+    fsSendButton(btn, true, pt);
+    fsSendButton(btn, false, pt);
+  }
+}
+if ($('vnc-fs-zoom')) {
+  $('vnc-fs-zoom').addEventListener('click', (e) => {
+    e.stopPropagation();
+    zReset();
+  });
+}
+fsTouchApply();
 // 全屏里也能开关声音(音量拉条复用下面那条浮层, 开启后它自己会显示)
 if ($('vnc-fs-audio')) {
   $('vnc-fs-audio').addEventListener('click', (e) => {
@@ -2513,6 +3080,12 @@ function zApply() {
   if (!el) return;
   el.style.transform = (zScale <= 1.0001) ? ''
     : `translate(${zTx}px, ${zTy}px) scale(${zScale})`;
+  const zb = $('vnc-fs-zoom');
+  if (zb) {
+    const zoomed = zScale > 1.05;
+    zb.classList.toggle('show', zoomed);
+    if (zoomed) zb.textContent = zScale.toFixed(1) + '× ↺';
+  }
 }
 
 function zClamp() {
@@ -2530,7 +3103,73 @@ function zReset() { zScale = 1; zTx = 0; zTy = 0; zApply(); }
 
 if ($('vnc-fs-tap')) {
   const tapEl = $('vnc-fs-tap');
+  let fsTouchSt = null;
+  const clearFsLong = () => {
+    if (fsTouchSt && fsTouchSt.longTimer) {
+      clearTimeout(fsTouchSt.longTimer);
+      fsTouchSt.longTimer = 0;
+    }
+  };
   tapEl.addEventListener('touchstart', (e) => {
+    if (S.fsTouch && fsOn()) {
+      e.preventDefault();
+      clearFsLong();
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        const pt = fsClientToRemote(t.clientX, t.clientY, false);
+        if (!pt) {
+          // 落在全屏画面外的黑边区域: 忽略输入, 不移动远端光标
+          fsTouchSt = null;
+          return;
+        }
+        fsTouchSt = {
+          mode: 'one', x0: t.clientX, y0: t.clientY, x: t.clientX, y: t.clientY,
+          t0: Date.now(), dragging: false, rightFired: false, pt, longTimer: 0,
+          wasKbOpen: typeof kbOpen !== 'undefined' ? kbOpen : false,
+        };
+        fsSendMove(pt);
+        fsTouchSt.longTimer = setTimeout(() => {
+          if (!fsTouchSt || fsTouchSt.mode !== 'one' || fsTouchSt.dragging) return;
+          fsTouchSt.rightFired = true;
+          const curPt = fsClientToRemote(fsTouchSt.x, fsTouchSt.y);
+          if (curPt) {
+            fsSendClick(BTN_RIGHT, curPt);
+            fsRipple(fsTouchSt.x, fsTouchSt.y, true);
+          }
+        }, 450);
+      } else if (e.touches.length === 2) {
+        fsFlushMove();
+        if (fsTouchSt && fsTouchSt.dragging) {
+          const curPt = fsClientToRemote(fsTouchSt.x, fsTouchSt.y);
+          fsSendButton(BTN_LEFT, false, curPt || fsTouchSt.pt);
+        }
+        const [a, b] = e.touches;
+        const r = tapEl.getBoundingClientRect();
+        const cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
+        fsTouchSt = {
+          mode: 'two', sub: '', t0: Date.now(),
+          cx, cy, lastCx: cx, lastCy: cy, accX: 0, accY: 0, moved: 0,
+          dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
+          scale: zScale, tx: zTx, ty: zTy,
+          ax: cx - r.left - r.width / 2, ay: cy - r.top - r.height / 2,
+          longTimer: 0,
+        };
+      } else if (e.touches.length >= 3) {
+        // 三指拖动: 放大状态下平移画布视口, 不触发远端拖拽或滚轮
+        fsFlushMove();
+        if (fsTouchSt && fsTouchSt.dragging) {
+          const curPt = fsClientToRemote(fsTouchSt.x, fsTouchSt.y);
+          fsSendButton(BTN_LEFT, false, curPt || fsTouchSt.pt);
+        }
+        let cx = 0, cy = 0;
+        for (let i = 0; i < e.touches.length; i++) {
+          cx += e.touches[i].clientX; cy += e.touches[i].clientY;
+        }
+        cx /= e.touches.length; cy /= e.touches.length;
+        fsTouchSt = { mode: 'pan3', x: cx, y: cy, tx: zTx, ty: zTy, longTimer: 0 };
+      }
+      return;
+    }
     const r = tapEl.getBoundingClientRect();
     if (e.touches.length === 1) {
       zGesture = {mode: 'pan', x: e.touches[0].clientX, y: e.touches[0].clientY,
@@ -2550,6 +3189,65 @@ if ($('vnc-fs-tap')) {
   }, {passive: false});
 
   tapEl.addEventListener('touchmove', (e) => {
+    if (S.fsTouch && fsOn() && fsTouchSt) {
+      e.preventDefault();
+      if (fsTouchSt.mode === 'one' && e.touches.length === 1) {
+        const t = e.touches[0];
+        fsTouchSt.x = t.clientX; fsTouchSt.y = t.clientY;
+        const dist = Math.hypot(t.clientX - fsTouchSt.x0, t.clientY - fsTouchSt.y0);
+        if (!fsTouchSt.dragging && !fsTouchSt.rightFired && dist >= 10) {
+          clearFsLong();
+          fsTouchSt.dragging = true;
+          if (fsTouchSt.pt) fsSendButton(BTN_LEFT, true, fsTouchSt.pt);
+        }
+        if (fsTouchSt.dragging) {
+          const pt = fsClientToRemote(t.clientX, t.clientY, true);
+          if (pt) fsQueueMove(pt);
+        }
+      } else if (fsTouchSt.mode === 'pan3' && e.touches.length >= 3) {
+        if (zScale > 1.01) {
+          let cx = 0, cy = 0;
+          for (let i = 0; i < e.touches.length; i++) {
+            cx += e.touches[i].clientX; cy += e.touches[i].clientY;
+          }
+          cx /= e.touches.length; cy /= e.touches.length;
+          zTx = fsTouchSt.tx + (cx - fsTouchSt.x);
+          zTy = fsTouchSt.ty + (cy - fsTouchSt.y);
+          zClamp(); zApply();
+        }
+      } else if (fsTouchSt.mode === 'two' && e.touches.length === 2) {
+        const [a, b] = e.touches;
+        const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+        const cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
+        const dDist = Math.abs(d - fsTouchSt.dist);
+        const dx = cx - fsTouchSt.lastCx, dy = cy - fsTouchSt.lastCy;
+        fsTouchSt.lastCx = cx; fsTouchSt.lastCy = cy;
+        fsTouchSt.moved += Math.hypot(dx, dy);
+        if (!fsTouchSt.sub) {
+          if (dDist > 18) fsTouchSt.sub = 'pinch';
+          else if (fsTouchSt.moved > 12) fsTouchSt.sub = 'scroll';
+        }
+        if (fsTouchSt.sub === 'pinch') {
+          const r = tapEl.getBoundingClientRect();
+          const ns = Math.max(ZMIN, Math.min(ZMAX, fsTouchSt.scale * (d / fsTouchSt.dist)));
+          const k = ns / fsTouchSt.scale;
+          zScale = ns;
+          zTx = (cx - r.left - r.width / 2) - (fsTouchSt.ax - fsTouchSt.tx) * k;
+          zTy = (cy - r.top - r.height / 2) - (fsTouchSt.ay - fsTouchSt.ty) * k;
+          zClamp(); zApply();
+        } else if (fsTouchSt.sub === 'scroll') {
+          const step = scrollStepPx();
+          fsTouchSt.accY += -dy * S.scrollDir;
+          fsTouchSt.accX += -dx * S.scrollDir;
+          const pt = fsClientToRemote(cx, cy);
+          while (fsTouchSt.accY >= step) { fsSendWheel(0, 1, pt); fsTouchSt.accY -= step; }
+          while (fsTouchSt.accY <= -step) { fsSendWheel(0, -1, pt); fsTouchSt.accY += step; }
+          while (fsTouchSt.accX >= step) { fsSendWheel(1, 0, pt); fsTouchSt.accX -= step; }
+          while (fsTouchSt.accX <= -step) { fsSendWheel(-1, 0, pt); fsTouchSt.accX += step; }
+        }
+      }
+      return;
+    }
     if (!zGesture) return;
     e.preventDefault();
     const r = tapEl.getBoundingClientRect();
@@ -2576,6 +3274,45 @@ if ($('vnc-fs-tap')) {
   }, {passive: false});
 
   tapEl.addEventListener('touchend', (e) => {
+    if (S.fsTouch && fsOn() && fsTouchSt) {
+      clearFsLong();
+      if (e.touches.length === 0) {
+        fsFlushMove();
+        if (fsTouchSt.mode === 'one') {
+          const curPt = fsClientToRemote(fsTouchSt.x, fsTouchSt.y) || fsTouchSt.pt;
+          if (fsTouchSt.dragging) {
+            fsSendButton(BTN_LEFT, false, curPt);
+            if (typeof smartKb !== 'undefined') smartKb.reset();
+          } else if (!fsTouchSt.rightFired && Date.now() - fsTouchSt.t0 < 400 && curPt) {
+            fsSendClick(BTN_LEFT, curPt);
+            fsRipple(fsTouchSt.x, fsTouchSt.y, false);
+            if (typeof smartKb !== 'undefined' && typeof setKb === 'function') {
+              if (S.smartKb !== false) {
+                const isTxt = typeof remoteTextCursor !== 'undefined' ? remoteTextCursor : false;
+                const act = smartKb.onTap(fsTouchSt.x, fsTouchSt.y, Date.now(), !!fsTouchSt.wasKbOpen, isTxt);
+                if (act === 'open') setKb(true);
+                else if (act === 'close') setKb(false);
+              } else if (fsTouchSt.wasKbOpen) {
+                setKb(false);
+              }
+            }
+          } else if (typeof smartKb !== 'undefined') {
+            smartKb.reset();
+          }
+        } else {
+          if (typeof smartKb !== 'undefined') smartKb.reset();
+          if (fsTouchSt.mode === 'two' && !fsTouchSt.sub && Date.now() - fsTouchSt.t0 < 380) {
+            const pt = fsClientToRemote(fsTouchSt.cx, fsTouchSt.cy);
+            if (pt) {
+              fsSendClick(BTN_RIGHT, pt);
+              fsRipple(fsTouchSt.cx, fsTouchSt.cy, true);
+            }
+          }
+        }
+        fsTouchSt = null;
+      }
+      return;
+    }
     if (e.touches.length === 0) {
       // 双击复位(没放大时它是空操作, 不影响原来的"点一下淡入控件")
       if (zGesture && zGesture.mode === 'pan' && zGesture.moved < 10) {
@@ -2589,6 +3326,14 @@ if ($('vnc-fs-tap')) {
       zGesture = {mode: 'pan', x: e.touches[0].clientX, y: e.touches[0].clientY,
                   tx: zTx, ty: zTy, moved: 99};
     }
+  });
+  tapEl.addEventListener('touchcancel', () => {
+    clearFsLong();
+    if (fsTouchSt && fsTouchSt.dragging) {
+      fsSendButton(BTN_LEFT, false, fsTouchSt.pt);
+    }
+    fsTouchSt = null;
+    zGesture = null;
   });
 }
 

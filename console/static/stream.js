@@ -1,0 +1,659 @@
+// MEOW 极速视频流前端解码器: WebCodecs (Annex-B) + 低延迟 MSE (fMP4) 双栈自动适配
+//
+// 优先级:
+//   1. WebCodecs VideoDecoder (HTTPS / localhost): 硬件解码, 无容器缓冲, 延迟最低 (~25-50ms)
+//   2. MSE / ManagedMediaSource (明文 HTTP Tailscale 100.x 也可用): 硬件解码 + 主动追赶直播边缘 (~60-120ms)
+//   3. 都不支持时由调用方自动回退到 noVNC。
+
+const FRAME_INIT = 1;
+const FRAME_KEY = 2;
+const FRAME_DELTA = 3;
+
+const MSE_MIME_CANDIDATES = [
+  'video/mp4; codecs="avc1.64002A"',
+  'video/mp4; codecs="avc1.640028"',
+  'video/mp4; codecs="avc1.64001F"',
+  'video/mp4; codecs="avc1.4D401F"',
+  'video/mp4; codecs="avc1.42E01F"',
+];
+
+export function detectStreamMode() {
+  if (typeof window === 'undefined') return null;
+  if (typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function') {
+    return { mode: 'webcodecs', fmt: 'annexb', label: 'WebCodecs 硬解' };
+  }
+  const MS = window.MediaSource || window.ManagedMediaSource;
+  if (MS && typeof MS.isTypeSupported === 'function') {
+    const mime = MSE_MIME_CANDIDATES.find((m) => MS.isTypeSupported(m));
+    if (mime) {
+      return { mode: 'mse', fmt: 'fmp4', mime, MS, label: 'MSE 硬解' };
+    }
+  }
+  return null;
+}
+
+/**
+ * 计算 object-fit: contain 元素内部真实画面矩形(排除上下或左右黑边),
+ * 确保全屏直触与触控板归一化坐标 [0, 1] 100% 精准对齐远端屏幕像素。
+ */
+export function computeContainRect(boxRect, mediaW, mediaH) {
+  if (!boxRect || !boxRect.width || !boxRect.height) return null;
+  if (!mediaW || !mediaH) {
+    return {
+      left: boxRect.left, top: boxRect.top,
+      right: boxRect.right, bottom: boxRect.bottom,
+      width: boxRect.width, height: boxRect.height,
+    };
+  }
+  const boxRatio = boxRect.width / boxRect.height;
+  const mediaRatio = mediaW / mediaH;
+  let w, h, left, top;
+  if (mediaRatio > boxRatio) {
+    w = boxRect.width;
+    h = w / mediaRatio;
+    left = boxRect.left;
+    top = boxRect.top + (boxRect.height - h) / 2;
+  } else {
+    h = boxRect.height;
+    w = h * mediaRatio;
+    top = boxRect.top;
+    left = boxRect.left + (boxRect.width - w) / 2;
+  }
+  return { left, top, right: left + w, bottom: top + h, width: w, height: h };
+}
+
+export class StreamClient {
+  constructor(container, opts = {}) {
+    this.container = container;
+    this.opts = opts;
+    this.cap = detectStreamMode();
+    this.ws = null;
+    this.connected = false;
+    this.closed = false;
+    this.meta = null;
+    this.el = null;
+    this.ctx = null;
+    this.decoder = null;
+    this.needKey = true;
+    this.frameSeq = 0;
+
+    // MSE 状态
+    this.ms = null;
+    this.sb = null;
+    this.msUrl = '';
+    this.mseQueue = [];
+    this.mseNeedKey = true;
+    this.mseStarted = false;
+    this.chaseTimer = 0;
+    this.lastFrameAt = 0;
+    this.stallTimer = 0;
+    this.lastIdrAt = 0;
+  }
+
+  static supported() {
+    return !!detectStreamMode();
+  }
+
+  connect(viewerId, preset = 'hd') {
+    this.disconnect();
+    this.cap = detectStreamMode();
+    if (!this.cap) {
+      this.opts.onError?.('当前浏览器不支持 H.264 硬解，已回退 VNC');
+      return false;
+    }
+    this.closed = false;
+    this.meta = null;
+    this.needKey = true;
+    this.mseNeedKey = true;
+    this.frameSeq = 0;
+
+    this._mountElement();
+
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const url = `${proto}://${location.host}/ws/stream`
+      + `?viewer=${encodeURIComponent(viewerId || '')}`
+      + `&fmt=${encodeURIComponent(this.cap.fmt)}`
+      + `&preset=${encodeURIComponent(preset || 'hd')}`;
+
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this.connected = true;
+      this.lastFrameAt = Date.now();
+      this._startStallWatchdog();
+      if (this.cap.mode === 'mse') this._initMse();
+    };
+
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      if (typeof ev.data === 'string') {
+        this._onControl(ev.data);
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer) {
+        this._onBinary(ev.data);
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.ws !== ws) return;
+      this.opts.onError?.('视频流连接出错');
+    };
+
+    ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
+      const wasConnected = this.connected;
+      this.connected = false;
+      this.ws = null;
+      this._teardownDecoder();
+      if (!this.closed) {
+        this.opts.onDisconnect?.({ clean: ev.wasClean, wasConnected });
+      }
+    };
+    return true;
+  }
+
+  disconnect() {
+    this.closed = true;
+    this.connected = false;
+    if (this.ws) {
+      const w = this.ws;
+      this.ws = null;
+      try { w.onclose = null; w.onerror = null; w.close(); } catch (e) {}
+    }
+    this._teardownDecoder();
+    if (this.el && this.el.parentNode) {
+      this.el.parentNode.removeChild(this.el);
+    }
+    this.el = null;
+    this.ctx = null;
+  }
+
+  _mountElement() {
+    this.container.innerHTML = '';
+    if (this.cap.mode === 'webcodecs') {
+      const cv = document.createElement('canvas');
+      cv.className = 'stream-media';
+      cv.style.cssText = 'width:100%;height:100%;object-fit:contain;display:block;background:#000;';
+      this.container.appendChild(cv);
+      this.el = cv;
+      this.ctx = cv.getContext('2d', { alpha: false, desynchronized: true });
+    } else {
+      const v = document.createElement('video');
+      v.className = 'stream-media';
+      v.muted = true;
+      v.autoplay = true;
+      v.playsInline = true;
+      v.disableRemotePlayback = true;
+      v.style.cssText = 'width:100%;height:100%;object-fit:contain;display:block;background:#000;pointer-events:none;backface-visibility:hidden;will-change:transform;';
+      this.container.appendChild(v);
+      this.el = v;
+    }
+  }
+
+  _onControl(text) {
+    let msg;
+    try { msg = JSON.parse(text); } catch (e) { return; }
+    if (msg.t === 'err') {
+      this.opts.onError?.(msg.d || '视频流服务异常');
+      return;
+    }
+    if (msg.t === 'cur') {
+      this.opts.onCursor?.(!!msg.text);
+      return;
+    }
+    if (msg.t === 'meta') {
+      this.meta = msg;
+      if (this.cap.mode === 'webcodecs') {
+        if (this.el) {
+          this.el.width = msg.w || 1280;
+          this.el.height = msg.h || 720;
+        }
+        this._initWebCodecs(msg);
+      }
+      this.opts.onConnect?.(msg, this.cap);
+    }
+  }
+
+  _onBinary(ab) {
+    if (ab.byteLength <= 9) return;
+    this.lastFrameAt = Date.now();
+    const view = new DataView(ab);
+    const ftype = view.getUint8(0);
+    // 8 字节大端无符号毫秒时间戳 (safe within 53-bit JS Number)
+    const hi = view.getUint32(1);
+    const lo = view.getUint32(5);
+    const tsMs = hi * 4294967296 + lo;
+    const payload = new Uint8Array(ab, 9);
+
+    if (this.cap.mode === 'webcodecs') {
+      this._feedWebCodecs(ftype, tsMs, payload, ab.byteLength);
+    } else {
+      this._feedMse(ftype, tsMs, payload, ab.byteLength);
+    }
+  }
+
+  // ---- WebCodecs 解码管线
+  _initWebCodecs(meta) {
+    this._teardownWebCodecs();
+    this.needKey = true;
+    try {
+      const dec = new window.VideoDecoder({
+        output: (frame) => {
+          if (this.ctx && this.el) {
+            if (this.el.width !== frame.displayWidth || this.el.height !== frame.displayHeight) {
+              this.el.width = frame.displayWidth;
+              this.el.height = frame.displayHeight;
+            }
+            this.ctx.drawImage(frame, 0, 0);
+          }
+          frame.close();
+        },
+        error: () => {
+          this.needKey = true;
+          this.requestKeyFrame();
+        },
+      });
+      dec.configure({
+        codec: (meta && meta.codec) || 'avc1.64002A',
+        avc: { format: 'annexb' },
+        optimizeForLatency: true,
+      });
+      this.decoder = dec;
+    } catch (e) {
+      this.opts.onError?.('WebCodecs 初始化失败: ' + e.message);
+    }
+  }
+
+  _feedWebCodecs(ftype, tsMs, payload, totalBytes) {
+    if (!this.decoder || this.decoder.state !== 'configured') return;
+    const isKey = ftype === FRAME_KEY;
+    if (this.needKey && !isKey) return;
+    // 如果解码队列积压 > 2 帧, 丢掉陈旧 delta 帧等下一个关键帧, 压到最低延迟
+    if (!isKey && this.decoder.decodeQueueSize > 2) {
+      this.needKey = true;
+      return;
+    }
+    if (isKey) this.needKey = false;
+    try {
+      this.decoder.decode(new window.EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: (this.frameSeq++) * 33333,
+        data: payload,
+      }));
+      this.opts.onFrame?.(tsMs, totalBytes);
+    } catch (e) {
+      this.needKey = true;
+    }
+  }
+
+  _teardownWebCodecs() {
+    if (this.decoder) {
+      try { this.decoder.close(); } catch (e) {}
+      this.decoder = null;
+    }
+  }
+
+  // ---- 低延迟 MSE 解码管线 (明文 HTTP 可用)
+  _initMse() {
+    this._teardownMse();
+    const { MS, mime } = this.cap;
+    const ms = new MS();
+    this.ms = ms;
+    this.mseQueue = [];
+    this.mseNeedKey = true;
+    this.mseStarted = false;
+    this.msUrl = URL.createObjectURL(ms);
+    if (this.el) {
+      this.el.src = this.msUrl;
+      const p = this.el.play();
+      if (p && p.catch) p.catch(() => {});
+    }
+    ms.addEventListener('sourceopen', () => {
+      if (this.ms !== ms) return;
+      try {
+        const sb = ms.addSourceBuffer(mime);
+        sb.mode = 'segments';
+        this.sb = sb;
+        sb.addEventListener('updateend', () => {
+          this._trimMse();
+          this._chaseLiveEdge();
+          this._pumpMse();
+        });
+        this._pumpMse();
+      } catch (e) {
+        this.opts.onError?.('MSE 初始化失败: ' + e.message);
+      }
+    }, { once: true });
+
+    // 主动追赶直播边缘(50ms 周期 + 每帧 updateend 触发): 把 MSE 缓冲压到 ~40-70ms
+    this.chaseTimer = setInterval(() => this._chaseLiveEdge(), 50);
+  }
+
+  _feedMse(ftype, tsMs, payload, totalBytes) {
+    if (ftype === FRAME_INIT) {
+      // 切换预设收到新 init segment -> 重建 MediaSource 保证无报错无缝切换
+      if (this.sb && this.sb.buffered && this.sb.buffered.length > 0) {
+        this._initMse();
+      }
+      this.mseQueue = [payload];
+      this.mseNeedKey = true;
+      this._pumpMse();
+      return;
+    }
+    const isKey = ftype === FRAME_KEY;
+    if (this.mseNeedKey && !isKey) return;
+    if (isKey) this.mseNeedKey = false;
+
+    // 队列积压过多时丢弃中间 delta, 防止延迟堆积
+    if (this.mseQueue.length > 6) {
+      if (isKey) {
+        this.mseQueue = [payload];
+      } else {
+        this.mseNeedKey = true;
+        return;
+      }
+    } else {
+      this.mseQueue.push(payload);
+    }
+    this._pumpMse();
+    let bufMs = 0;
+    const v = this.el;
+    if (v && v.buffered && v.buffered.length) {
+      bufMs = Math.max(0, (v.buffered.end(v.buffered.length - 1) - (v.currentTime || 0)) * 1000);
+    }
+    this.opts.onFrame?.(tsMs, totalBytes, bufMs);
+  }
+
+  _pumpMse() {
+    if (!this.sb || this.sb.updating || !this.mseQueue.length) return;
+    const chunk = this.mseQueue.shift();
+    try {
+      this.sb.appendBuffer(chunk);
+    } catch (e) {
+      if (e && e.name === 'QuotaExceededError') {
+        this._trimMse(true);
+      } else {
+        this._initMse();
+        this.requestKeyFrame();
+      }
+    }
+  }
+
+  _trimMse(aggressive = false) {
+    if (!this.sb || this.sb.updating || !this.el) return;
+    const b = this.sb.buffered;
+    if (!b || !b.length) return;
+    const ct = this.el.currentTime || 0;
+    const keepBack = aggressive ? 0.5 : 3.0;
+    if (ct - b.start(0) > keepBack + 2.0) {
+      try { this.sb.remove(b.start(0), ct - keepBack); } catch (e) {}
+    }
+  }
+
+  _chaseLiveEdge() {
+    const v = this.el;
+    if (!v || !v.buffered || !v.buffered.length) return;
+    const end = v.buffered.end(v.buffered.length - 1);
+    const lag = end - v.currentTime;
+    // 首帧起播一次性拉齐到直播边缘, 避免初始就带着 200~400ms 缓冲
+    if (!this.mseStarted && end > 0.05) {
+      this.mseStarted = true;
+      if (lag > 0.08) {
+        try { v.currentTime = Math.max(0, end - 0.03); } catch (e) {}
+        v.playbackRate = 1.0;
+        return;
+      }
+    }
+    // 稳态全程用快速平滑变速追帧(无硬 seek 闪烁), 压在 ~40~70ms; 仅 >0.45s 真卡死才硬跳
+    if (lag > 0.45) {
+      try { v.currentTime = Math.max(0, end - 0.03); } catch (e) {}
+      v.playbackRate = 1.0;
+    } else if (lag > 0.20) {
+      v.playbackRate = 1.35;
+    } else if (lag > 0.10) {
+      v.playbackRate = 1.18;
+    } else if (lag > 0.04) {
+      v.playbackRate = 1.06;
+    } else if (v.playbackRate !== 1.0) {
+      v.playbackRate = 1.0;
+    }
+    if (v.paused && v.readyState >= 2) {
+      const p = v.play();
+      if (p && p.catch) p.catch(() => {});
+    }
+  }
+
+  _teardownMse() {
+    if (this.chaseTimer) { clearInterval(this.chaseTimer); this.chaseTimer = 0; }
+    this.mseQueue = [];
+    this.sb = null;
+    if (this.ms) {
+      try { if (this.ms.readyState === 'open') this.ms.endOfStream(); } catch (e) {}
+      this.ms = null;
+    }
+    if (this.el && this.el.tagName === 'VIDEO') {
+      try { this.el.pause(); this.el.removeAttribute('src'); this.el.load(); } catch (e) {}
+    }
+    if (this.msUrl) {
+      try { URL.revokeObjectURL(this.msUrl); } catch (e) {}
+      this.msUrl = '';
+    }
+  }
+
+  _startStallWatchdog() {
+    this._stopStallWatchdog();
+    // 4G/5G 弱网停滞自愈: >1.8s 未收到帧自动请求新关键帧, >4.5s 重置 MSE 解码器
+    this.stallTimer = setInterval(() => {
+      if (!this.connected || !this.lastFrameAt) return;
+      const now = Date.now();
+      const gap = now - this.lastFrameAt;
+      if (gap > 1800 && now - this.lastIdrAt > 2500) {
+        this.lastIdrAt = now;
+        this.requestKeyFrame();
+        if (gap > 4500 && this.cap && this.cap.mode === 'mse') {
+          this._initMse();
+        }
+      }
+    }, 800);
+  }
+
+  _stopStallWatchdog() {
+    if (this.stallTimer) { clearInterval(this.stallTimer); this.stallTimer = 0; }
+  }
+
+  _teardownDecoder() {
+    this._stopStallWatchdog();
+    this._teardownWebCodecs();
+    this._teardownMse();
+  }
+
+  // ---- 几何与截图
+  getMediaRect() {
+    if (!this.el) return null;
+    const box = this.el.getBoundingClientRect();
+    const mw = (this.el.tagName === 'VIDEO' ? this.el.videoWidth : this.el.width)
+      || (this.meta && this.meta.w) || 0;
+    const mh = (this.el.tagName === 'VIDEO' ? this.el.videoHeight : this.el.height)
+      || (this.meta && this.meta.h) || 0;
+    return computeContainRect(box, mw, mh);
+  }
+
+  capturePngBlob(cb) {
+    if (!this.el) { cb(null); return; }
+    if (this.el.tagName === 'CANVAS') {
+      if (!this.el.width) { cb(null); return; }
+      this.el.toBlob(cb, 'image/png');
+      return;
+    }
+    const vw = this.el.videoWidth, vh = this.el.videoHeight;
+    if (!vw || !vh) { cb(null); return; }
+    const tmp = document.createElement('canvas');
+    tmp.width = vw; tmp.height = vh;
+    tmp.getContext('2d').drawImage(this.el, 0, 0, vw, vh);
+    tmp.toBlob(cb, 'image/png');
+  }
+
+  // ---- 低延迟直通输入 (复用同一条 WebSocket)
+  _sendJson(obj) {
+    if (!this.ws || this.ws.readyState !== 1) return false;
+    try { this.ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+  }
+
+  sendMove(fx, fy) {
+    return this._sendJson({ t: 'm', x: clamp01(fx), y: clamp01(fy) });
+  }
+
+  sendButton(btn, down, fx, fy) {
+    const msg = { t: 'b', btn, down: down ? 1 : 0 };
+    if (fx != null && fy != null) { msg.x = clamp01(fx); msg.y = clamp01(fy); }
+    return this._sendJson(msg);
+  }
+
+  sendClick(btn, fx, fy) {
+    return this._sendJson({ t: 'c', btn, x: clamp01(fx), y: clamp01(fy) });
+  }
+
+  sendWheel(dx, dy, fx, fy) {
+    const msg = { t: 'w', dx, dy };
+    if (fx != null && fy != null) { msg.x = clamp01(fx); msg.y = clamp01(fy); }
+    return this._sendJson(msg);
+  }
+
+  sendKey(ks, down) {
+    return this._sendJson({ t: 'k', ks, down: down ? 1 : 0 });
+  }
+
+  setPreset(preset) {
+    return this._sendJson({ t: 'cfg', preset });
+  }
+
+  requestKeyFrame() {
+    return this._sendJson({ t: 'idr' });
+  }
+}
+
+function clamp01(v) {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+
+/**
+ * 超低延迟 WebAudio PCM 播放器 (/ws/audio-low):
+ *   绕开浏览器 <audio> 的 ~5 秒缓冲, 维护 60~140ms 自适应抖动缓冲,
+ *   Android / Desktop / iOS Safari 明文 HTTP 均可稳定 ~80ms 延迟。
+ */
+export class LowLatencyAudioPlayer {
+  constructor(opts = {}) {
+    this.opts = opts;
+    this.ws = null;
+    this.ctx = null;
+    this.sampleRate = 24000;
+    this.channels = 1;
+    this.nextPlayTime = 0;
+    this.stopped = false;
+  }
+
+  static supported() {
+    return typeof window !== 'undefined' && !!(window.AudioContext || window.webkitAudioContext);
+  }
+
+  start(src = 'sys') {
+    this.stop();
+    if (!LowLatencyAudioPlayer.supported()) {
+      this.opts.onError?.('当前浏览器不支持 WebAudio');
+      return false;
+    }
+    this.stopped = false;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    try {
+      this.ctx = new AC({ latencyHint: 'interactive' });
+      if (this.ctx.state === 'suspended') {
+        const p = this.ctx.resume();
+        if (p && p.catch) p.catch(() => {});
+      }
+    } catch (e) {
+      this.opts.onError?.(e.message || 'AudioContext 初始化失败');
+      return false;
+    }
+    this.nextPlayTime = 0;
+
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws/audio-low?src=${encodeURIComponent(src)}`);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws || this.stopped || !this.ctx) return;
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.t === 'meta') {
+            this.sampleRate = msg.sampleRate || 24000;
+            this.channels = msg.channels || 1;
+          } else if (msg.t === 'err') {
+            this.opts.onError?.(msg.d || '音频流错误');
+          }
+        } catch (e) {}
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 2) {
+        this._schedulePcm(ev.data);
+      }
+    };
+    ws.onerror = () => {
+      if (this.ws !== ws || this.stopped) return;
+      this.opts.onError?.('低延迟音频连接失败');
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws || this.stopped) return;
+      this.ws = null;
+      this.opts.onClose?.();
+    };
+    return true;
+  }
+
+  _schedulePcm(ab) {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === 'closed') return;
+    if (ctx.state === 'suspended') {
+      const p = ctx.resume();
+      if (p && p.catch) p.catch(() => {});
+    }
+    const samples = ab.byteLength >> 1;
+    if (!samples) return;
+    const i16 = new Int16Array(ab, 0, samples);
+    const buf = ctx.createBuffer(1, samples, this.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < samples; i++) ch[i] = i16[i] / 32768;
+
+    const now = ctx.currentTime;
+    // 目标缓冲 65ms; 落伍或积压超过 220ms 时直接拉齐到 65ms, 永不累积延迟
+    if (this.nextPlayTime < now + 0.01 || this.nextPlayTime > now + 0.22) {
+      this.nextPlayTime = now + 0.065;
+    }
+    const node = ctx.createBufferSource();
+    node.buffer = buf;
+    node.connect(ctx.destination);
+    node.start(this.nextPlayTime);
+    this.nextPlayTime += buf.duration;
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.ws) {
+      const w = this.ws;
+      this.ws = null;
+      try { w.onclose = null; w.onerror = null; w.close(); } catch (e) {}
+    }
+    if (this.ctx) {
+      const c = this.ctx;
+      this.ctx = null;
+      try { c.close(); } catch (e) {}
+    }
+    this.nextPlayTime = 0;
+  }
+}
