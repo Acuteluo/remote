@@ -2,11 +2,8 @@
 // 只读, 没有 WebSocket —— 进来拉一次, 需要更新就点「刷新」。
 'use strict';
 const $ = (id) => document.getElementById(id);
-const esc = (t) => {
-  const d = document.createElement('div');
-  d.textContent = t == null ? '' : t;
-  return d.innerHTML;
-};
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const esc = (t) => String(t == null ? '' : t).replace(/[&<>"']/g, (c) => ESC_MAP[c]);
 
 let ALL = [], CATS = {}, COUNTS = {}, FILTER = 'all';
 

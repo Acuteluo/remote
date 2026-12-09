@@ -11,6 +11,19 @@ const fmtUp = (s) => {
 };
 
 let ws = null, reconnectTimer = 0, hist = [];
+let lastSnap = null;
+const ACC_COLOR = (getComputedStyle(document.documentElement)
+  .getPropertyValue('--acc').trim()) || '#4da3ff';
+
+function setHtml(el, html) {
+  if (!el || el._lastHtml === html) return;
+  el._lastHtml = html;
+  el.innerHTML = html;
+}
+function isCollapsedEl(el) {
+  const card = el && el.closest && el.closest('.card[data-card]');
+  return !!(card && card.classList.contains('collapsed'));
+}
 
 // ---- 信息面板的折叠 ----
 // 右上角一个倒三角(▼), 点一下收起、再点展开。状态**存服务端**
@@ -50,6 +63,7 @@ function initFold() {
       card.classList.toggle('collapsed', now);
       if (now) COLLAPSED[id] = true; else delete COLLAPSED[id];
       saveCollapsed();
+      if (!now && lastSnap) render(lastSnap);
     };
     b.addEventListener('click', (e) => { e.stopPropagation(); toggle(); });
     // 整行都能点 —— 手机上 18px 的三角太小了。标题里没有别的可点元素, 不会误触。
@@ -77,11 +91,15 @@ fetch('/api/config', { cache: 'no-store' })
 if (window.LoadTip) LoadTip.start(['页面', '样式', '状态通道', '首屏数据', '曲线']);
 
 function connect() {
+  if (connect._leaving || document.hidden) return;
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   clearTimeout(reconnectTimer);
   const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/status`);
   ws = socket;
-  socket.onopen = () => { if (window.LoadTip) LoadTip.step('状态通道'); };
+  socket.onopen = () => {
+    connect._retry = 0;
+    if (window.LoadTip) LoadTip.step('状态通道');
+  };
   socket.onmessage = (e) => {
     if (ws !== socket) return;
     try { render(JSON.parse(e.data)); } catch (err) {}
@@ -89,27 +107,40 @@ function connect() {
   socket.onclose = () => {
     if (ws !== socket) return;
     ws = null;
+    if (connect._leaving) return;
     $('clock').textContent = '连接断开, 重连中…';
-    if (!document.hidden) reconnectTimer = setTimeout(connect, 3000);
+    if (!document.hidden) {
+      const n = connect._retry || 0;
+      connect._retry = n + 1;
+      const delay = Math.min(8000, Math.round(1500 * Math.pow(1.6, n) + Math.random() * 400));
+      reconnectTimer = setTimeout(connect, delay);
+    }
   };
 }
 connect();
 
-// 切后台就断开: 这个流每 2s 要采一次全量状态(含 wmctrl/tailscale 子进程),
+// 切后台就断开: 这个流每 1s 要推一次全量状态,
 // 手机把标签页挂后台时还在跑纯属白烧 CPU, 会和远程桌面的图传抢资源。
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     clearTimeout(reconnectTimer);
     if (ws) { const old = ws; ws = null; try { old.close(); } catch (e) {} }
   } else {
+    connect._retry = 0;
     connect();
   }
+});
+window.addEventListener('pagehide', () => {
+  connect._leaving = true;
+  clearTimeout(reconnectTimer);
+  if (ws) { const old = ws; ws = null; try { old.onclose = null; old.close(); } catch (e) {} }
 });
 
 function barClass(p) { return p > 90 ? 'crit' : p > 70 ? 'hot' : ''; }
 
 let firstPaint = false;
 function render(s) {
+  lastSnap = s;
   if (!firstPaint) { firstPaint = true; if (window.LoadTip) LoadTip.step('首屏数据'); }
   $('clock').textContent = `${s.host} · ${s.time} · 在线`;
 
@@ -117,11 +148,11 @@ function render(s) {
   // 没告警时也渲染一条绿色的 —— 否则"一切正常"和"功能坏了"分不清。
   const alEl = $('alerts');
   const alerts = s.alerts || [];
-  alEl.innerHTML = alerts.length
+  setHtml(alEl, alerts.length
     ? alerts.map(a => `<div class="alert ${a.level}">` +
         `<span class="ai">${a.level === 'crit' ? '⛔' : '⚠️'}</span>` +
         `<span class="at">${esc(a.msg)}</span></div>`).join('')
-    : '<div class="alerts-ok">✓ 运行正常，没有需要处理的问题</div>';
+    : '<div class="alerts-ok">✓ 运行正常，没有需要处理的问题</div>');
 
   const chips = [];
   const cpuT = s.cpu ? s.cpu.total : 0;
@@ -151,8 +182,8 @@ function render(s) {
       s.vnc_clients > 2 ? 'bad' : s.vnc_clients > 1 ? 'warn' : 'ok']);
   }
   chips.push(['在线时长', fmtUp(s.uptime || 0), '']);
-  $('chips').innerHTML = chips.map(([k, v, c]) =>
-    `<span class="chip ${c}">${k} <b>${v}</b></span>`).join('');
+  setHtml($('chips'), chips.map(([k, v, c]) =>
+    `<span class="chip ${c}">${k} <b>${v}</b></span>`).join(''));
 
   // CPU
   if (s.cpu) {
@@ -222,98 +253,115 @@ function render(s) {
   $('uptime').textContent = fmtUp(s.uptime || 0);
 
   // 温度: 取前 8 个
-  const temps = (s.temps || []).slice(0, 8);
-  $('temps').innerHTML = temps.map(([n, v]) => {
-    const c = v > 85 ? 'bad' : v > 70 ? 'warn' : '';
-    return `<div class="kv"><span class="d">${n}</span><span style="color:var(--${c || 'fg'})">${v}°C</span></div>`;
-  }).join('') || '<div class="kv d">无传感器数据</div>';
+  const tempsEl = $('temps');
+  if (!isCollapsedEl(tempsEl)) {
+    const temps = (s.temps || []).slice(0, 8);
+    setHtml(tempsEl, temps.map(([n, v]) => {
+      const c = v > 85 ? 'bad' : v > 70 ? 'warn' : '';
+      return `<div class="kv"><span class="d">${n}</span><span style="color:var(--${c || 'fg'})">${v}°C</span></div>`;
+    }).join('') || '<div class="kv d">无传感器数据</div>');
+  }
 
   // 网络: 当前 Wi-Fi 一行(SSID + 信号) + 各网卡速率前 6 个
-  // WiFi 那行单独排版: 标签独占一行, 内容另起一行且允许换行。
-  // 原来跟别的指标一样挤在 .kv 的"标签左 / 值右"一行里, 而
-  // "SSID · 信号 84% (-58 dBm) · wlp0s20f3" 太长 —— 窄屏上标签被挤没,
-  // 看着就像和 WiFi 名字重叠了。
-  const wifiRow = s.wifi
-    ? '<div class="kv" style="display:block">' +
-      '<span class="d" style="display:block;margin-bottom:2px">WiFi</span>' +
-      '<span style="display:block;line-height:1.55;word-break:break-word">' +
-      esc(s.wifi.ssid || '(未命名)') +
-      ` · 信号 ${s.wifi.pct == null ? '--' : s.wifi.pct + '%'}` +
-      // dBm 是原始信号强度, 放括号里并弱化 —— 百分比才是给人看的那个数
-      `${s.wifi.level == null ? '' : ' <span style="color:var(--dim)">(' +
-        Number(s.wifi.level).toFixed(0) + ' dBm)</span>'}` +
-      // 网卡名不在这里重复: 下一行速率那个标签就是它(原来两行都写, 显得重复)
-      '</span></div>'
-    : '';
-  $('net').innerHTML = wifiRow + ((s.net || []).slice(0, 6).map(n =>
-    `<div class="kv"><span class="d">${n.if}</span><span>↓${fmtRate(n.rx)} ↑${fmtRate(n.tx)}</span></div>`
-  ).join('') || '<div class="kv d">无网卡数据</div>');
+  const netEl = $('net');
+  if (!isCollapsedEl(netEl)) {
+    const wifiRow = s.wifi
+      ? '<div class="kv" style="display:block">' +
+        '<span class="d" style="display:block;margin-bottom:2px">WiFi</span>' +
+        '<span style="display:block;line-height:1.55;word-break:break-word">' +
+        esc(s.wifi.ssid || '(未命名)') +
+        ` · 信号 ${s.wifi.pct == null ? '--' : s.wifi.pct + '%'}` +
+        `${s.wifi.level == null ? '' : ' <span style="color:var(--dim)">(' +
+          Number(s.wifi.level).toFixed(0) + ' dBm)</span>'}` +
+        '</span></div>'
+      : '';
+    setHtml(netEl, wifiRow + ((s.net || []).slice(0, 6).map(n =>
+      `<div class="kv"><span class="d">${n.if}</span><span>↓${fmtRate(n.rx)} ↑${fmtRate(n.tx)}</span></div>`
+    ).join('') || '<div class="kv d">无网卡数据</div>'));
+  }
 
   // 磁盘
-  $('disks').innerHTML = (s.disks || []).map(d => {
-    const used = d.total - d.free, p = d.total ? 100 * used / d.total : 0;
-    return `<div class="kv"><span class="d">${d.mp}</span><span>${fmtB(used)} / ${fmtB(d.total)} (${p.toFixed(0)}%)</span></div>
-      <div class="bar"><i class="${barClass(p)}" style="width:${p}%"></i></div>`;
-  }).join('') || '<div class="kv d">无挂载</div>';
+  const disksEl = $('disks');
+  if (!isCollapsedEl(disksEl)) {
+    setHtml(disksEl, (s.disks || []).map(d => {
+      const used = d.total - d.free, p = d.total ? 100 * used / d.total : 0;
+      return `<div class="kv"><span class="d">${d.mp}</span><span>${fmtB(used)} / ${fmtB(d.total)} (${p.toFixed(0)}%)</span></div>
+        <div class="bar"><i class="${barClass(p)}" style="width:${p}%"></i></div>`;
+    }).join('') || '<div class="kv d">无挂载</div>');
+  }
 
   // 电池/GPU
-  let bg = '';
-  if (s.battery) {
-    const bi2 = battInfo(s.battery);
-    bg += `<div class="kv"><span class="d">电池</span><span title="内核原始状态: ${
-      esc(s.battery.status)}${s.battery.ac == null ? '' : ' · 电源' + (s.battery.ac ? '已接' : '未接')}">` +
-      `${s.battery.cap}% · ${bi2.text}` +
-      (s.battery.watts != null ? ` · ${s.battery.watts.toFixed(1)}W` : '') + '</span></div>';
+  const batgpuEl = $('batgpu');
+  if (!isCollapsedEl(batgpuEl)) {
+    let bg = '';
+    if (s.battery) {
+      const bi2 = battInfo(s.battery);
+      bg += `<div class="kv"><span class="d">电池</span><span title="内核原始状态: ${
+        esc(s.battery.status)}${s.battery.ac == null ? '' : ' · 电源' + (s.battery.ac ? '已接' : '未接')}">` +
+        `${s.battery.cap}% · ${bi2.text}` +
+        (s.battery.watts != null ? ` · ${s.battery.watts.toFixed(1)}W` : '') + '</span></div>';
+    }
+    if (s.gpu) bg += `<div class="kv"><span class="d">核显频率</span><span>${s.gpu.cur} / ${s.gpu.max} MHz</span></div>`;
+    setHtml(batgpuEl, bg || '<div class="kv d">无数据</div>');
   }
-  if (s.gpu) bg += `<div class="kv"><span class="d">核显频率</span><span>${s.gpu.cur} / ${s.gpu.max} MHz</span></div>`;
-  $('batgpu').innerHTML = bg || '<div class="kv d">无数据</div>';
 
   // 进程表
   fillProc('tbl-cpu', s.top_cpu, 'cpu');
   fillProc('tbl-mem', s.top_mem, 'mem');
 
   // 窗口
-  $('windows').innerHTML = (s.windows || []).map((w) => {
-    const ic = w.icon
-      ? `<img class="win-ic" src="/api/icon?n=${encodeURIComponent(w.icon)}" alt="" loading="lazy">`
-      : `<span class="win-ic badge">${esc((w.app || w.cls || '?').trim().charAt(0).toUpperCase())}</span>`;
-    const title = (w.title || '').trim();
-    return `<div class="win-row">${ic}<span class="win-txt">` +
-      `<span class="win-app">${esc(w.app || w.cls || '?')}</span>` +
-      (title ? `<span class="win-title">${esc(title)}</span>` : '') +
-      `</span><span class="win-id">${esc(w.id)}</span></div>`;
-  }).join('') || '<div class="kv d">无可见窗口</div>';
+  const winEl = $('windows');
+  if (!isCollapsedEl(winEl)) {
+    setHtml(winEl, (s.windows || []).map((w) => {
+      const ic = w.icon
+        ? `<img class="win-ic" src="/api/icon?n=${encodeURIComponent(w.icon)}" alt="" loading="lazy">`
+        : `<span class="win-ic badge">${esc((w.app || w.cls || '?').trim().charAt(0).toUpperCase())}</span>`;
+      const title = (w.title || '').trim();
+      return `<div class="win-row">${ic}<span class="win-txt">` +
+        `<span class="win-app">${esc(w.app || w.cls || '?')}</span>` +
+        (title ? `<span class="win-title">${esc(title)}</span>` : '') +
+        `</span><span class="win-id">${esc(w.id)}</span></div>`;
+    }).join('') || '<div class="kv d">无可见窗口</div>');
+  }
 
   // 前台窗口 + 空闲时长 + 鼠标位置
   const ac = s.activity || {};
-  const aw = ac.active;
-  if (aw) {
-    const ic = aw.icon
-      ? `<img class="win-ic" src="/api/icon?n=${encodeURIComponent(aw.icon)}" alt="">`
-      : `<span class="win-ic badge">${esc((aw.app || aw.cls || '?').trim().charAt(0).toUpperCase())}</span>`;
-    $('active-win').innerHTML = `<div class="win-row">${ic}<span class="win-txt">` +
-      `<span class="win-app">${esc(aw.app || aw.cls || '(未知应用)')}</span>` +
-      (aw.title ? `<span class="win-title">${esc(aw.title)}</span>` : '') +
-      `</span><span class="win-id">${esc(aw.id)}</span></div>`;
-  } else {
-    $('active-win').innerHTML = '<div class="kv d">拿不到前台窗口</div>';
+  const awEl = $('active-win');
+  if (!isCollapsedEl(awEl)) {
+    const aw = ac.active;
+    if (aw) {
+      const ic = aw.icon
+        ? `<img class="win-ic" src="/api/icon?n=${encodeURIComponent(aw.icon)}" alt="">`
+        : `<span class="win-ic badge">${esc((aw.app || aw.cls || '?').trim().charAt(0).toUpperCase())}</span>`;
+      setHtml(awEl, `<div class="win-row">${ic}<span class="win-txt">` +
+        `<span class="win-app">${esc(aw.app || aw.cls || '(未知应用)')}</span>` +
+        (aw.title ? `<span class="win-title">${esc(aw.title)}</span>` : '') +
+        `</span><span class="win-id">${esc(aw.id)}</span></div>`);
+    } else {
+      setHtml(awEl, '<div class="kv d">拿不到前台窗口</div>');
+    }
+    $('idle').textContent = ac.idle_ms == null ? '--' : fmtIdle(ac.idle_ms);
+    $('mouse-pos').textContent = ac.mouse ? (ac.mouse.x + ', ' + ac.mouse.y) : '--';
   }
-  $('idle').textContent = ac.idle_ms == null ? '--' : fmtIdle(ac.idle_ms);
-  $('mouse-pos').textContent = ac.mouse ? (ac.mouse.x + ', ' + ac.mouse.y) : '--';
 
   // Tailscale
-  $('peers').innerHTML = (s.peers || []).map(p =>
-    `<div class="kv"><span><i class="dot ${p.online ? 'on' : 'off'}"></i>${esc(p.host)}${p.self ? ' (本机)' : ''}</span>
-     <span class="d">${p.ip} · ${esc(p.os)}</span></div>`
-  ).join('') || '<div class="kv d">tailscale 未运行</div>';
+  const peersEl = $('peers');
+  if (!isCollapsedEl(peersEl)) {
+    setHtml(peersEl, (s.peers || []).map(p =>
+      `<div class="kv"><span><i class="dot ${p.online ? 'on' : 'off'}"></i>${esc(p.host)}${p.self ? ' (本机)' : ''}</span>
+       <span class="d">${p.ip} · ${esc(p.os)}</span></div>`
+    ).join('') || '<div class="kv d">tailscale 未运行</div>');
+  }
 }
 
 function fillProc(id, rows, key) {
-  $(id).innerHTML = '<tr><th>PID</th><th>名称</th><th class="num">' +
+  const el = $(id);
+  if (!el || isCollapsedEl(el)) return;
+  setHtml(el, '<tr><th>PID</th><th>名称</th><th class="num">' +
     (key === 'cpu' ? 'CPU%' : '内存') + '</th><th></th></tr>' +
     (rows || []).map(r => `<tr><td>${r.pid}</td><td style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.name)}</td>` +
       `<td class="num">${key === 'cpu' ? r.cpu.toFixed(1) : fmtB(r.mem)}</td>` +
-      `<td class="num"><button class="kbtn" data-pid="${r.pid}">结束</button></td></tr>`).join('');
+      `<td class="num"><button class="kbtn" data-pid="${r.pid}">结束</button></td></tr>`).join(''));
 }
 
 // "上次键鼠操作是多久以前"。
@@ -358,19 +406,20 @@ function battInfo(b) {
   return { text: text, level: level };
 }
 
-function esc(t) { const d = document.createElement('div'); d.textContent = t == null ? '' : t; return d.innerHTML; }
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function esc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, (c) => ESC_MAP[c]); }
 
 let histDrawn = false;
 function drawHist() {
-  const cv = $('cpu-hist'), ctx = cv.getContext('2d');
+  const cv = $('cpu-hist');
+  if (!cv || isCollapsedEl(cv)) return;
+  const ctx = cv.getContext('2d');
   if (!histDrawn) { histDrawn = true; if (window.LoadTip) LoadTip.step('曲线'); }
   const W = cv.width, H = cv.height;
   ctx.clearRect(0, 0, W, H);
   if (hist.length < 2) return;
   const span = hist.length - 1;
-  // CPU 曲线的颜色也跟着主题色走(原来写死默认蓝)
-  ctx.strokeStyle = (getComputedStyle(document.documentElement)
-    .getPropertyValue('--acc').trim()) || '#4da3ff';
+  ctx.strokeStyle = ACC_COLOR;
   ctx.lineWidth = 2; ctx.beginPath();
   hist.forEach((v, i) => {
     const x = i / span * W, y = H - Math.min(100, v) / 100 * (H - 4) - 2;

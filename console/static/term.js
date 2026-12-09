@@ -31,11 +31,13 @@ term.loadAddon(fit);
 term.open(document.getElementById('terminal'));
 
 let ws = null, reconnectTimer = 0;
+let lastCols = 0, lastRows = 0, fitTimer = 0;
 
 function wsSend(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 
 function connect() {
   clearTimeout(reconnectTimer);
+  if (connect._leaving || document.hidden) return;
   if (ws && ws.readyState < 2) {
     ws.onclose = null;
     try { ws.close(); } catch (e) {}
@@ -46,9 +48,10 @@ function connect() {
   socket.binaryType = 'arraybuffer';
   socket.onopen = () => {
     if (ws !== socket) return;
+    connect._retry = 0;
     // 不写死家目录: 换台机器/换个用户就错了。bash 起来后自己会打印提示符, 这里不用多说。
     statusEl.textContent = '已连接';
-    doFit();
+    doFit(true);
     term.focus();
   };
   socket.onmessage = (e) => {
@@ -73,24 +76,52 @@ function connect() {
   };
   socket.onclose = () => {
     if (ws !== socket) return;
+    ws = null;
+    if (connect._leaving) return;
     statusEl.textContent = '连接断开';
-    reconnectTimer = setTimeout(connect, 2000);
+    if (!document.hidden) {
+      const n = connect._retry || 0;
+      connect._retry = n + 1;
+      const delay = Math.min(8000, Math.round(1000 * Math.pow(1.8, n) + Math.random() * 400));
+      reconnectTimer = setTimeout(connect, delay);
+    }
   };
   socket.onerror = () => {
     if (ws === socket) statusEl.textContent = '连接出错';
   };
 }
 
-function doFit() {
+function doFit(force = false) {
   try {
     fit.fit();
-    wsSend({ t: 'r', c: term.cols, r: term.rows });
+    if (force || term.cols !== lastCols || term.rows !== lastRows) {
+      lastCols = term.cols;
+      lastRows = term.rows;
+      wsSend({ t: 'r', c: term.cols, r: term.rows });
+    }
   } catch (e) {}
 }
 
+function scheduleFit() {
+  clearTimeout(fitTimer);
+  fitTimer = setTimeout(() => {
+    requestAnimationFrame(() => doFit(false));
+  }, 80);
+}
+
 term.onData((d) => wsSend({ t: 'i', d }));
-window.addEventListener('resize', () => { doFit(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) doFit(); });
+window.addEventListener('resize', scheduleFit);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    if (!ws || ws.readyState > 1) { connect._retry = 0; connect(); }
+    else scheduleFit();
+  }
+});
+window.addEventListener('pagehide', () => {
+  connect._leaving = true;
+  clearTimeout(reconnectTimer);
+  if (ws) { const old = ws; ws = null; try { old.onclose = null; old.close(); } catch (e) {} }
+});
 
 const SEQ = {
   esc: '\x1b', tab: '\t', 'ctrl-c': '\x03', 'ctrl-d': '\x04', 'ctrl-u': '\x15',

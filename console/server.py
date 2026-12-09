@@ -2382,6 +2382,23 @@ class Collector:
         snap["alerts"] = self.alerts(snap)
         return snap
 
+    def snapshot_json(self, ttl=0.8):
+        """带短 TTL 共享缓存的 JSON 快照: 多端同时开首页时只采一次、序列化一次。"""
+        lock = getattr(self, "_snap_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._snap_lock = lock
+            self._snap_at = 0.0
+            self._snap_json = ""
+        now = time.monotonic()
+        with lock:
+            if self._snap_json and (now - self._snap_at) < ttl:
+                return self._snap_json
+            payload = json.dumps(self.snapshot(), ensure_ascii=False)
+            self._snap_at = time.monotonic()
+            self._snap_json = payload
+            return payload
+
 
 try:
     silent_sink_release()      # 启动清理: 以前版本可能留下 meow_silent, 别再影响系统
@@ -2501,6 +2518,26 @@ def ws_term_bridge(ws):
                     data = os.read(fd, 65536)
                     if not data:
                         break
+                    # 突发大输出合并(最多等 4ms 或凑满 64KB):
+                    # 单键回显无后续数据 -> 4ms 内无阻塞或立刻发; 刷屏日志减少 5~10x WS 帧开销
+                    if len(data) < 65536:
+                        chunks = [data]
+                        total = len(data)
+                        deadline = time.monotonic() + 0.004
+                        while total < 65536:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            r2, _, _ = select.select([fd], [], [], rem)
+                            if not r2:
+                                break
+                            more = os.read(fd, 65536 - total)
+                            if not more:
+                                break
+                            chunks.append(more)
+                            total += len(more)
+                        if len(chunks) > 1:
+                            data = b"".join(chunks)
                     ws.send_binary(data)
             except OSError:
                 pass
@@ -2510,6 +2547,12 @@ def ws_term_bridge(ws):
                     ws.sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+
+        try:
+            if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+                ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
+        except OSError:
+            pass
 
         pty_thread = threading.Thread(target=pty_reader, daemon=True)
         pty_thread.start()
@@ -3178,9 +3221,13 @@ def ws_status_push(ws):
 
     threading.Thread(target=reader, daemon=True).start()
     try:
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
+    except OSError:
+        pass
+    try:
         while ws.alive and not stop.is_set():
-            snap = COLLECTOR.snapshot()
-            ws.send_text(json.dumps(snap, ensure_ascii=False))
+            ws.send_text(COLLECTOR.snapshot_json())
             stop.wait(1.0)
     except (WSClosed, OSError):
         pass
@@ -3200,14 +3247,14 @@ def ws_status_push(ws):
 CAM_DEFAULT_DEV = "/dev/video0"
 CAM_DEFAULT_SIZE = "640x480"
 CAM_DEFAULT_FPS = 12
-CAM_MAX_FPS = 30
+CAM_MAX_FPS = 60
 # 摄像头驱动的**实际**输出速率(它会忽略 -framerate, 实测 27~28fps)。
 # 写进 ffmpeg 是为了让 -r 的丢帧换算有个对的基准。
 CAM_INPUT_FPS = 30
 # MJPEG 质量(ffmpeg 的 -q:v, 越小越好)。5 相对摄像头原生图 PSNR 44.9dB,
 # 肉眼分辨不出, 体积只有它的 1/3.6。
 CAM_QUALITY = 5
-_CAM_SIZES = ("320x240", "640x480", "1280x720")
+_CAM_SIZES = ("320x240", "640x480", "1280x720", "1920x1080")
 # 「还有人在看吗」的**唯一判据是前端 JS 主动发来的心跳**, 不是 WebSocket 的 pong:
 # 浏览器/系统的网络栈会自动回 pong, 哪怕页面早就切到后台、JS 已经被挂起。
 # 所以 JS 心跳一停(切后台/锁屏/离开), 就当没人看, 关掉摄像头。
@@ -3388,10 +3435,12 @@ def _cam_start(dev, size, fps, first_timeout=4.0):
     """起一个 ffmpeg 并等到拿到第一帧。返回 (proc, queue, err)。"""
     q = queue.Queue(maxsize=64)          # 有上限: 客户端卡住时别让帧堆爆内存
     last_err = ""
+    pdeath = getattr(STREAM_ENGINE, "_set_pdeathsig", None) if STREAM_ENGINE else None
     for args in _cam_attempts(dev, size, fps):
         try:
             p = subprocess.Popen(args, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=x_env())
+                                 stderr=subprocess.PIPE, env=x_env(),
+                                 preexec_fn=pdeath)
         except OSError as e:
             last_err = f"{e.__class__.__name__}: {e}"
             continue
@@ -3420,6 +3469,14 @@ def _cam_start(dev, size, fps, first_timeout=4.0):
         except queue.Empty:
             first = None
         if first is not None:
+            # 后台持续排空 stderr, 避免长时采集写满 64KB 管道导致 ffmpeg 卡死
+            def _drain_stderr(pipe=p.stderr):
+                try:
+                    while pipe.read(4096):
+                        pass
+                except (OSError, ValueError):
+                    pass
+            threading.Thread(target=_drain_stderr, daemon=True).start()
             q.put(first)                  # 放回去, 让推送循环统一发
             return p, q, ""
         # 这组参数没出帧 —— 收一下 ffmpeg 的报错再试下一组
@@ -3663,6 +3720,9 @@ def ws_cam_bridge(ws, dev=None, size=None, fps=None):
         # 10s 这个值两头都要顾: 客户端不再收数据时 sendall 要尽快超时(别白开着
         # 摄像头), 同时又不会把浏览器的控制帧读成半截(心跳/close 都是几字节, 一次到)。
         ws.sock.settimeout(CAM_IO_TIMEOUT)
+        # 限制内核发送缓冲, 防止 4G/5G 弱网下积压十几帧旧 JPEG 造成延迟飙升
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
     except OSError:
         pass
 
@@ -4243,15 +4303,22 @@ def audio_pick_source(mode="auto", seconds=0.9):
 
 
 def _audio_label(src):
-    """给音频设备一个短一点的、能区分内置/外接的显示名。"""
+    """给音频设备一个短一点的、能区分内置/外接/DMIC的显示名。"""
     if not src:
         return ""
-    if "usb-" in src.lower():
+    low = src.lower()
+    if "usb-" in low:
         where = "外接USB"
-    elif "pci-" in src or "platform-" in src:
+    elif "bluez" in low:
+        where = "蓝牙麦"
+    elif "pci-" in low or "platform-" in low:
         where = "内置"
     else:
         where = ""
+    if "capture.6.0" in low or "dmic" in low:
+        return f"{where} 数字麦克风(DMIC)".strip()
+    if "capture.0.0" in low:
+        return f"{where} 模拟/耳机麦".strip()
     tail = ".".join(src.split(".")[-3:])
     return f"{where} {tail}".strip()
 
@@ -4312,6 +4379,10 @@ def audio_list_mics(seconds=0.7):
         if src in seen:
             continue
         seen.add(src)
+        # 内置 DMIC 在 PipeWire 下常默认 Mute: yes, 必须先取消静音再试采,
+        # 否则会被误判为 -91dB 不可用!
+        if kind == "pulse" and src != "default":
+            audio_unmute(src)
         cands.append((kind, src))
     levels = audio_probe_candidates(cands, seconds)
     return [{
@@ -5239,7 +5310,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (OSError, ValueError):
             return False
 
-    def _serve_audio(self, src="default", sid=""):
+    def _serve_audio(self, src="default", sid="", dev="", dev_kind=""):
         """把麦克风的声音编码成 MP3, 边采边以 chunked 方式推给浏览器。"""
         if not shutil.which(FFMPEG):
             self._json({"ok": False, "err": "未安装 ffmpeg, 无法采集声音"})
@@ -5269,18 +5340,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             mode = "mic"          # 麦克风(环境音)
         kind = "pulse"
         if mode == "mic":
-            # 麦克风要先确认**真的能用** —— 设备存在不代表采得到声音。
-            # 没有可用的就明确拒绝, 别让前端收到一段纯静音的流还以为成功了。
-            # 用缓存版本, 别重复探两遍(每次探测都要真开设备试采)。
             mics = audio_list_mics_cached()
-            mic = next((m for m in mics if m["usable"]), None)
-            if mic is None:
-                audit("audio", f"麦克风不可用(检测到 {len(mics)} 个设备, 都采不到声音)")
-                self._json({"ok": False, "err":
-                            "没有可用的麦克风(设备可能被占用/未初始化), 无法收音"})
-                return
-            kind, src = mic["kind"], mic["src"]
-            audit("audio", f"选源(mic): {kind}:{src}")
+            if dev:
+                matched = next((m for m in mics if m["src"] == dev), None)
+                if matched:
+                    kind, src = matched["kind"], matched["src"]
+                else:
+                    kind = dev_kind if dev_kind in ("pulse", "alsa") else "pulse"
+                    src = dev
+                audit("audio", f"指定麦克风(mic): {kind}:{src}")
+            else:
+                mic = next((m for m in mics if m["usable"]), None)
+                if mic is None:
+                    audit("audio", f"麦克风不可用(检测到 {len(mics)} 个设备, 都采不到声音)")
+                    self._json({"ok": False, "err":
+                                "没有可用的麦克风(设备可能被占用/未初始化), 无法收音"})
+                    return
+                kind, src = mic["kind"], mic["src"]
+                audit("audio", f"选源(mic): {kind}:{src}")
         elif mode != "auto" or src in (None, "", "default"):
             if _null_forced:
                 kind, src = "pulse", NULL_SINK + ".monitor"
@@ -5680,8 +5757,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 else:
                     q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                     mode = q.get("src", ["sys"])[0]
+                    req_dev = (q.get("dev") or [""])[0]
+                    req_kind = (q.get("kind") or [""])[0]
+                    if mode in ("mic", "microphone"):
+                        def _pick_mic(_m):
+                            mics = audio_list_mics_cached()
+                            if req_dev:
+                                matched = next((m for m in mics if m["src"] == req_dev), None)
+                                k = matched["kind"] if matched else (req_kind if req_kind in ("pulse", "alsa") else "pulse")
+                                s = matched["src"] if matched else req_dev
+                                if k == "pulse" and s != "default":
+                                    audio_unmute(s)
+                                return (k, s, "")
+                            mic = next((m for m in mics if m["usable"]), None)
+                            if mic is None:
+                                return (None, None,
+                                        "没有可用的麦克风(设备可能被占用/未初始化), 无法收音")
+                            if mic["kind"] == "pulse" and mic["src"] != "default":
+                                audio_unmute(mic["src"])
+                            return (mic["kind"], mic["src"], "")
+                        picker = _pick_mic
+                        norm_mode = "mic"
+                    else:
+                        def _pick_sys(m):
+                            kind, src, tried = audio_pick_source_cached(m)
+                            if kind == "pulse" and src and src != "default":
+                                audio_unmute(src)
+                            return (kind, src, tried)
+                        picker = _pick_sys
+                        norm_mode = "sys"
                     STREAM_ENGINE.ws_audio_low_bridge(
-                        ws, FFMPEG, audio_pick_source_cached, audit_fn=audit, mode=mode
+                        ws, FFMPEG, picker, audit_fn=audit, mode=norm_mode,
+                        x_env_fn=x_env, page_seen=_page_seen,
                     )
         elif path == "/api/vnc/network":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -5805,13 +5912,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # 断开(关页面/点停止)时 ffmpeg 立刻收工。
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             self._serve_audio(src=(q.get("src") or ["default"])[0],
-                              sid=(q.get("sid") or [""])[0])
+                              sid=(q.get("sid") or [""])[0],
+                              dev=(q.get("dev") or [""])[0],
+                              dev_kind=(q.get("kind") or [""])[0])
         elif path == "/ws/cam":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             g = lambda k: (q.get(k) or [None])[0]
             ws = self._ws(protocols=["binary"])
             if ws:
                 ws_cam_bridge(ws, dev=g("dev"), size=g("size"), fps=g("fps"))
+        elif path == "/ws/cam-stream":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            g = lambda k: (q.get(k) or [None])[0]
+            ws = self._ws()
+            if ws:
+                if not STREAM_ENGINE:
+                    ws.close()
+                else:
+                    devs = cam_devices()
+                    dev = g("dev")
+                    size = g("size") or CAM_DEFAULT_SIZE
+                    try:
+                        fps = int(g("fps") or CAM_DEFAULT_FPS)
+                    except (TypeError, ValueError):
+                        fps = CAM_DEFAULT_FPS
+                    fps = max(5, min(CAM_MAX_FPS, fps))
+                    if size not in _CAM_SIZES:
+                        size = CAM_DEFAULT_SIZE
+                    if not devs:
+                        _cam_send_err(ws, "没有找到摄像头设备 (/dev/video*)")
+                    else:
+                        if not dev or dev not in devs:
+                            dev = devs[0]
+                        STREAM_ENGINE.ws_cam_h264_bridge(
+                            ws, FFMPEG, dev=dev, size=size, fps=fps,
+                            fmt=g("fmt") or "annexb",
+                            cam_lock=_cam_lock, cam_session=_cam_session,
+                            cam_release_fn=_cam_release_current,
+                            cam_auto_exposure_fn=_cam_auto_exposure,
+                            x_env_fn=x_env, page_seen=_page_seen,
+                            viewer_timeout=CAM_VIEWER_TIMEOUT,
+                            ping_every=CAM_PING_EVERY,
+                            io_timeout=CAM_IO_TIMEOUT,
+                            audit_fn=audit,
+                        )
         else:
             self._html(404, "<h1>404</h1>")
 
