@@ -31,14 +31,55 @@ export function isEditableTarget(el) {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
 }
 
-export function keysymForKey(key) {
+export function keysymForKey(key, code = '') {
   if (SPECIAL_KEY_MAP[key]) return SPECIAL_KEY_MAP[key];
   if (typeof key === 'string' && key.length === 1) {
     const cp = key.codePointAt(0);
     if (cp >= 0x20 && cp <= 0xff) return [cp, 'Key' + key.toUpperCase()];
     if (cp > 0xff) return [0x01000000 | cp, 'VoidSymbol'];
   }
+  // iPadOS / macOS 下按 Option(Alt)+字母 时 e.key 常变成 Dead 或特殊符号, 用 e.code 还原真实键位
+  if (typeof code === 'string') {
+    if (/^Key[A-Z]$/.test(code)) {
+      const ch = code.charAt(3).toLowerCase();
+      return [ch.codePointAt(0), code];
+    }
+    if (/^Digit[0-9]$/.test(code)) {
+      const ch = code.charAt(5);
+      return [ch.codePointAt(0), code];
+    }
+  }
   return null;
+}
+
+/**
+ * 发送带修饰键的快捷键组合(供全局蓝牙键盘监听与 #vnc-kb 聚焦态共同复用)。
+ * 返回 true 表示已拦截并发送。
+ */
+export function dispatchShortcutKey(e, sendKey) {
+  if (!e || MOD_KEYS.has(e.key)) return false;
+  const hasMod = !!(e.ctrlKey || e.altKey || e.metaKey);
+  const spec = SPECIAL_KEY_MAP[e.key];
+  // 仅当带修饰键、或是 F1-F12 / 带 Shift 的功能键时走本函数
+  const isFnKey = /^F([1-9]|1[0-2])$/.test(e.key || '');
+  if (!hasMod && !isFnKey && !(spec && e.shiftKey)) return false;
+
+  const mapped = keysymForKey(e.key, hasMod ? e.code : '');
+  if (!mapped) return false;
+
+  e.preventDefault?.();
+  const [ks, code] = mapped;
+  const mods = [];
+  if (e.ctrlKey) mods.push([0xffe3, 'ControlLeft']);
+  if (e.altKey) mods.push([0xffe9, 'AltLeft']);
+  if (e.shiftKey && (spec || hasMod)) mods.push([0xffe1, 'ShiftLeft']);
+  if (e.metaKey) mods.push([0xffeb, 'MetaLeft']);
+
+  for (const [mks, mc] of mods) sendKey(mks, mc, true);
+  sendKey(ks, code, true);
+  sendKey(ks, code, false);
+  for (let i = mods.length - 1; i >= 0; i--) sendKey(mods[i][0], mods[i][1], false);
+  return true;
 }
 
 /**
@@ -72,7 +113,7 @@ export function attachHardwareKeyboard(opts) {
       return;
     }
 
-    const mapped = keysymForKey(e.key);
+    const mapped = keysymForKey(e.key, hasMod ? e.code : '');
     if (!mapped) return;
 
     e.preventDefault();
