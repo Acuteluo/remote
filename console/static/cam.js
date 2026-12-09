@@ -8,16 +8,21 @@
        离开页面(pagehide / 切后台)同样立刻停; 下次进来又是默认关。
      - 收音电平旁边实时报 dB; 另有"画面 / 声音是多少秒以前的"两个实时读数。
 */
+import { StreamClient, LowLatencyAudioPlayer } from './stream.js';
+
 (() => {
   const $ = (id) => document.getElementById(id);
-  const img = $('cam-img'), hint = $('cam-hint'), st = $('cam-status'), errEl = $('cam-err');
+  const mediaWrap = $('cam-media'), img = $('cam-img'), h264Box = $('cam-h264-box');
+  const hint = $('cam-hint'), st = $('cam-status'), errEl = $('cam-err');
   const btnSwitch = $('cam-switch'), btnReconnect = $('cam-reconnect');
-  const selSize = $('cam-size'), selFps = $('cam-fps');
+  const selCodec = $('cam-codec'), selSize = $('cam-size'), selFps = $('cam-fps');
+  const selMic = $('cam-mic-sel'), btnMicScan = $('cam-mic-scan');
   const osd = $('cam-osd');
   const swVideo = $('cam-video-sw'), swMic = $('cam-mic-sw'), swMicFs = $('cam-fs-mic');
   const videoBox = $('cam-video-box'), micBox = $('cam-mic-box');
   const lagV = $('cam-lag-v'), lagA = $('cam-lag-a'), lagFps = $('cam-lag-fps');
   const btnFs = $('cam-fs'), btnSnap = $('cam-snap'), btnFsSnap = $('cam-fs-snap');
+  const ctrlBar = $('cam-ctrl-bar'), fsTop = $('cam-fs-top'), btnVolMute = $('cam-vol-mute');
 
   // 设备列表由服务端下发(已过滤掉不能采集的 metadata 节点); 默认就是第 0 个 ——
   // 笔记本自带摄像头通常编号最小, 也就是它。
@@ -38,10 +43,11 @@
   // —— 用户明确要求"下次再点进来默认关闭"。
   let videoOn = false, micOn = false;
   let leaving = false;            // 页面正在走(pagehide/beforeunload)
-  let ws = null, timer = 0, retry = 0, lastBusy = false;
+  let ws = null, streamClient = null, activeCodec = 'mjpeg';
+  let timer = 0, retry = 0, lastBusy = false;
   let prevUrl = null;             // 上一帧的 objectURL, 显示新帧后释放, 防内存泄漏
   let frames = 0, bytes = 0, tickAt = Date.now(), startedAt = 0;
-  let curDev = '', curSize = '', curSetFps = '';
+  let curDev = '', curSize = '', curSetFps = '', curEncLabel = '';
 
   // "画面是多少毫秒以前的": 服务端每帧带一个发送时刻(服务端时钟),
   // 这里用 clockOff 把它换算到本机时钟上(见 syncClock)。
@@ -108,12 +114,15 @@
       `${clock}　·　<b class="${lvF}">${realFps}</b> fps` +
       `　·　<b class="${lvLagVideo(lag)}">${fmtLag(lag)} 前</b>` +
       `　·　<b>${kbps}</b> KB/s\n` +
-      `${curSize || '--'} @ ${curSetFps || '--'}fps　·　已连 ${dur}` +
+      `${curSize || '--'} @ ${curSetFps || '--'}fps` +
+      (curEncLabel ? ` (${curEncLabel})` : '') +
+      `　·　已连 ${dur}` +
       (zScale > 1.01 ? `　·　<b>×${zScale.toFixed(1)}</b>` : '') +
       `　·　${curDev ? devLabel(curDev) : '--'}`;
   }
 
   // 记住上次的选择(只记**参数**, 不记开关状态); 上次那个摄像头拔掉了就回默认的
+  let savedMicDev = '';
   try {
     const s = JSON.parse(localStorage.getItem('meow_cam') || '{}');
     if (s.dev) {
@@ -122,13 +131,20 @@
     }
     if (s.size) selSize.value = s.size;
     if (s.fps) selFps.value = s.fps;
+    if (selCodec && (s.codec === 'h264' || s.codec === 'mjpeg')) selCodec.value = s.codec;
+    if (typeof s.micDev === 'string') savedMicDev = s.micDev;
   } catch (e) { /* 无所谓 */ }
+  if (selCodec && !StreamClient.supported()) {
+    selCodec.value = 'mjpeg';
+  }
 
   const save = () => {
     try {
       localStorage.setItem('meow_cam', JSON.stringify(
         { dev: DEVS[devIdx] || '', size: selSize.value, fps: selFps.value,
-          vol: Number(volEl.value) || 80 }));
+          codec: selCodec ? selCodec.value : 'mjpeg',
+          micDev: selectedMicSrc(),
+          vol100: Number(volEl.value) }));
     } catch (e) { /* 无所谓 */ }
   };
 
@@ -156,14 +172,21 @@
   function clearFrame() {
     if (prevUrl) { URL.revokeObjectURL(prevUrl); prevUrl = null; }
     img.removeAttribute('src');
-    curDev = ''; startedAt = 0; frames = 0; bytes = 0;
-    frameSentAt = 0; curFrameAge = null;
+    if (h264Box) h264Box.innerHTML = '';
+    curDev = ''; curEncLabel = ''; startedAt = 0; frames = 0; bytes = 0;
+    frameSentAt = 0; frameArrivedAt = 0; curFrameAge = null;
   }
 
   function closeWs() {
-    if (!ws) return;
-    try { ws.onclose = null; ws.close(); } catch (e) { /* ignore */ }
-    ws = null;
+    if (ws) {
+      try { ws.onclose = null; ws.close(); } catch (e) { /* ignore */ }
+      ws = null;
+    }
+    if (streamClient) {
+      const sc = streamClient;
+      streamClient = null;
+      try { sc.disconnect(); } catch (e) { /* ignore */ }
+    }
   }
 
   // 开关 + 页面状态: 现在到底该不该采集
@@ -182,7 +205,7 @@
     timer = setTimeout(connect, d);
   }
 
-  function connect() {
+  function connect(forceMjpeg = false) {
     if (!wantVideo()) return;
     clearTimeout(timer);
     resetZoom();          // 换设备/换分辨率后画面尺寸变了, 旧的缩放比例没意义
@@ -191,6 +214,71 @@
     st.textContent = '连接中…';
     hint.textContent = '正在连接摄像头…';
     hint.style.display = 'flex';
+
+    const wantH264 = !forceMjpeg && (!selCodec || selCodec.value === 'h264')
+      && StreamClient.supported() && !!h264Box;
+    if (wantH264) {
+      activeCodec = 'h264';
+      img.hidden = true;
+      h264Box.hidden = false;
+      const dev = DEVS[devIdx] || '/dev/video0';
+      const size = selSize.value;
+      const fps = selFps.value;
+      let fellBack = false;
+      const sc = new StreamClient(h264Box, {
+        onConnect: (m) => {
+          if (streamClient !== sc) return;
+          retry = 0;
+          curDev = m.dev || dev;
+          curSize = (m.w && m.h) ? `${m.w}x${m.h}` : size;
+          curSetFps = String(m.fps || fps);
+          curEncLabel = m.encoder === 'h264_vaapi' ? 'H.264 核显' : 'H.264';
+          startedAt = Date.now(); frames = 0; bytes = 0; tickAt = Date.now();
+          st.textContent = `${curDev} · ${curSize} @ ${curSetFps}fps · ${curEncLabel}`;
+          sc.sendHeartbeat();
+        },
+        onFrame: (tsMs, byteLen) => {
+          if (streamClient !== sc) return;
+          hint.style.display = 'none';
+          frames++;
+          bytes += byteLen || 0;
+          frameSentAt = tsMs || 0;
+          frameArrivedAt = Date.now();
+        },
+        onError: (msg) => {
+          if (streamClient !== sc || fellBack) return;
+          lastBusy = /占用|busy/i.test(msg || '');
+          // 若设备被占用直接提示; 其他 H.264 异常自动回退 MJPEG 保证能看
+          if (!lastBusy) {
+            fellBack = true;
+            closeWs();
+            connect(true);
+            return;
+          }
+          errEl.textContent = '⚠ ' + msg;
+          hint.textContent = msg;
+          hint.style.display = 'flex';
+          st.textContent = '被占用';
+        },
+        onClose: () => {
+          if (streamClient !== sc || fellBack) return;
+          streamClient = null;
+          schedule();
+        },
+      });
+      streamClient = sc;
+      const ok = sc.connect('', '', (cap, proto) => {
+        const p = new URLSearchParams({ dev, size, fps, fmt: cap.fmt });
+        return `${proto}://${location.host}/ws/cam-stream?${p}`;
+      });
+      if (ok) return;
+      streamClient = null;
+    }
+
+    activeCodec = 'mjpeg';
+    img.hidden = false;
+    if (h264Box) h264Box.hidden = true;
+    curEncLabel = 'MJPEG';
     try {
       ws = new WebSocket(url());
     } catch (e) {
@@ -208,8 +296,9 @@
           frameSentAt = j.s || 0;
         } else if (j.t === 'start') {
           curDev = j.dev; curSize = j.size; curSetFps = String(j.fps);
+          curEncLabel = 'MJPEG';
           startedAt = Date.now(); frames = 0; bytes = 0; tickAt = Date.now();
-          st.textContent = `${j.dev} · ${j.size} @ ${j.fps}fps`;
+          st.textContent = `${j.dev} · ${j.size} @ ${j.fps}fps · MJPEG`;
           hb();          // 立刻报一次"有人在看", 别让服务端白等一个心跳周期
         } else if (j.t === 'err') {
           lastBusy = /占用|busy/i.test(j.d || '');
@@ -226,17 +315,15 @@
     ws.onerror = () => { /* onclose 会接手 */ };
   }
 
-  // 心跳: 告诉服务端"我还看着呢"。服务端**只认这个**, 不认 WebSocket 的 pong ——
-  // 浏览器/系统的网络栈在页面切到后台、JS 已经被挂起时照样会自动回 pong, 拿 pong
-  // 判活等于永远判不出"人已经走了"。
-  // 切后台/锁屏后浏览器会把定时器节流到几乎不跑 -> 心跳停 -> 服务端 20s 内把摄像头
-  // 关掉。这样"按返回退出"和"切后台一直不回"两条路都能自己停, 不用指望
-  // visibilitychange 一定会触发(有的 webview 不触发)。
   function hb() {
-    if (!wantVideo()) return;
-    if (ws && ws.readyState === 1) {
-      try { ws.send(JSON.stringify({ t: 'hb' })); } catch (e) { /* ignore */ }
+    if (document.hidden || leaving) return;
+    if (wantVideo()) {
+      if (streamClient) streamClient.sendHeartbeat();
+      else if (ws && ws.readyState === 1) {
+        try { ws.send(JSON.stringify({ t: 'hb' })); } catch (e) { /* ignore */ }
+      }
     }
+    if (lowAudio) lowAudio.sendHeartbeat();
   }
   setInterval(hb, 5000);
 
@@ -262,10 +349,11 @@
   }
   // 手机的网络会变(切 WiFi/4G/Tailscale 出口), 定期重新对一次;
   // 顺便刷新 clockRtt —— 声音延迟要用它估"网络那一段"。
-  setInterval(syncClock, 30000);
+  setInterval(() => { if (!document.hidden && !leaving) syncClock(); }, 30000);
 
   // 每 1s 刷新 OSD: 实测帧率 / 实测码率 / 已连时长 / 本地时间
   setInterval(() => {
+    if (document.hidden || !videoOn) return;
     const now = Date.now();
     const dt = Math.max(0.001, (now - tickAt) / 1000);
     const f = startedAt ? Math.round(frames / dt) : '--';
@@ -275,7 +363,7 @@
     paintOsd(f, kbps);
   }, 1000);
 
-  [selSize, selFps].forEach((s) => {
+  [selCodec, selSize, selFps].filter(Boolean).forEach((s) => {
     s.addEventListener('change', () => { save(); retry = 0; connect(); });
   });
 
@@ -309,17 +397,49 @@
   let micInfo = null;              // null=还没检测 / false=没有可用麦 / {label,src}=可用
   let micProbe = null;             // 正在检测中的 Promise(避免重复探)
   let actx = null, analyser = null;
+  let lowAudio = null;             // 超低延迟 WebAudio PCM 播放器 (~80ms)
+  let audioMode = 'low';           // 'low' (/ws/audio-low) | 'http' (/api/audio 兜底)
 
-  // 音量: 记住上次调的; 全屏时也能用手机侧键调(系统媒体音量)
+  // 音量: 默认满(100); 记住上次调的; 全屏时也能用手机侧键调(系统媒体音量)
+  let prevNonZeroVol = 100;
   try {
     const s0 = JSON.parse(localStorage.getItem('meow_cam') || '{}');
-    if (typeof s0.vol === 'number') volEl.value = s0.vol;
-  } catch (e) { /* 无所谓 */ }
-  audioEl.volume = (Number(volEl.value) || 80) / 100;
+    if (typeof s0.vol100 === 'number') volEl.value = s0.vol100;
+    else volEl.value = 100;
+  } catch (e) { volEl.value = 100; }
+  const curVol = () => Math.max(0, Math.min(1, (Number(volEl.value) || 0) / 100));
+  function syncVolIcon() {
+    if (!btnVolMute) return;
+    const muted = (Number(volEl.value) || 0) <= 0;
+    const w = btnVolMute.querySelector('.vol-wave');
+    const x = btnVolMute.querySelector('.vol-x');
+    if (w) w.style.display = muted ? 'none' : '';
+    if (x) x.style.display = muted ? '' : 'none';
+    btnVolMute.title = muted ? '取消静音' : '静音';
+  }
+  function applyVol(saveFlag = true) {
+    const num = Number(volEl.value) || 0;
+    if (num > 0) prevNonZeroVol = num;
+    const v = curVol();
+    audioEl.volume = v;
+    if (lowAudio) lowAudio.setVolume(v);
+    syncVolIcon();
+    if (saveFlag) save();
+  }
+  applyVol(false);
   volEl.addEventListener('input', () => {
-    audioEl.volume = (Number(volEl.value) || 0) / 100;
-    save();
+    applyVol(true);
+    holdOverlay();
   });
+  volEl.addEventListener('change', () => { scheduleOverlayHide(); });
+  if (btnVolMute) {
+    btnVolMute.addEventListener('click', (e) => {
+      e.stopPropagation();
+      volEl.value = (Number(volEl.value) || 0) > 0 ? 0 : (prevNonZeroVol || 100);
+      applyVol(true);
+      showOverlay();
+    });
+  }
 
   // 麦克风可用性: **要用了才检测**(?fresh=1 强制当场重探)。
   // 一进页面就探会白开一次麦克风设备, 和"默认不采集"矛盾;
@@ -334,35 +454,78 @@
   // 服务端却一个 /api/audio 都没收到)。
   // 所以顺序是: **先同步开流, 再后台补检测**; 检测结果只用来写信息行,
   // 以及流挂了之后给个说法。
-  async function probeMic() {
+  let micList = [];
+  function selectedMic() {
+    if (!selMic || !selMic.value) return null;
+    return micList.find((m) => m.src === selMic.value) || { src: selMic.value, kind: 'pulse' };
+  }
+  function selectedMicSrc() {
+    const m = selectedMic();
+    return m ? m.src : (savedMicDev || '');
+  }
+
+  function renderMicSelect(list, usable) {
+    micList = Array.isArray(list) ? list : [];
+    if (!selMic) return;
+    const prev = selMic.value || savedMicDev;
+    selMic.innerHTML = '';
+    if (!micList.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '未检测到麦克风设备';
+      selMic.appendChild(opt);
+      return;
+    }
+    // 可用的排前面, 方便直接选中
+    const sorted = [...micList].sort((a, b) => (b.usable ? 1 : 0) - (a.usable ? 1 : 0));
+    for (const m of sorted) {
+      const opt = document.createElement('option');
+      opt.value = m.src;
+      const db = typeof m.max_volume === 'number' ? ` (${m.max_volume.toFixed(1)} dB)` : '';
+      opt.textContent = (m.usable ? '✓ ' : '✗ ') + (m.label || m.src) + (m.usable ? db : ' (无信号)');
+      selMic.appendChild(opt);
+    }
+    const pick = sorted.find((m) => m.src === prev && m.usable)
+      || usable
+      || sorted.find((m) => m.src === prev)
+      || sorted[0];
+    if (pick) {
+      selMic.value = pick.src;
+      savedMicDev = pick.src;
+    }
+  }
+
+  async function probeMic(fresh = true) {
     if (micProbe) return micProbe;
+    if (btnMicScan) { btnMicScan.disabled = true; btnMicScan.textContent = '扫描中…'; }
     micProbe = (async () => {
       try {
-        const r = await fetch('/api/audio/mics?fresh=1', { cache: 'no-store' });
+        const r = await fetch('/api/audio/mics' + (fresh ? '?fresh=1' : ''), { cache: 'no-store' });
         const j = await r.json();
         const list = j.mics || [];
+        renderMicSelect(list, j.usable);
+        const okCount = list.filter((m) => m.usable).length;
         if (j.usable) {
           micInfo = j.usable;
-          micInfoEl.textContent = '麦克风可用: ' + (j.usable.label || j.usable.src);
+          micInfoEl.textContent = `扫描完成：${okCount}/${list.length} 个可用，推荐 ${j.usable.label || j.usable.src}`;
           micInfoEl.className = 'mic-info ok';
-          micInfoEl.title = j.usable.src;
+          micInfoEl.title = list.map((m) => `${m.usable ? '✓' : '✗'} ${m.label || m.src} (${m.max_volume}dB)`).join('\n');
         } else {
           micInfo = false;
           micInfoEl.textContent = list.length
-            ? `没有可用的麦克风（检测到 ${list.length} 个设备，但都采不到声音）`
+            ? `扫描完成：检测到 ${list.length} 个设备，但暂未测到信号（可下拉手动尝试或点扫描）`
             : '没有检测到麦克风设备';
           micInfoEl.className = 'mic-info bad';
           micInfoEl.title = list.map((m) => `${m.src} → ${m.max_volume}dB`).join('\n');
         }
       } catch (e) {
         micInfo = false;
-        micInfoEl.textContent = '麦克风检测失败';
+        micInfoEl.textContent = '麦克风扫描失败';
         micInfoEl.className = 'mic-info bad';
       } finally {
         micProbe = null;
+        if (btnMicScan) { btnMicScan.disabled = false; btnMicScan.textContent = '扫描'; }
       }
-      // 开关还开着、但流已经挂了 -> 这个检测结论就是原因, 补上说法并弹回开关。
-      // (流要是还活着, 就一律以**实际在响**为准, 绝不动它。)
       if (micInfo === false && micOn && !audioOn) {
         micOn = false;
         syncSwitches();
@@ -371,6 +534,20 @@
       return micInfo;
     })();
     return micProbe;
+  }
+
+  if (btnMicScan) {
+    btnMicScan.addEventListener('click', () => { probeMic(true); });
+  }
+  if (selMic) {
+    selMic.addEventListener('change', () => {
+      savedMicDev = selMic.value;
+      save();
+      if (micOn) {
+        stopAudio();
+        startAudio();
+      }
+    });
   }
 
   // 告诉服务端"这个页面还开着"。麦克风是独立开关了, 收音不能再靠摄像头 WS 的
@@ -389,7 +566,7 @@
       .catch(() => { /* 网络抖一下无所谓, 下一个周期再来 */ })
       .finally(() => { hbBusy = false; });
   }
-  setInterval(() => { if (audioOn) hbMic(); }, 5000);
+  setInterval(() => { if (audioOn && audioMode === 'http') hbMic(); }, 5000);
 
   function initAnalyser() {
     if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
@@ -405,20 +582,21 @@
     } catch (e) { analyser = null; }
   }
 
-  function startAudio() {
-    if (audioOn) return;
-    initAnalyser();                 // 必须在用户手势里建 AudioContext
-    hbMic();                        // 先报一次"页面还活着"
-    audioOn = true;
+  function startHttpAudioFallback() {
+    audioMode = 'http';
+    initAnalyser();
+    hbMic();
     serverLag = 0;
     audioSince = 0;
-    // 每开一次收音换一个 sid: 服务端按它记"这条流第 0 个采样是什么时候采到的"。
     audioSid = Math.random().toString(36).slice(2) + Date.now().toString(36);
-    // 加时间戳: 别让浏览器/中间代理拿缓存的旧流。
-    // src=mic 明确要**麦克风** —— 服务端会走已经预热好的麦克风列表, 秒开;
-    // 用默认的 auto 会去做一次全候选试采, 点开要白等好几秒。
-    audioEl.src = '/api/audio?src=mic&sid=' + encodeURIComponent(audioSid)
-                + '&_=' + Date.now();
+    audioEl.volume = curVol();
+    const sel = selectedMic();
+    const qs = new URLSearchParams({ src: 'mic', sid: audioSid, _: String(Date.now()) });
+    if (sel && sel.src) {
+      qs.set('dev', sel.src);
+      if (sel.kind) qs.set('kind', sel.kind);
+    }
+    audioEl.src = '/api/audio?' + qs.toString();
     const pr = audioEl.play();
     if (pr && pr.catch) {
       pr.catch((e) => {
@@ -428,17 +606,81 @@
       });
     }
     syncSwitches();
-    // 服务端要等第一块音频写出去才会记下锚点, 所以起来后补两次心跳尽快拿到它
     setTimeout(hbMic, 700);
     setTimeout(hbMic, 2000);
   }
 
+  function startAudio() {
+    if (audioOn) return;
+    audioOn = true;
+    errEl.textContent = '';
+
+    // 优先走超低延迟 WebAudio PCM (/ws/audio-low?src=mic, 延迟 ~80ms vs HTTP MP3 ~5000ms),
+    // AudioContext 同步在用户点击手势内创建, 兼容 iOS Safari / Chrome。
+    if (LowLatencyAudioPlayer.supported()) {
+      audioMode = 'low';
+      let gotReady = false;
+      const player = new LowLatencyAudioPlayer({
+        volume: curVol(),
+        onReady: () => {
+          if (lowAudio !== player) return;
+          gotReady = true;
+        },
+        onError: (msg) => {
+          if (lowAudio !== player || !audioOn) return;
+          // 明确没有可用麦克风时不回退(避免再报错一次), 直接停掉并提示
+          if (/没有可用|找不到|不可用/.test(msg || '')) {
+            stopAudio();
+            micOn = false;
+            syncSwitches();
+            errEl.textContent = '⚠ ' + msg;
+            probeMic();
+            return;
+          }
+          // 其他连接/解码问题自动回退到 HTTP MP3 兜底
+          try { player.stop(); } catch (e) {}
+          lowAudio = null;
+          if (!gotReady) {
+            startHttpAudioFallback();
+          } else {
+            audioOn = false; micOn = false;
+            syncSwitches();
+            errEl.textContent = '⚠ ' + (msg || '声音中断');
+          }
+        },
+        onClose: () => {
+          if (lowAudio !== player || !audioOn) return;
+          lowAudio = null;
+          audioOn = false; micOn = false;
+          syncSwitches();
+        },
+      });
+      lowAudio = player;
+      const sel = selectedMic();
+      const extra = sel && sel.src ? { dev: sel.src, kind: sel.kind || 'pulse' } : null;
+      if (player.start('mic', extra)) {
+        syncSwitches();
+        return;
+      }
+      lowAudio = null;
+    }
+
+    startHttpAudioFallback();
+  }
+
   function stopAudio() {
+    if (lowAudio) {
+      const p = lowAudio;
+      lowAudio = null;
+      try { p.stop(); } catch (e) { /* ignore */ }
+    }
     if (audioOn) {
       audioOn = false;
-      try { audioEl.pause(); } catch (e) { /* ignore */ }
-      audioEl.removeAttribute('src');
-      audioEl.load();          // 关掉连接 —— 服务端检测到就会停止采集
+      if (audioMode === 'http') {
+        try { audioEl.pause(); } catch (e) { /* ignore */ }
+        audioEl.removeAttribute('src');
+        audioEl.load();          // 关掉连接 —— 服务端检测到就会停止采集
+      }
     }
     serverLag = 0;
     audioSid = ''; audioSince = 0;
@@ -490,16 +732,20 @@
     peakDb = -60; peakAt = 0;
   }
 
+  let meterBuf = null;
   function tickMeter() {
-    if (!audioOn || !analyser) { if (audioOn === false) resetMeter(); return; }
-    const buf = new Uint8Array(analyser.fftSize);
-    analyser.getByteTimeDomainData(buf);
+    const an = (audioMode === 'low' && lowAudio) ? lowAudio.getAnalyser() : analyser;
+    if (!audioOn || !an) { if (audioOn === false) resetMeter(); return; }
+    if (!meterBuf || meterBuf.length !== an.fftSize) {
+      meterBuf = new Uint8Array(an.fftSize);
+    }
+    an.getByteTimeDomainData(meterBuf);
     let sum = 0;
-    for (let i = 0; i < buf.length; i++) {
-      const d = (buf[i] - 128) / 128;
+    for (let i = 0; i < meterBuf.length; i++) {
+      const d = (meterBuf[i] - 128) / 128;
       sum += d * d;
     }
-    const rms = Math.sqrt(sum / buf.length);
+    const rms = Math.sqrt(sum / meterBuf.length);
     const db = rms > 1e-7 ? 20 * Math.log10(rms) : -100;
     const pct = Math.max(0, Math.min(100, (db + 60) / 60 * 100));
     levelBar.style.width = pct.toFixed(1) + '%';
@@ -527,14 +773,31 @@
   // 粗粒度更新的(隔一段才刷), 算出来锯齿状乱跳(实测 0.1~3.6s), 不能当读数。
   // 服务端那条管道本身很平滑(实测交付间隔中位 91ms, 最大 102ms)。
   function audioAgeMs() {
-    if (!audioOn || !clockOk || !audioSince) return null;
+    if (!audioOn) return null;
+    if (audioMode === 'low' && lowAudio) {
+      return lowAudio.getLagMs();
+    }
+    if (!clockOk || !audioSince) return null;
     const capturedAt = audioSince + audioEl.currentTime * 1000;
     const age = Date.now() + clockOff - capturedAt;
     return (age >= 0 && age < 600000) ? age : null;
   }
 
   // 电平 + 两个延迟读数一起刷(100ms: 电平要跟手, 延迟数字也不至于跳)
+  let uiIdleCleared = false;
   setInterval(() => {
+    if (document.hidden) return;
+    if (!videoOn && !audioOn) {
+      if (!uiIdleCleared) {
+        uiIdleCleared = true;
+        resetMeter();
+        lagV.textContent = '--'; setLv(lagV, '');
+        lagFps.textContent = '--'; setLv(lagFps, '');
+        lagA.textContent = '--'; setLv(lagA, '');
+      }
+      return;
+    }
+    uiIdleCleared = false;
     tickMeter();
     const v = frameAgeMs();
     curFrameAge = v;
@@ -555,12 +818,11 @@
     micBox.classList.toggle('on', micOn);
     if (swMicFs) swMicFs.checked = micOn;
     // 画面没开时, 这些按钮点了也没意义, 直接禁用比让人点了没反应强
-    [btnReconnect, btnFs, btnSnap, btnFsSnap, selSize, selFps].forEach((b) => {
+    [btnReconnect, btnFs, btnSnap, btnFsSnap, selCodec, selSize, selFps].forEach((b) => {
       if (b) b.disabled = !videoOn;
     });
     if (DEVS.length >= 2) btnSwitch.disabled = !videoOn;
-    volEl.disabled = !audioOn;
-    volEl.style.opacity = audioOn ? '1' : '.4';
+    if (!videoOn) hideOverlay();
     audioState.hidden = !audioOn;
   }
 
@@ -647,28 +909,51 @@
   }
 
   function syncFs() {
-    btnFs.textContent = inFs() ? '退出全屏' : '全屏';
-    syncFsUi();
+    const fs = inFs();
+    if (btnFs) {
+      btnFs.title = fs ? '退出全屏' : '全屏';
+      btnFs.setAttribute('aria-label', fs ? '退出全屏' : '全屏');
+    }
+    if (videoOn) showOverlay();
+    else hideOverlay();
     updateOrient();
   }
 
-  // ---- 全屏里的覆盖层自动收起(和远程桌面全屏同一套逻辑) ----
-  // 任何触摸都让它们淡入并重新计时, 3.5 秒没有操作就淡出。
-  // 只**监听**不拦截(不 preventDefault / 不 stopPropagation), 所以不影响
-  // stage 上的双指缩放和拖动平移 —— 这也是它对延迟零影响的原因(纯被动监听)。
-  let fsHideTimer = 0;
-  function showFsUi() {
-    wrap.classList.remove('hideui');
-    clearTimeout(fsHideTimer);
-    fsHideTimer = setTimeout(() => wrap.classList.add('hideui'), 3500);
+  // ---- 网页视频风格浮层控制栏(点击唤出, 停留 ~1.2s 无操作上下隐去) ----
+  const OVERLAY_HIDE_MS = 1200;
+  let uiHideTimer = 0;
+  function hideOverlay() {
+    clearTimeout(uiHideTimer);
+    wrap.classList.remove('showui');
   }
-  function syncFsUi() {
-    clearTimeout(fsHideTimer);
-    if (inFs()) showFsUi();
-    else wrap.classList.remove('hideui');     // 退出全屏时清掉, 别带到普通视图里
+  function holdOverlay() {
+    if (!videoOn) return;
+    clearTimeout(uiHideTimer);
+    wrap.classList.add('showui');
   }
-  document.addEventListener('pointerdown', () => { if (inFs()) showFsUi(); },
-                            { passive: true });
+  function scheduleOverlayHide() {
+    clearTimeout(uiHideTimer);
+    if (!videoOn) { hideOverlay(); return; }
+    uiHideTimer = setTimeout(() => wrap.classList.remove('showui'), OVERLAY_HIDE_MS);
+  }
+  function showOverlay() {
+    if (!videoOn) return;
+    wrap.classList.add('showui');
+    scheduleOverlayHide();
+  }
+  function toggleOverlay() {
+    if (!videoOn) return;
+    if (wrap.classList.contains('showui')) hideOverlay();
+    else showOverlay();
+  }
+
+  [ctrlBar, fsTop].filter(Boolean).forEach((bar) => {
+    bar.addEventListener('pointerdown', (e) => { e.stopPropagation(); holdOverlay(); }, { passive: true });
+    bar.addEventListener('pointerup', () => { scheduleOverlayHide(); }, { passive: true });
+    bar.addEventListener('pointercancel', () => { scheduleOverlayHide(); }, { passive: true });
+    bar.addEventListener('touchstart', (e) => { e.stopPropagation(); holdOverlay(); }, { passive: true });
+    bar.addEventListener('touchend', () => { scheduleOverlayHide(); }, { passive: true });
+  });
 
   function updateOrient() {
     // 竖着拿时提示横过来(不强制, 用户自己舒服就行)
@@ -679,8 +964,10 @@
   document.addEventListener('webkitfullscreenchange', syncFs);
   window.addEventListener('resize', updateOrient);
   window.addEventListener('orientationchange', () => setTimeout(updateOrient, 300));
-  btnFs.addEventListener('click', () => { inFs() ? exitFs() : enterFs(); });
-  $('cam-fs-exit').addEventListener('click', exitFs);
+  btnFs.addEventListener('click', (e) => {
+    e.stopPropagation();
+    inFs() ? exitFs() : enterFs();
+  });
 
   // ---- 双指缩放 / 拖动平移(全屏时尤其需要) ----
   const stage = document.querySelector('.cam-stage');
@@ -692,7 +979,8 @@
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
   function applyZoom() {
-    img.style.transform = `translate(${zTx}px, ${zTy}px) scale(${zScale})`;
+    const target = mediaWrap || img;
+    target.style.transform = `translate(${zTx}px, ${zTy}px) scale(${zScale})`;
   }
 
   function clampPan() {
@@ -708,10 +996,11 @@
     zScale = 1; zTx = 0; zTy = 0;
     applyZoom();
   }
-  const onBtn = (t) => t && t.closest && t.closest('button');
+  const onCtrl = (t) => t && t.closest && t.closest('button, input, label, .cam-ctrl-bar, .cam-fs-top');
+  let lastTouchEndAt = 0;
 
   stage.addEventListener('touchstart', (e) => {
-    if (onBtn(e.target)) return;          // 别把点按钮当成手势
+    if (onCtrl(e.target)) return;          // 别把点按钮/拉音量条当成画面手势
     const r = stage.getBoundingClientRect();
     if (e.touches.length === 1) {
       gesture = { mode: 'pan', x: e.touches[0].clientX, y: e.touches[0].clientY,
@@ -764,9 +1053,10 @@
   stage.addEventListener('touchend', (e) => {
     if (e.touches.length === 0) {
       if (gesture && gesture.mode === 'pan' && gesture.moved < 10) {
-        const now = Date.now();
+        lastTouchEndAt = Date.now();
+        const now = lastTouchEndAt;
         if (now - lastTap < 300) { resetZoom(); lastTap = 0; }   // 双击复位
-        else lastTap = now;
+        else { lastTap = now; toggleOverlay(); }                 // 单击唤出/收起控制栏
       }
       gesture = null;
     } else if (e.touches.length === 1 && gesture && gesture.mode === 'pinch') {
@@ -774,6 +1064,13 @@
       gesture = { mode: 'pan', x: e.touches[0].clientX, y: e.touches[0].clientY,
                   tx: zTx, ty: zTy, moved: 99 };
     }
+  });
+
+  // 桌面鼠标点击画面唤出/收起控制栏(避开移动端 touchend 后的合成 click)
+  stage.addEventListener('click', (e) => {
+    if (onCtrl(e.target)) return;
+    if (Date.now() - lastTouchEndAt < 500) return;
+    toggleOverlay();
   });
 
   // 桌面/触控板: 滚轮缩放
@@ -794,9 +1091,15 @@
   stage.addEventListener('dblclick', resetZoom);
 
   const snap = () => {
-    if (!img.src) return;
+    let href = '';
+    if (activeCodec === 'h264' && streamClient) {
+      href = streamClient.snapshotDataUrl(0.92);
+    } else if (img.src) {
+      href = img.src;
+    }
+    if (!href) return;
     const a = document.createElement('a');
-    a.href = img.src;
+    a.href = href;
     a.download = `cam-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
     a.click();
   };
@@ -825,4 +1128,6 @@
   if (window.LoadTip) LoadTip.start(['页面', '样式', '时钟对齐']);
   syncClock().then(() => { if (window.LoadTip) LoadTip.step('时钟对齐'); });   // 只为"画面是多少毫秒以前的"做准备
   resetMeter();
+  // 进页自动扫描麦克风列表(走服务端缓存, 瞬间完成并列出可用/不可用设备供选择)
+  probeMic(false);
 })();

@@ -14,8 +14,12 @@
              display:flex;align-items:center;justify-content:center;min-height:220px;
              /* 接管手势: 双指缩放/拖动都由我们处理, 别让浏览器去缩放整个页面 */
              touch-action:none;-webkit-user-select:none;user-select:none}
-  .cam-stage img{display:block;width:100%;height:auto;max-height:70vh;object-fit:contain;
-                 transform-origin:center center;will-change:transform}
+  .cam-media{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
+             transform-origin:center center;will-change:transform}
+  .cam-media img,.cam-media canvas,.cam-media video{display:block;width:100%;height:auto !important;
+             max-height:70vh;object-fit:contain}
+  #cam-h264-box{width:100%;display:flex;align-items:center;justify-content:center}
+  #cam-h264-box[hidden],#cam-img[hidden]{display:none}
   /* 信息放在**画面外面**, 不挡图; 全屏没有"外面", 才退化成底部一条半透明 */
   .cam-osd{margin-top:8px;background:#111820;border:1px solid #1e2a36;border-radius:8px;
     color:#cfe3f5;font:12.5px/1.75 ui-monospace,SFMono-Regular,Menlo,monospace;
@@ -23,49 +27,79 @@
   .cam-osd b{color:#7fd1ff;font-weight:600}
 
   /* 全屏: 优先 Fullscreen API; 不支持的(iPhone Safari)退化为 fixed 铺满的伪全屏。
-     全屏目标是 .cam-wrap(含 stage + 信息条), 这样信息条在全屏时仍可见。 */
-  /* 全屏里的覆盖层(顶部按钮 / "横过来看"提示 / 底部信息条) 3.5 秒没操作自动淡出,
-     点一下屏幕就回来 —— 和远程桌面全屏同一套逻辑。
-     用 **opacity 淡出而不是 display:none**: 一来有淡入淡出, 二来不触发重排
-     (display 会让 stage 变大 → 画面重新缩放, 看着会跳)。
+     全屏目标是 .cam-wrap(含 stage + 信息条), 这样信息条在全屏时仍可见。
+     浮层控制栏模拟主流网页视频播放器:
+       - 默认上下隐去(translateY ±100% + opacity:0), 零重排、不挡画面;
+       - 点击画面唤出(.cam-wrap.showui), 停留约 1.2s 无操作自动上下隐去;
+       - 右下角为音量横拉条(默认满 100%) + 全屏/退出全屏图标;
+       - 全屏后去掉左上角退出键, 统一由右下角全屏图标切换退出。
      **绝对不要用 filter/backdrop-filter**(画面上方的毛玻璃每帧都要重算, 手机必卡)。 */
-  .cam-fs-top{display:none;position:absolute;left:10px;top:10px;z-index:3;gap:8px;
-    align-items:center;transition:opacity .28s ease}
+  .cam-ctrl-bar{position:absolute;left:0;right:0;bottom:0;z-index:4;
+    display:flex;align-items:center;justify-content:flex-end;gap:12px;
+    padding:22px 12px 10px;
+    background:linear-gradient(to top,rgba(0,0,0,.72),rgba(0,0,0,0));
+    opacity:0;transform:translateY(100%);pointer-events:none;
+    transition:opacity .22s ease,transform .22s ease}
+  .cam-wrap.showui .cam-ctrl-bar{opacity:1;transform:translateY(0);pointer-events:auto}
+  .cam-vol-bar{display:flex;align-items:center;gap:6px;
+    background:rgba(0,0,0,.42);border:1px solid rgba(255,255,255,.16);
+    border-radius:18px;padding:4px 10px 4px 7px}
+  .cam-icon-btn{display:inline-flex;align-items:center;justify-content:center;
+    width:32px;height:32px;padding:0;border:0;border-radius:50%;
+    background:rgba(0,0,0,.42);color:#eef5fc;cursor:pointer;flex:0 0 auto}
+  .cam-vol-bar .cam-icon-btn{width:24px;height:24px;background:transparent}
+  .cam-icon-btn:active{background:rgba(255,255,255,.2)}
+  .cam-icon-btn svg{width:18px;height:18px;display:block}
+  .cam-vol-bar input[type="range"]{width:96px;height:22px;margin:0;
+    accent-color:var(--acc);cursor:pointer;touch-action:pan-x}
+  .cam-fs-btn{width:34px;height:34px;border:1px solid rgba(255,255,255,.18)}
+  .cam-fs-btn .ic-exit{display:none}
+  body.cam-fs .cam-fs-btn .ic-enter,.cam-wrap:fullscreen .cam-fs-btn .ic-enter{display:none}
+  body.cam-fs .cam-fs-btn .ic-exit,.cam-wrap:fullscreen .cam-fs-btn .ic-exit{display:block}
+
+  .cam-fs-top{display:none;position:absolute;left:0;right:0;top:0;z-index:4;gap:8px;
+    align-items:center;padding:10px 12px 18px;
+    background:linear-gradient(to bottom,rgba(0,0,0,.65),rgba(0,0,0,0));
+    opacity:0;transform:translateY(-100%);pointer-events:none;
+    transition:opacity .22s ease,transform .22s ease}
   .cam-fs-top button{background:rgba(0,0,0,.55);color:#dfe9f3;
-    border:1px solid rgba(255,255,255,.25);border-radius:18px;padding:7px 13px;font-size:13px}
-  /* 全屏里的退出键不要框(和远程桌面的 ‹ 一致), 靠 text-shadow 保证看得清 */
-  .cam-fs-top #cam-fs-exit{background:transparent;border:0;font-size:22px;
-    padding:2px 12px 4px;text-shadow:0 1px 4px #000, 0 0 12px rgba(0,0,0,.75)}
+    border:1px solid rgba(255,255,255,.25);border-radius:18px;padding:6px 13px;font-size:13px}
   /* 全屏里的麦克风开关: 和面板里同一个开关, 只是套在深色胶囊里好压在画面上 */
   .cam-fs-mic{display:flex;align-items:center;gap:7px;background:rgba(0,0,0,.55);
     color:#dfe9f3;border:1px solid rgba(255,255,255,.25);border-radius:18px;
-    padding:6px 12px;font-size:13px;white-space:nowrap}
+    padding:5px 12px;font-size:13px;white-space:nowrap}
   .cam-fs-mic input{width:18px;height:18px;accent-color:var(--acc);margin:0}
   body.cam-fs .cam-fs-top,.cam-wrap:fullscreen .cam-fs-top{display:flex}
-  body.cam-fs .cam-wrap.hideui .cam-fs-top,
-  body.cam-fs .cam-wrap.hideui .cam-rotate,
-  body.cam-fs .cam-wrap.hideui .cam-osd,
-  .cam-wrap:fullscreen.hideui .cam-fs-top,
-  .cam-wrap:fullscreen.hideui .cam-rotate,
-  .cam-wrap:fullscreen.hideui .cam-osd{opacity:0;pointer-events:none}
+  body.cam-fs .cam-wrap.showui .cam-fs-top,
+  .cam-wrap:fullscreen.showui .cam-fs-top{opacity:1;transform:translateY(0);pointer-events:auto}
 
   body.cam-fs{overflow:hidden;background:#000}
   body.cam-fs .cam-wrap,.cam-wrap:fullscreen{position:fixed;inset:0;z-index:9999;
     margin:0;padding:0;max-width:none;background:#000;
     display:flex;flex-direction:column}
   body.cam-fs .cam-stage,.cam-wrap:fullscreen .cam-stage{flex:1;min-height:0;border-radius:0}
-  body.cam-fs .cam-stage img,.cam-wrap:fullscreen .cam-stage img{
-    width:100%;height:100%;max-height:none;object-fit:contain}
+  body.cam-fs .cam-stage img,.cam-wrap:fullscreen .cam-stage img,
+  body.cam-fs .cam-stage canvas,.cam-wrap:fullscreen .cam-stage canvas,
+  body.cam-fs .cam-stage video,.cam-wrap:fullscreen .cam-stage video,
+  body.cam-fs #cam-h264-box,.cam-wrap:fullscreen #cam-h264-box{
+    width:100%;height:100% !important;max-height:none;object-fit:contain}
   body.cam-fs .cam-panel,body.cam-fs .cam-note,
   .cam-wrap:fullscreen .cam-panel,.cam-wrap:fullscreen .cam-note{display:none}
-  body.cam-fs .cam-osd,.cam-wrap:fullscreen .cam-osd{margin:0;border:0;border-radius:0;
-    background:rgba(0,0,0,.55);text-align:center;font-size:11.5px;padding:6px 10px}
+  body.cam-fs .cam-osd,.cam-wrap:fullscreen .cam-osd{position:absolute;left:0;right:0;bottom:52px;
+    z-index:3;margin:0;border:0;border-radius:0;background:transparent;
+    text-align:center;font-size:11.5px;padding:4px 10px;
+    text-shadow:0 1px 3px #000;opacity:0;pointer-events:none;transition:opacity .22s ease}
+  body.cam-fs .cam-wrap.showui .cam-osd,
+  .cam-wrap:fullscreen.showui .cam-osd{opacity:1}
 
-  .cam-rotate{display:none;position:absolute;left:50%;top:12px;transform:translateX(-50%);
+  .cam-rotate{display:none;position:absolute;left:50%;top:50px;transform:translateX(-50%);
     z-index:3;background:rgba(0,0,0,.55);color:#cfe3f5;border-radius:16px;
-    padding:5px 12px;font-size:12px;white-space:nowrap;transition:opacity .28s ease}
+    padding:5px 12px;font-size:12px;white-space:nowrap;opacity:0;pointer-events:none;
+    transition:opacity .22s ease}
   body.cam-fs .cam-wrap.portrait .cam-rotate,
   .cam-wrap:fullscreen.portrait .cam-rotate{display:block}
+  body.cam-fs .cam-wrap.portrait.showui .cam-rotate,
+  .cam-wrap:fullscreen.portrait.showui .cam-rotate{opacity:1}
   .cam-hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
             color:#8b98a5;font-size:14px;text-align:center;padding:20px;line-height:1.7}
 
@@ -116,9 +150,6 @@
     border-radius:8px;padding:7px 11px;font-size:13px}
   .cam-row button:disabled,.cam-row select:disabled{opacity:.4}
   .cam-row button:active{background:#1e2833}
-  .cam-vol{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:12px}
-  .cam-vol input{width:96px;accent-color:var(--acc)}
-  .cam-vol input:disabled{opacity:.4}
   .rec-dot{color:#ff6b6b;font-size:12px;white-space:nowrap;animation:cam-blink 1.5s infinite}
   @keyframes cam-blink{50%{opacity:.3}}
   .cam-note{margin-top:10px;font-size:12.5px;color:#7d8894;line-height:1.75}
@@ -135,12 +166,34 @@
 
 <div class="cam-wrap" id="cam-wrap">
   <div class="cam-stage">
-    <img id="cam-img" alt="摄像头画面">
-    <div class="cam-fs-top">
-      <button id="cam-fs-exit" title="退出全屏" aria-label="退出全屏">✕</button>
+    <div class="cam-media" id="cam-media">
+      <img id="cam-img" alt="摄像头画面">
+      <div id="cam-h264-box" hidden></div>
+    </div>
+    <div class="cam-fs-top" id="cam-fs-top">
       <button id="cam-fs-snap" title="截图">⤓ 截图</button>
       <label class="cam-fs-mic" title="麦克风开关">
         <input type="checkbox" id="cam-fs-mic"><span>麦克风</span></label>
+    </div>
+    <div class="cam-ctrl-bar" id="cam-ctrl-bar">
+      <div class="cam-vol-bar" title="手机播放音量">
+        <button id="cam-vol-mute" class="cam-icon-btn" type="button" title="静音 / 取消静音" aria-label="静音">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/>
+            <path class="vol-wave" d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>
+            <path class="vol-x" d="M22 9l-6 6M16 9l6 6" style="display:none"/>
+          </svg>
+        </button>
+        <input type="range" id="cam-vol" min="0" max="100" step="1" value="100" aria-label="音量">
+      </div>
+      <button id="cam-fs" class="cam-icon-btn cam-fs-btn" type="button" title="全屏" aria-label="全屏">
+        <svg class="ic-enter" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+        </svg>
+        <svg class="ic-exit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>
+        </svg>
+      </button>
     </div>
     <div class="cam-rotate" id="cam-rotate">横过来看更清楚</div>
     <div class="cam-hint" id="cam-hint">画面已关闭<br>打开下面的「摄像头画面」开关开始采集</div>
@@ -169,29 +222,35 @@
       <span id="cam-audio-state" class="rec-dot" hidden>● 收音中</span>
     </div>
 
-    <div class="cam-row"><span id="cam-mic-info" class="mic-info">麦克风未检测</span></div>
+    <div class="cam-row">
+      <span class="cam-cap">麦克风</span>
+      <select id="cam-mic-sel" title="选择麦克风设备" style="flex:1 1 160px;min-width:0;max-width:100%">
+        <option value="">正在扫描麦克风…</option>
+      </select>
+      <button id="cam-mic-scan" title="重新扫描所有麦克风">扫描</button>
+    </div>
+    <div class="cam-row"><span id="cam-mic-info" class="mic-info">正在扫描麦克风…</span></div>
 
     <div class="cam-row">
       <button id="cam-switch" title="切换摄像头" style="{{sw_hidden}}">切换</button>
+      <select id="cam-codec" title="视频模式">
+        <option value="h264" selected>极速 H.264</option>
+        <option value="mjpeg">兼容 MJPEG</option>
+      </select>
       <select id="cam-size" title="分辨率">
         <option value="320x240">320×240 省流量</option>
         <option value="640x480" selected>640×480 标准</option>
         <option value="1280x720">1280×720 高清</option>
+        <option value="1920x1080">1920×1080 全高清</option>
       </select>
       <select id="cam-fps" title="帧率">
         <option value="5">5 fps</option>
         <option value="12" selected>12 fps</option>
         <option value="20">20 fps</option>
         <option value="30">30 fps</option>
+        <option value="60">60 fps</option>
       </select>
-    </div>
-
-    <div class="cam-row">
-      <button id="cam-fs">全屏</button>
-      <button id="cam-snap">截图</button>
-      <span class="sp"></span>
-      <label class="cam-vol" title="手机这一端的播放音量">
-        <span>音量</span><input type="range" id="cam-vol" min="0" max="100" step="5" value="80"></label>
+      <button id="cam-snap" title="保存当前画面">⤓ 截图</button>
     </div>
   </div>
 
@@ -209,6 +268,6 @@
   <div class="cam-note cam-err" id="cam-err"></div>
 </div>
 
-<script src="/static/cam.js"></script>
+<script type="module" src="/static/cam.js"></script>
 </body>
 </html>

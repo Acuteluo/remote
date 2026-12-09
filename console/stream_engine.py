@@ -1119,15 +1119,18 @@ _audio_sessions_lock = threading.Lock()
 _audio_sessions = []
 
 
-def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"):
-    """超低延迟扬声器回环音频流 (/ws/audio-low):
+def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys",
+                        x_env_fn=None, page_seen=None):
+    """超低延迟音频流 (/ws/audio-low, 支持 sys 扬声器回环 & mic 麦克风):
     绕开浏览器 <audio> ~5 秒直播缓冲, 直接经 WebSocket 推送 20ms s16le PCM 包,
     前端用 WebAudio AudioBufferSourceNode 维护 60~120ms 抖动缓冲, 延迟从 5s 降到 ~80ms。
     """
-    kind, src, _ = audio_pick_fn(mode)
+    kind, src, err_hint = audio_pick_fn(mode)
     if not src:
+        default_err = "没有可用的麦克风(设备可能被占用/未初始化), 无法收音" if mode == "mic" else "找不到可用的系统音频回环源"
+        msg = err_hint if isinstance(err_hint, str) and err_hint else default_err
         try:
-            ws.send_text(json.dumps({"t": "err", "d": "找不到可用的系统音频回环源"}))
+            ws.send_text(json.dumps({"t": "err", "d": msg}))
         except OSError:
             pass
         ws.close()
@@ -1142,9 +1145,11 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         "-ar", str(AUDIO_SAMPLE_RATE),
         "-f", "s16le", "-",
     ]
+    env = x_env_fn() if x_env_fn else None
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                bufsize=AUDIO_CHUNK_BYTES * 2, preexec_fn=_set_pdeathsig)
+                                env=env, bufsize=AUDIO_CHUNK_BYTES * 2,
+                                preexec_fn=_set_pdeathsig)
     except OSError as e:
         try:
             ws.send_text(json.dumps({"t": "err", "d": f"启动低延迟音频失败: {e}"}))
@@ -1154,7 +1159,7 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         return
 
     if audit_fn:
-        audit_fn("audio", f"低延迟音频流启动 {kind}:{src} ({AUDIO_SAMPLE_RATE}Hz PCM)")
+        audit_fn("audio", f"低延迟音频流启动({mode}) {kind}:{src} ({AUDIO_SAMPLE_RATE}Hz PCM)")
 
     stop = threading.Event()
     aq = queue.Queue(maxsize=6)  # 最多缓存 120ms, 拥堵直接丢旧包保同步
@@ -1239,7 +1244,13 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
     def _rx():
         try:
             while not stop.is_set():
-                ws.recv_message()
+                op, data = ws.recv_message()
+                if op == 0x1 and page_seen is not None and data:
+                    try:
+                        if json.loads(data.decode("utf-8", "replace")).get("t") == "hb":
+                            page_seen["t"] = time.time()
+                    except (ValueError, AttributeError, TypeError):
+                        pass
         except Exception:
             stop.set()
 
@@ -1312,3 +1323,346 @@ def ws_input_bridge(ws, x_env_fn, audit_fn=None):
     finally:
         injector.close()
         ws.close()
+
+
+# ---------------------------------------------------------------- 摄像头 H.264 VAAPI 硬件加速流
+
+_CAM_H264_BASE_KBPS = {
+    "320x240": 220,
+    "640x480": 550,
+    "1280x720": 1200,
+    "1920x1080": 2200,
+}
+
+
+def build_cam_h264_attempts(ffmpeg_bin, dev, size="640x480", fps=15,
+                            fmt="annexb", vaapi=True, input_fps=30,
+                            vaapi_dev="/dev/dri/renderD128"):
+    """构建摄像头 H.264 硬件编码命令候选列表(优先 USB MJPEG 输入省带宽, 兜底原生格式)。
+
+    复用远程桌面的 Intel VAAPI High Profile VBR / libx264 zerolatency 管线,
+    相比 CPU MJPEG 节省 5~8 倍带宽(720p@30fps 仅 ~1.5Mbps), 且手机端走硬件解码。
+    """
+    fps = max(5, min(60, int(fps or 15)))
+    in_fps = max(int(input_fps or 30), fps)
+    base_kbps = _CAM_H264_BASE_KBPS.get(size, 650)
+    # 帧率系数: 15fps 为基准, 5fps 省流 0.6x, 30fps 1.45x, 60fps 1.9x
+    scale = max(0.6, min(2.0, 0.55 + 0.45 * (fps / 15.0)))
+    br = int(base_kbps * scale)
+    max_br = int(br * 1.45)
+    buf_br = max(120, int(br * 0.55))
+    gop = max(fps, min(120, fps * 2))
+
+    if fmt == "fmp4":
+        mux = ["-f", "mp4",
+               "-movflags", "empty_moov+default_base_moof+frag_every_frame",
+               "-flush_packets", "1", "-"]
+    else:
+        mux = ["-f", "h264", "-flush_packets", "1", "-"]
+
+    if vaapi:
+        enc = [
+            "-vaapi_device", vaapi_dev,
+            "-vf", "format=nv12,hwupload",
+            "-c:v", "h264_vaapi",
+            "-profile:v", "high",
+            "-rc_mode", "VBR",
+            "-quality", "3",
+            "-sei", "0",
+            "-b:v", f"{br}k",
+            "-maxrate", f"{max_br}k",
+            "-bufsize", f"{buf_br}k",
+            "-g", str(gop),
+            "-bf", "0",
+            "-r", str(fps),
+        ]
+    else:
+        enc = [
+            "-vf", "format=yuv420p",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-profile:v", "high",
+            "-b:v", f"{br}k",
+            "-maxrate", f"{max_br}k",
+            "-bufsize", f"{buf_br}k",
+            "-g", str(gop),
+            "-bf", "0",
+            "-r", str(fps),
+        ]
+
+    base_in = [ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+               "-fflags", "nobuffer", "-flags", "low_delay",
+               "-f", "v4l2"]
+    tail = ["-video_size", size, "-framerate", str(in_fps), "-i", dev,
+            *enc, *mux]
+    return [
+        [*base_in, "-input_format", "mjpeg", *tail],
+        [*base_in, *tail],
+    ]
+
+
+def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
+                       cam_lock, cam_session, cam_release_fn,
+                       cam_auto_exposure_fn, x_env_fn, page_seen,
+                       viewer_timeout=20.0, ping_every=8.0,
+                       io_timeout=10.0, audit_fn=None):
+    """摄像头 H.264 极速流 (/ws/cam-stream):
+    与 /ws/cam (MJPEG) 共享同一把独占摄像头锁(cam_lock/cam_session),
+    保证切模式、切分辨率、切摄像头、刷新页面绝不出现 Device or resource busy;
+    复用 WebCodecs (Annex-B) / MSE (fMP4) 双栈协议与 GOP 安全丢帧。
+    """
+    fmt = "fmp4" if fmt == "fmp4" else "annexb"
+    vaapi_ok = probe_vaapi(ffmpeg_bin)
+    try:
+        w_s, h_s = (int(x) for x in size.split("x", 1))
+    except (ValueError, AttributeError):
+        w_s, h_s = 640, 480
+
+    t0 = time.time()
+    stop = threading.Event()
+    frame_q = queue.Queue(maxsize=12)
+    proc = None
+    parser = iter_annexb_units if fmt == "annexb" else iter_fmp4_chunks
+
+    with cam_lock:
+        cam_release_fn()
+        if cam_auto_exposure_fn:
+            cam_auto_exposure_fn(dev)
+        last_err = ""
+        attempts = build_cam_h264_attempts(
+            ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=vaapi_ok
+        )
+        # 若 VAAPI 启动失败, 自动补一组 libx264 兜底
+        if vaapi_ok:
+            attempts.extend(build_cam_h264_attempts(
+                ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=False
+            ))
+
+        used_vaapi = vaapi_ok
+        first_item = None
+        for idx, cmd in enumerate(attempts):
+            try:
+                p = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=x_env_fn(), bufsize=65536, preexec_fn=_set_pdeathsig,
+                )
+            except OSError as e:
+                last_err = f"{e.__class__.__name__}: {e}"
+                continue
+
+            # 尝试读取首个单元(INIT 或 KEY), 验证设备与编码器都正常出流
+            probe_q = queue.Queue(maxsize=4)
+            gen = parser(p.stdout)
+
+            def _probe_first(g=gen, pq=probe_q):
+                try:
+                    item = next(g, None)
+                    pq.put(item)
+                except Exception:
+                    pq.put(None)
+
+            threading.Thread(target=_probe_first, daemon=True).start()
+            try:
+                first_item = probe_q.get(timeout=4.0)
+            except queue.Empty:
+                first_item = None
+
+            if first_item is not None:
+                proc = p
+                used_vaapi = ("h264_vaapi" in cmd)
+                # 后台持续排空 stderr, 防止长时间采集写满 64KB 管道导致 ffmpeg 阻塞
+                def _drain_err(pipe=p.stderr):
+                    try:
+                        while pipe.read(4096):
+                            pass
+                    except Exception:
+                        pass
+                threading.Thread(target=_drain_err, daemon=True).start()
+                break
+
+            try:
+                p.kill()
+            except OSError:
+                pass
+            try:
+                err_b = p.stderr.read()
+                lines = err_b.decode("utf-8", "replace").strip().splitlines()
+                if lines:
+                    last_err = (last_err + " | " if last_err else "") + lines[-1][:200]
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if proc is None:
+            try:
+                ws.send_text(json.dumps({"t": "err", "d": "打开摄像头 H.264 失败: " + (last_err or "无输出")}))
+            except OSError:
+                pass
+            ws.close()
+            return
+
+        cam_session["proc"] = proc
+        cam_session["stop"] = stop
+
+    if audit_fn:
+        audit_fn("cam", f"摄像头 H.264 开始采集 {dev} {size}@{fps}fps "
+                        f"({fmt}, {'h264_vaapi' if used_vaapi else 'libx264'}, pid={proc.pid})")
+
+    try:
+        ws.sock.settimeout(io_timeout)
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
+        ws.send_text(json.dumps({
+            "t": "meta",
+            "fmt": fmt,
+            "dev": dev,
+            "w": w_s,
+            "h": h_s,
+            "srcW": w_s,
+            "srcH": h_s,
+            "fps": fps,
+            "encoder": "h264_vaapi" if used_vaapi else "libx264",
+            "codec": "avc1.64002A",
+        }))
+    except OSError:
+        stop.set()
+
+    drop_until_key = False
+
+    def _enqueue(ftype, ts_ms, payload):
+        nonlocal drop_until_key
+        item = (ftype, ts_ms, payload)
+        if ftype == FRAME_INIT:
+            try:
+                frame_q.put_nowait(item)
+            except queue.Full:
+                pass
+            return
+        if ftype == FRAME_KEY:
+            drop_until_key = False
+        elif drop_until_key:
+            return
+
+        if frame_q.full():
+            if ftype == FRAME_DELTA:
+                drop_until_key = True
+                return
+            kept = []
+            while not frame_q.empty():
+                try:
+                    old = frame_q.get_nowait()
+                except queue.Empty:
+                    break
+                if old[0] == FRAME_INIT:
+                    kept.append(old)
+            for k in kept:
+                try:
+                    frame_q.put_nowait(k)
+                except queue.Full:
+                    break
+        try:
+            frame_q.put_nowait(item)
+        except queue.Full:
+            if ftype == FRAME_DELTA:
+                drop_until_key = True
+
+    def _cap():
+        try:
+            if first_item is not None:
+                _enqueue(first_item[0], int(time.time() * 1000), first_item[1])
+            for ftype, payload in gen:
+                if stop.is_set():
+                    break
+                _enqueue(ftype, int(time.time() * 1000), payload)
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    def _tx():
+        try:
+            while not stop.is_set():
+                try:
+                    ftype, ts_ms, payload = frame_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                ws.send_binary(FRAME_HDR.pack(ftype, ts_ms) + payload)
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    last_viewer = time.time()
+    if page_seen is not None:
+        page_seen["t"] = last_viewer
+
+    def _rx():
+        nonlocal last_viewer
+        try:
+            while not stop.is_set():
+                op, data = ws.recv_message()
+                if op == 0x1 and data:
+                    try:
+                        msg = json.loads(data.decode("utf-8", "replace"))
+                        if msg.get("t") == "hb":
+                            last_viewer = time.time()
+                            if page_seen is not None:
+                                page_seen["t"] = last_viewer
+                    except (ValueError, AttributeError, TypeError):
+                        pass
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    def _watch():
+        while not stop.is_set():
+            if stop.wait(ping_every):
+                return
+            if not ws.alive:
+                break
+            idle = time.time() - last_viewer
+            if idle > viewer_timeout:
+                if audit_fn:
+                    audit_fn("cam", f"{idle:.0f}s 没收到前端心跳, 停 H.264 采集")
+                break
+        stop.set()
+
+    threads = [
+        threading.Thread(target=_cap, name="cam-h264-cap", daemon=True),
+        threading.Thread(target=_tx, name="cam-h264-tx", daemon=True),
+        threading.Thread(target=_rx, name="cam-h264-rx", daemon=True),
+        threading.Thread(target=_watch, name="cam-h264-watch", daemon=True),
+    ]
+    for th in threads:
+        th.start()
+
+    try:
+        stop.wait()
+    finally:
+        stop.set()
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        for th in threads:
+            th.join(timeout=2)
+        with cam_lock:
+            if cam_session.get("proc") is proc:
+                cam_session["proc"] = None
+                cam_session["stop"] = None
+        try:
+            ws.close()
+        except OSError:
+            pass
+    if audit_fn:
+        audit_fn("cam", f"摄像头 H.264 停止 {dev} (pid={proc.pid}, 共 {time.time() - t0:.0f}s)")

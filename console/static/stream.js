@@ -99,11 +99,11 @@ export class StreamClient {
     return !!detectStreamMode();
   }
 
-  connect(viewerId, preset = 'hd') {
+  connect(viewerId, preset = 'hd', customUrl = null) {
     this.disconnect();
     this.cap = detectStreamMode();
     if (!this.cap) {
-      this.opts.onError?.('当前浏览器不支持 H.264 硬解，已回退 VNC');
+      this.opts.onError?.('当前浏览器不支持 H.264 硬解');
       return false;
     }
     this.closed = false;
@@ -116,10 +116,19 @@ export class StreamClient {
     this._mountElement();
 
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = `${proto}://${location.host}/ws/stream`
-      + `?viewer=${encodeURIComponent(viewerId || '')}`
-      + `&fmt=${encodeURIComponent(this.cap.fmt)}`
-      + `&preset=${encodeURIComponent(preset || 'hd')}`;
+    let url;
+    if (typeof customUrl === 'function') {
+      url = customUrl(this.cap, proto);
+    } else if (typeof customUrl === 'string' && customUrl) {
+      url = customUrl.startsWith('ws')
+        ? customUrl
+        : `${proto}://${location.host}${customUrl}`;
+    } else {
+      url = `${proto}://${location.host}/ws/stream`
+        + `?viewer=${encodeURIComponent(viewerId || '')}`
+        + `&fmt=${encodeURIComponent(this.cap.fmt)}`
+        + `&preset=${encodeURIComponent(preset || 'hd')}`;
+    }
 
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
@@ -223,6 +232,7 @@ export class StreamClient {
         this._initWebCodecs(msg);
       }
       this.opts.onConnect?.(msg, this.cap);
+      this.opts.onMeta?.(msg, this.cap);
     }
   }
 
@@ -593,6 +603,28 @@ export class StreamClient {
   requestKeyFrame() {
     return this._sendJson({ t: 'idr' });
   }
+
+  sendHeartbeat() {
+    return this._sendJson({ t: 'hb' });
+  }
+
+  snapshotDataUrl(quality = 0.92) {
+    if (!this.el) return '';
+    try {
+      if (this.el.tagName === 'CANVAS') {
+        if (!this.el.width || !this.el.height) return '';
+        return this.el.toDataURL('image/jpeg', quality);
+      }
+      if (this.el.tagName === 'VIDEO' && this.el.videoWidth && this.el.videoHeight) {
+        const c = document.createElement('canvas');
+        c.width = this.el.videoWidth;
+        c.height = this.el.videoHeight;
+        c.getContext('2d').drawImage(this.el, 0, 0, c.width, c.height);
+        return c.toDataURL('image/jpeg', quality);
+      }
+    } catch (e) {}
+    return '';
+  }
 }
 
 function clamp01(v) {
@@ -610,9 +642,13 @@ export class LowLatencyAudioPlayer {
     this.opts = opts;
     this.ws = null;
     this.ctx = null;
+    this.gain = null;
+    this.analyser = null;
+    this.volume = typeof opts.volume === 'number' ? opts.volume : 1.0;
     this.sampleRate = 24000;
     this.channels = 1;
     this.nextPlayTime = 0;
+    this.readyFired = false;
     this.stopped = false;
   }
 
@@ -620,16 +656,53 @@ export class LowLatencyAudioPlayer {
     return typeof window !== 'undefined' && !!(window.AudioContext || window.webkitAudioContext);
   }
 
-  start(src = 'sys') {
+  setVolume(v) {
+    const clamped = Math.max(0, Math.min(1, Number(v) || 0));
+    this.volume = clamped;
+    if (this.gain && this.ctx) {
+      try { this.gain.gain.setValueAtTime(clamped, this.ctx.currentTime); } catch (e) {
+        this.gain.gain.value = clamped;
+      }
+    }
+  }
+
+  getAnalyser() {
+    return this.analyser;
+  }
+
+  getLagMs() {
+    if (!this.ctx || !this.readyFired || this.stopped) return null;
+    const queued = (this.nextPlayTime - this.ctx.currentTime) * 1000;
+    if (!isFinite(queued) || queued < -50) return null;
+    // 播放队列缓冲 + 20ms 采集帧长 + ~5ms 音频子系统搬运
+    return Math.max(25, Math.round(Math.max(0, queued) + 25));
+  }
+
+  sendHeartbeat() {
+    if (this.ws && this.ws.readyState === 1) {
+      try { this.ws.send('{"t":"hb"}'); } catch (e) {}
+    }
+  }
+
+  start(src = 'sys', extraParams = null) {
     this.stop();
     if (!LowLatencyAudioPlayer.supported()) {
       this.opts.onError?.('当前浏览器不支持 WebAudio');
       return false;
     }
     this.stopped = false;
+    this.readyFired = false;
     const AC = window.AudioContext || window.webkitAudioContext;
     try {
       this.ctx = new AC({ latencyHint: 'interactive' });
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 512;
+      this.gain = this.ctx.createGain();
+      this.gain.gain.value = this.volume;
+      // BufferSource -> Analyser -> Gain -> Destination:
+      // 调低手机外放音量时, 收音电平表仍准确反映麦克风真实电平
+      this.analyser.connect(this.gain);
+      this.gain.connect(this.ctx.destination);
       if (this.ctx.state === 'suspended') {
         const p = this.ctx.resume();
         if (p && p.catch) p.catch(() => {});
@@ -641,7 +714,13 @@ export class LowLatencyAudioPlayer {
     this.nextPlayTime = 0;
 
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/ws/audio-low?src=${encodeURIComponent(src)}`);
+    const qs = new URLSearchParams({ src });
+    if (extraParams && typeof extraParams === 'object') {
+      for (const [k, v] of Object.entries(extraParams)) {
+        if (v != null && v !== '') qs.set(k, String(v));
+      }
+    }
+    const ws = new WebSocket(`${proto}://${location.host}/ws/audio-low?${qs}`);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
 
@@ -660,6 +739,10 @@ export class LowLatencyAudioPlayer {
         return;
       }
       if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 2) {
+        if (!this.readyFired) {
+          this.readyFired = true;
+          this.opts.onReady?.();
+        }
         this._schedulePcm(ev.data);
       }
     };
@@ -696,18 +779,21 @@ export class LowLatencyAudioPlayer {
     }
     const node = ctx.createBufferSource();
     node.buffer = buf;
-    node.connect(ctx.destination);
+    node.connect(this.analyser || this.gain || ctx.destination);
     node.start(this.nextPlayTime);
     this.nextPlayTime += buf.duration;
   }
 
   stop() {
     this.stopped = true;
+    this.readyFired = false;
     if (this.ws) {
       const w = this.ws;
       this.ws = null;
       try { w.onclose = null; w.onerror = null; w.close(); } catch (e) {}
     }
+    this.analyser = null;
+    this.gain = null;
     if (this.ctx) {
       const c = this.ctx;
       this.ctx = null;
