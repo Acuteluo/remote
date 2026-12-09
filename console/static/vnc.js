@@ -22,7 +22,7 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
-import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=4';
+import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=5';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard } from '/static/hw_keyboard.js?v=2';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
@@ -420,7 +420,15 @@ function connectStream() {
       }
     }, 5000);
   } else {
-    cli.connect(viewerId, S.streamPreset || 'ultra');
+    // 移动数据(4G/5G)自动从 4G省流 起播, 避免一上来 6Mbps 冲爆蜂窝基站缓冲(Wi-Fi 仍保持 极速60)
+    const nc = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const isCell = !!(nc && (nc.type === 'cellular' || nc.saveData));
+    let startPreset = S.streamPreset || 'ultra';
+    if (isCell && (startPreset === 'ultra' || startPreset === 'native' || startPreset === 'hd')) {
+      startPreset = 'cellular';
+      showPadToast('检测到移动数据，已用 4G省流 起播以防卡顿');
+    }
+    cli.connect(viewerId, startPreset);
   }
   syncEngineUI();
 }

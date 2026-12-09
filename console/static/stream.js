@@ -81,6 +81,8 @@ export class StreamClient {
     this.ms = null;
     this.sb = null;
     this.msUrl = '';
+    this.mseInit = null;
+    this.mseInitAppended = false;
     this.mseQueue = [];
     this.mseNeedKey = true;
     this.mseStarted = false;
@@ -306,6 +308,7 @@ export class StreamClient {
     const { MS, mime } = this.cap;
     const ms = new MS();
     this.ms = ms;
+    this.mseInitAppended = false;
     this.mseQueue = [];
     this.mseNeedKey = true;
     this.mseStarted = false;
@@ -338,20 +341,24 @@ export class StreamClient {
 
   _feedMse(ftype, tsMs, payload, totalBytes) {
     if (ftype === FRAME_INIT) {
-      // 切换预设收到新 init segment -> 重建 MediaSource 保证无报错无缝切换
-      if (this.sb && this.sb.buffered && this.sb.buffered.length > 0) {
-        this._initMse();
-      }
-      this.mseQueue = [payload];
+      // 独立保存 init segment (ftyp+moov), 绝不会被后续帧队列裁剪覆盖!
+      this.mseInit = payload;
       this.mseNeedKey = true;
-      this._pumpMse();
+      // 如果已有旧流在播, 重建 MediaSource 无缝切换新分辨率/码率, 无需手动刷新页面
+      if (this.mseInitAppended) {
+        this._initMse();
+      } else {
+        this.mseQueue = [];
+        this._pumpMse();
+      }
       return;
     }
+    if (!this.mseInit) return;
     const isKey = ftype === FRAME_KEY;
     if (this.mseNeedKey && !isKey) return;
     if (isKey) this.mseNeedKey = false;
 
-    // 队列积压过多时丢弃中间 delta, 防止延迟堆积
+    // 队列积压过多时只丢中间 delta(保留关键帧, mseInit 独立存放绝不丢失)
     if (this.mseQueue.length > 6) {
       if (isKey) {
         this.mseQueue = [payload];
@@ -372,7 +379,19 @@ export class StreamClient {
   }
 
   _pumpMse() {
-    if (!this.sb || this.sb.updating || !this.mseQueue.length) return;
+    if (!this.sb || this.sb.updating) return;
+    // 确保新 SourceBuffer 第一个塞进去的一定是 init segment (ftyp+moov)
+    if (!this.mseInitAppended) {
+      if (!this.mseInit) return;
+      try {
+        this.sb.appendBuffer(this.mseInit);
+        this.mseInitAppended = true;
+      } catch (e) {
+        this._initMse();
+      }
+      return;
+    }
+    if (!this.mseQueue.length) return;
     const chunk = this.mseQueue.shift();
     try {
       this.sb.appendBuffer(chunk);

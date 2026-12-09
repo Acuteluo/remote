@@ -48,9 +48,10 @@ PRESETS = {
         "label": "极弱网",
         "fps": 15,
         "scale": 0.5,
-        "max_w": 1280,
+        "max_w": 1024,
         "kbps": 450,
-        "gop_sec": 2,
+        "gop_sec": 1,
+        "tight": True,
         "desc": "15fps · 450kbps · 极弱网保活",
     },
     "cellular": {
@@ -58,17 +59,20 @@ PRESETS = {
         "fps": 24,
         "scale": 0.5,
         "max_w": 1280,
-        "kbps": 1000,
-        "gop_sec": 2,
-        "desc": "24fps · 1.0Mbps · 弱网4G/中继极稳",
+        "kbps": 900,
+        "gop_sec": 1,
+        "tight": True,
+        "desc": "24fps · 0.9Mbps · 4G/5G 弱网极稳",
     },
     "smooth": {
         "label": "流畅",
         "fps": 30,
         "scale": 0.5,
-        "kbps": 2000,
+        "max_w": 1280,
+        "kbps": 1800,
         "gop_sec": 2,
-        "desc": "30fps · 2.0Mbps · 移动网络均衡",
+        "tight": True,
+        "desc": "30fps · 1.8Mbps · 移动网络均衡",
     },
     "hd": {
         "label": "高清",
@@ -228,11 +232,14 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         out_w = _even(max_w)
         out_h = _even(out_h * ratio)
     gop = fps * int(p.get("gop_sec", 4))
-    # VBR + 合理 VBV 缓冲(0.75x 码率) + 1.5x maxrate:
-    # 给关键帧留足码率余量, 彻底消除"每秒 I 帧一糊一清"的呼吸效应(QP pumping),
-    # 同时 High Profile (CABAC + 8x8 DCT) 让桌面文字锐度提升 25~35%。
-    max_kbps = int(kbps * 1.5)
-    buf_kbps = max(600, int(kbps * 0.75))
+    # 弱网档(eco/cellular/smooth)收紧峰值与 VBV 防止 I 帧冲爆 4G 基站缓冲;
+    # Wi-Fi 高清档(hd/ultra/native)保留 1.5x VBR 余量保证文字持续锐利无呼吸效应。
+    if p.get("tight"):
+        max_kbps = int(kbps * 1.15)
+        buf_kbps = max(250, int(kbps * 0.40))
+    else:
+        max_kbps = int(kbps * 1.5)
+        buf_kbps = max(600, int(kbps * 0.75))
 
     cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error",
            "-fflags", "nobuffer", "-flags", "low_delay"]
@@ -756,11 +763,15 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         "last_switch_at": time.monotonic(),
     }
 
-    # 极短帧队列(上限 2 帧): 最多允许 1 帧在途, 网络一慢立刻丢旧 delta 保低延迟
-    frame_q = queue.Queue(maxsize=2)
+    # 队列上限 4 帧 + 内核 TCP_NOTSENT_LOWAT=32KB: 吸收轻微抖动同时消除内核兆级缓冲堆积
+    frame_q = queue.Queue(maxsize=4)
+    drop_until_key = False
 
     try:
         ws.sock.settimeout(20)
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
+        ws.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
     except OSError:
         pass
 
@@ -794,22 +805,41 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
     for old_td in evict:
         threading.Thread(target=old_td, name="stream-evict", daemon=True).start()
 
+    def _drain_queue():
+        while not frame_q.empty():
+            try:
+                frame_q.get_nowait()
+            except queue.Empty:
+                break
+
     def _enqueue(ftype, ts_ms, payload):
+        nonlocal drop_until_key
         item = (ftype, ts_ms, payload)
         if ftype == FRAME_INIT:
-            # 切预设时清空旧帧, 保证新 init 最先到达
-            while not frame_q.empty():
-                try:
-                    frame_q.get_nowait()
-                except queue.Empty:
-                    break
+            drop_until_key = False
+            _drain_queue()
             try:
                 frame_q.put_nowait(item)
             except queue.Full:
                 pass
             return
+        if ftype == FRAME_KEY:
+            drop_until_key = False
+        elif drop_until_key:
+            # H.264 铁律: 同一个 GOP 里一旦丢过 P 帧, 后续 P 帧缺少参考帧只会卡死手机硬解,
+            # 必须整段丢弃直到下一个 IDR 关键帧到来!
+            with cfg_lock:
+                state["drop_win"] += 1
+            return
+
         if frame_q.full():
-            # 丢掉队列里旧的 delta 帧; 保留 init 与 keyframe, 并计入拥堵统计
+            if ftype == FRAME_DELTA:
+                # 队列已满且来的是 P 帧 -> 丢弃并标记 drop_until_key, 等下一个关键帧干净恢复
+                drop_until_key = True
+                with cfg_lock:
+                    state["drop_win"] += 1
+                return
+            # 来的是关键帧: 清掉旧 GOP 的残留帧(保留 INIT), 立刻放入新关键帧
             kept = []
             dropped = 0
             while not frame_q.empty():
@@ -817,15 +847,14 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     old = frame_q.get_nowait()
                 except queue.Empty:
                     break
-                if old[0] == FRAME_INIT or (ftype == FRAME_DELTA and old[0] == FRAME_KEY):
+                if old[0] == FRAME_INIT:
                     kept.append(old)
                 else:
                     dropped += 1
-            for k in kept[-1:]:
+            for k in kept:
                 try:
                     frame_q.put_nowait(k)
                 except queue.Full:
-                    dropped += 1
                     break
             if dropped:
                 with cfg_lock:
@@ -833,14 +862,18 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         try:
             frame_q.put_nowait(item)
         except queue.Full:
+            if ftype == FRAME_DELTA:
+                drop_until_key = True
             with cfg_lock:
                 state["drop_win"] += 1
 
     def _capture_loop():
-        nonlocal src_w, src_h
+        nonlocal src_w, src_h, drop_until_key
         fast_fails = 0
         while not stop.is_set():
             restart_ev.clear()
+            drop_until_key = False
+            _drain_queue()
             started_at = time.monotonic()
             with cfg_lock:
                 pr = state["preset"]
@@ -864,8 +897,26 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 stop.set()
                 return
 
+            # 原子登记: 若 Popen 期间已收到切档或关闭信号, 立刻杀掉刚拉起的 proc 绝不残留双 ffmpeg
+            abort_spawn = False
             with cfg_lock:
-                state["proc"] = proc
+                if stop.is_set() or restart_ev.is_set():
+                    abort_spawn = True
+                else:
+                    prev_proc = state["proc"]
+                    state["proc"] = proc
+                    if prev_proc is not None and prev_proc is not proc:
+                        try:
+                            prev_proc.kill()
+                        except Exception:
+                            pass
+            if abort_spawn:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                continue
 
             if audit_fn:
                 audit_fn("stream", f"启动 {fmt} {pr} {out_w}x{out_h}@{fps}fps "

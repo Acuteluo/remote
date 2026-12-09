@@ -101,6 +101,9 @@ def _tune_socket(sock, keepalive=False):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         if hasattr(socket, "TCP_USER_TIMEOUT"):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 25000)
+        # 限制内核未发送 TCP 队列上限(32KB), 防止 4G/5G 弱网下旧视频帧在内核缓冲堆积数秒
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
     except OSError:
         pass
 
