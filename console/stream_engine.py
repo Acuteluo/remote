@@ -24,6 +24,7 @@ import ctypes.util
 import json
 import os
 import queue
+import signal
 import socket
 import struct
 import subprocess
@@ -39,14 +40,24 @@ FRAME_KEY = 2
 FRAME_DELTA = 3
 FRAME_HDR = struct.Struct(">BQ")
 
-# 清晰度/帧率预设(按码率由低到高排列, 用于 4G/5G 自适应升降档)
-PRESET_LADDER = ("cellular", "smooth", "hd", "ultra", "native")
+# 清晰度/帧率预设(按码率由低到高排列, 用于 4G/5G 弱网自适应升降档)
+PRESET_LADDER = ("eco", "cellular", "smooth", "hd", "ultra", "native")
 
 PRESETS = {
+    "eco": {
+        "label": "极弱网",
+        "fps": 15,
+        "scale": 0.5,
+        "max_w": 1280,
+        "kbps": 450,
+        "gop_sec": 2,
+        "desc": "15fps · 450kbps · 极弱网保活",
+    },
     "cellular": {
         "label": "4G省流",
         "fps": 24,
         "scale": 0.5,
+        "max_w": 1280,
         "kbps": 1000,
         "gop_sec": 2,
         "desc": "24fps · 1.0Mbps · 弱网4G/中继极稳",
@@ -89,8 +100,47 @@ PRESETS = {
 _vaapi_probe_lock = threading.Lock()
 _vaapi_probe_cache = None  # None | (bool, str)
 _stream_sessions_lock = threading.Lock()
-_stream_sessions = []      # 活跃 /ws/stream 的 teardown 列表, 防止切网/刷新残留多个 ffmpeg 抢占核显
-MAX_STREAM_SESSIONS = 2
+_stream_sessions = []      # 活跃 /ws/stream 的 teardown 列表
+MAX_STREAM_SESSIONS = 1    # 单活跃硬编会话: 刷新/重连立刻回收旧 ffmpeg, 绝不残留抢占核显与带宽
+
+
+def _set_pdeathsig():
+    """Linux 内核级防孤儿: 父进程(meow-console)无论以何种方式退出, 内核立刻 SIGKILL 子 ffmpeg。"""
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+        libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG = 1
+    except Exception:
+        pass
+
+
+def stream_runtime_status():
+    """统计当前活跃视频流会话数与本进程下的 x11grab ffmpeg 子进程数(纯读 /proc, <0.5ms)。"""
+    with _stream_sessions_lock:
+        sessions = len(_stream_sessions)
+    my_pid = str(os.getpid())
+    ff_procs = 0
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                    st = f.read()
+                rp = st.rfind(")")
+                if rp == -1:
+                    continue
+                ppid = st[rp + 2:].split()[1]
+                if ppid != my_pid:
+                    continue
+                with open(f"/proc/{name}/cmdline", "rb") as f:
+                    cmd = f.read()
+                if b"ffmpeg" in cmd and b"x11grab" in cmd:
+                    ff_procs += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return {"activeSessions": sessions, "ffmpegProcs": ff_procs}
 
 
 def _even(n, minimum=64):
@@ -148,6 +198,7 @@ def stream_capabilities(ffmpeg_bin="/usr/bin/ffmpeg"):
         "formats": ["annexb", "fmp4"],
         "lowLatencyAudio": True,
         "webrtcGateway": _probe_local_webrtc(),
+        "runtime": stream_runtime_status(),
         "ladder": list(PRESET_LADDER),
         "presets": {k: dict(v) for k, v in PRESETS.items()},
     }
@@ -709,7 +760,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
     frame_q = queue.Queue(maxsize=2)
 
     try:
-        ws.sock.settimeout(45)
+        ws.sock.settimeout(20)
     except OSError:
         pass
 
@@ -719,13 +770,10 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
             state["proc"] = None
         if proc is not None:
             try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
+                proc.kill()
+                proc.wait(timeout=1.0)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
 
     def _teardown():
         stop.set()
@@ -736,14 +784,15 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         except OSError:
             pass
 
+    # 关键: 绝不在持锁期间调 old_td()! 先在锁内摘出待淘汰会话, 释放锁后再异步清理,
+    # 彻底杜绝 _stream_sessions_lock 死锁导致后续 /ws/stream 全部卡死。
+    evict = []
     with _stream_sessions_lock:
         _stream_sessions.append(_teardown)
         while len(_stream_sessions) > MAX_STREAM_SESSIONS:
-            old_td = _stream_sessions.pop(0)
-            try:
-                old_td()
-            except Exception:
-                pass
+            evict.append(_stream_sessions.pop(0))
+    for old_td in evict:
+        threading.Thread(target=old_td, name="stream-evict", daemon=True).start()
 
     def _enqueue(ftype, ts_ms, payload):
         item = (ftype, ts_ms, payload)
@@ -789,8 +838,10 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
 
     def _capture_loop():
         nonlocal src_w, src_h
+        fast_fails = 0
         while not stop.is_set():
             restart_ev.clear()
+            started_at = time.monotonic()
             with cfg_lock:
                 pr = state["preset"]
                 target_pr = state["target_preset"]
@@ -799,9 +850,11 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 fmt=fmt, preset=pr, vaapi=vaapi_ok,
             )
             try:
+                # stderr 必须丢弃(DEVNULL): 以前用 PIPE 但从未读取, 日志一满 64KB 管道就会把 ffmpeg 卡死
+                # preexec_fn=_set_pdeathsig: 父进程意外崩溃时内核自动清理子 ffmpeg, 绝不留孤儿进程
                 proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    env=env, bufsize=65536,
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=env, bufsize=65536, preexec_fn=_set_pdeathsig,
                 )
             except OSError as e:
                 try:
@@ -851,11 +904,22 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
             if stop.is_set():
                 break
             if not restart_ev.is_set():
-                # 编码器意外退出(如分辨率切换), 短暂等待后重探测分辨率再拉起
-                time.sleep(0.3)
+                # 防止异常退出时一秒内空转重启十次打满核显
+                lived = time.monotonic() - started_at
+                fast_fails = (fast_fails + 1) if lived < 1.0 else 0
+                if fast_fails >= 3:
+                    try:
+                        ws.send_text(json.dumps({"t": "err", "d": "编码器连续异常退出，请切回 VNC 或重试"}))
+                    except OSError:
+                        pass
+                    stop.set()
+                    break
+                time.sleep(0.6)
                 nw, nh = screen_size_fn()
                 if nw > 0 and nh > 0:
                     src_w, src_h = nw, nh
+            else:
+                fast_fails = 0
 
     def _send_loop():
         try:
@@ -939,9 +1003,13 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                                 restart_ev.set()
                                 _kill_proc()
                 elif t == "idr":
-                    # 客户端请求立即重发关键帧(如切前台或解码恢复)
-                    restart_ev.set()
-                    _kill_proc()
+                    # 限流: 6 秒内不重复重启编码器, 防止弱网下反复杀 ffmpeg 进入死亡循环
+                    now = time.monotonic()
+                    with cfg_lock:
+                        if now - state["last_switch_at"] >= 6.0:
+                            state["last_switch_at"] = now
+                            restart_ev.set()
+                            _kill_proc()
         except Exception:
             stop.set()
 
@@ -981,9 +1049,10 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 if congested:
                     state["bad_secs"] += 1
                     state["good_secs"] = 0
-                    # 连续 2 秒拥堵且冷却 >= 4 秒 -> 主动降一档
-                    if state["bad_secs"] >= 2 and since_sw >= 4.0 and cur_idx > 0:
-                        new_pr = PRESET_LADDER[cur_idx - 1]
+                    # 连续 2 秒拥堵且冷却 >= 5 秒 -> 主动降档; 严重拥堵且在高档时直接跨 2 档保活
+                    if state["bad_secs"] >= 2 and since_sw >= 5.0 and cur_idx > 0:
+                        step = 2 if (cur_idx >= 3 and (send_ms >= 350.0 or drop_ratio >= 0.30)) else 1
+                        new_pr = PRESET_LADDER[max(0, cur_idx - step)]
                         state["preset"] = new_pr
                         state["bad_secs"] = 0
                         state["last_switch_at"] = now
@@ -1058,8 +1127,8 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         "-f", "s16le", "-",
     ]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                bufsize=AUDIO_CHUNK_BYTES * 2)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                bufsize=AUDIO_CHUNK_BYTES * 2, preexec_fn=_set_pdeathsig)
     except OSError as e:
         try:
             ws.send_text(json.dumps({"t": "err", "d": f"启动低延迟音频失败: {e}"}))

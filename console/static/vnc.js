@@ -22,7 +22,7 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
-import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=2';
+import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=4';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard } from '/static/hw_keyboard.js?v=2';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
@@ -511,7 +511,7 @@ function renderFsInfo() {
   if (!el) return;
   const parts = [];
   if (streamMode) {
-    const pNames = { cellular: '4G省流', smooth: '流畅', hd: '高清', ultra: '极速60', native: '原画' };
+    const pNames = { eco: '极弱网', cellular: '4G省流', smooth: '流畅', hd: '高清', ultra: '极速60', native: '原画' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
     parts.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
@@ -2082,8 +2082,13 @@ function refreshStreamInfo() {
     webrtcReady = !!(j.webrtc && j.webrtc.ready);
     if (note) {
       const cap = detectStreamMode();
-      const rtcTag = webrtcReady ? 'WebRTC UDP 已就绪' : 'WebRTC 未启动(可跑 scripts/setup_webrtc.sh)';
-      note.textContent = `服务端: ${j.hwaccel ? 'Intel VAAPI 硬编' : 'libx264'} · 本机解码: ${cap ? cap.label : 'VNC'} · ${rtcTag}`;
+      const rt = j.runtime || {};
+      const ff = typeof rt.ffmpegProcs === 'number' ? rt.ffmpegProcs : '-';
+      const ss = typeof rt.activeSessions === 'number' ? rt.activeSessions : '-';
+      const warn = typeof rt.ffmpegProcs === 'number' && rt.ffmpegProcs > 1;
+      note.style.color = warn ? 'var(--bad)' : '';
+      note.textContent = `编码: ${j.hwaccel ? 'Intel VAAPI 硬编' : 'libx264'} · 解码: ${cap ? cap.label : 'VNC'}`
+        + ` · 活跃流 ${ss} / 编码进程 ${ff}${warn ? '（异常偏多，可点底部重启控制台清理）' : ''}`;
     }
     if (!prevRtc && webrtcReady && S.engine === 'stream' && !connected) connect();
   }).catch(() => {});

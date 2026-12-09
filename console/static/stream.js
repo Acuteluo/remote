@@ -86,6 +86,7 @@ export class StreamClient {
     this.mseStarted = false;
     this.chaseTimer = 0;
     this.lastFrameAt = 0;
+    this.gotFirstFrame = false;
     this.stallTimer = 0;
     this.lastIdrAt = 0;
   }
@@ -105,6 +106,7 @@ export class StreamClient {
     this.meta = null;
     this.needKey = true;
     this.mseNeedKey = true;
+    this.gotFirstFrame = false;
     this.frameSeq = 0;
 
     this._mountElement();
@@ -223,6 +225,7 @@ export class StreamClient {
     this.lastFrameAt = Date.now();
     const view = new DataView(ab);
     const ftype = view.getUint8(0);
+    if (ftype === FRAME_KEY || ftype === FRAME_DELTA) this.gotFirstFrame = true;
     // 8 字节大端无符号毫秒时间戳 (safe within 53-bit JS Number)
     const hi = view.getUint32(1);
     const lo = view.getUint32(5);
@@ -446,19 +449,20 @@ export class StreamClient {
 
   _startStallWatchdog() {
     this._stopStallWatchdog();
-    // 4G/5G 弱网停滞自愈: >1.8s 未收到帧自动请求新关键帧, >4.5s 重置 MSE 解码器
+    // 首帧到达前绝不触发 idr 重启(弱网加载首帧慢是正常的, 半路杀编码器反而永远出不了图);
+    // 正常出图后若超过 6 秒断流(冷却 8 秒)再触发自愈。
     this.stallTimer = setInterval(() => {
-      if (!this.connected || !this.lastFrameAt) return;
+      if (!this.connected || !this.gotFirstFrame || !this.lastFrameAt) return;
       const now = Date.now();
       const gap = now - this.lastFrameAt;
-      if (gap > 1800 && now - this.lastIdrAt > 2500) {
+      if (gap > 6000 && now - this.lastIdrAt > 8000) {
         this.lastIdrAt = now;
         this.requestKeyFrame();
-        if (gap > 4500 && this.cap && this.cap.mode === 'mse') {
+        if (gap > 9000 && this.cap && this.cap.mode === 'mse') {
           this._initMse();
         }
       }
-    }, 800);
+    }, 1500);
   }
 
   _stopStallWatchdog() {
