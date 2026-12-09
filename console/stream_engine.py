@@ -46,13 +46,13 @@ PRESET_LADDER = ("eco", "cellular", "smooth", "hd", "ultra", "native")
 PRESETS = {
     "eco": {
         "label": "极弱网",
-        "fps": 15,
+        "fps": 20,
         "scale": 0.5,
-        "max_w": 960,
-        "kbps": 350,
+        "max_w": 720,
+        "kbps": 220,
         "gop_sec": 1,
         "tight": True,
-        "desc": "15fps · 350kbps · 极弱网保流畅响应",
+        "desc": "20fps · 220kbps · 极低画质保极致流畅",
     },
     "cellular": {
         "label": "4G省流",
@@ -1077,76 +1077,15 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
             stop.set()
 
     def _hb_loop():
-        # 每 1 秒做一次端到端 4G/5G 拥堵评估 + 每 2 秒发一次 WS ping 测真实 RTT
-        tick = 0
+        # 纯心跳保活(每 5 秒发 WS ping, 40 秒无 pong 断开):
+        # 严格尊重用户手选画质档位, 不再自动降档误判 Wi-Fi 或打断画面。
         while not stop.is_set():
-            if stop.wait(1):
+            if stop.wait(5):
                 return
-            tick += 1
             if not ws.alive or time.time() - ws.last_pong > 40:
                 stop.set()
                 return
-            if tick % 2 == 0:
-                ws.ping()
-            now = time.monotonic()
-            with cfg_lock:
-                sent = state["sent_win"]
-                dropped = state["drop_win"]
-                state["sent_win"] = 0
-                state["drop_win"] = 0
-                cur_pr = state["preset"]
-                tgt_pr = state["target_preset"]
-                since_sw = now - state["last_switch_at"]
-                c_age = state["client_age_ms"] if (now - state["client_age_at"] < 4.5) else 0.0
-            total = sent + dropped
-            drop_ratio = (dropped / total) if total >= 5 else 0.0
-            send_ms = ws.last_send_ms if (now - ws.last_send_at < 3.0) else 0.0
-            rtt_ms = ws.ping_rtt_ms if ws.ping_rtt_ms is not None else 0.0
-
-            # 结合本机丢帧 + 端到端 RTT + 手机实测画面延迟(穿透 tailscale serve 反代):
-            # 优先保流畅与响应! 4G/DERP 高延迟下迅速压低画质到 350~750kbps, 不让高码率把网络打死。
-            severe = (rtt_ms >= 350.0) or (c_age >= 900.0) or (send_ms >= 300.0) or (drop_ratio >= 0.30)
-            congested = severe or (rtt_ms >= 180.0) or (c_age >= 400.0) or (drop_ratio >= 0.12) or (send_ms >= 160.0)
-            healthy = (dropped == 0) and (send_ms < 45.0) and (rtt_ms < 110.0) and (c_age < 200.0)
-
-            cur_idx = PRESET_LADDER.index(cur_pr) if cur_pr in PRESET_LADDER else 3
-            tgt_idx = PRESET_LADDER.index(tgt_pr) if tgt_pr in PRESET_LADDER else 3
-
-            new_pr = None
-            with cfg_lock:
-                if congested:
-                    state["bad_secs"] += 1
-                    state["good_secs"] = 0
-                    # 严重拥堵(4G/DERP)直接一步压到 cellular/eco 保流畅; 一般拥堵 2 秒降一档
-                    if severe and since_sw >= 3.0 and cur_idx > 0:
-                        target_down = 0 if (cur_idx <= 1 or rtt_ms >= 550.0 or c_age >= 1500.0) else 1
-                        new_pr = PRESET_LADDER[min(cur_idx - 1, target_down)]
-                        state["preset"] = new_pr
-                        state["bad_secs"] = 0
-                        state["last_switch_at"] = now
-                    elif state["bad_secs"] >= 2 and since_sw >= 4.0 and cur_idx > 0:
-                        new_pr = PRESET_LADDER[cur_idx - 1]
-                        state["preset"] = new_pr
-                        state["bad_secs"] = 0
-                        state["last_switch_at"] = now
-                elif healthy:
-                    state["bad_secs"] = 0
-                    state["good_secs"] += 1
-                    # 连续 10 秒非常顺畅再缓慢回升一档, 避免 4G 下反复横跳
-                    if state["good_secs"] >= 10 and since_sw >= 12.0 and cur_idx < tgt_idx:
-                        new_pr = PRESET_LADDER[cur_idx + 1]
-                        state["preset"] = new_pr
-                        state["good_secs"] = 0
-                        state["last_switch_at"] = now
-                else:
-                    state["bad_secs"] = max(0, state["bad_secs"] - 1)
-                    state["good_secs"] = 0
-            if new_pr:
-                if audit_fn:
-                    audit_fn("stream", f"弱网自适应切档: {cur_pr} -> {new_pr} "
-                                       f"(rtt={rtt_ms:.0f}ms, age={c_age:.0f}ms, drop={drop_ratio:.0%})")
-                restart_ev.set()
-                _kill_proc()
+            ws.ping()
 
     threads = [
         threading.Thread(target=_capture_loop, name="stream-cap", daemon=True),

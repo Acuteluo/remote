@@ -73,7 +73,6 @@ const QUALITY_MAP = { 1: 4, 3: 3, 6: 2, 9: 1 };   // qualityLevel -> compression
 let rfb = null;
 let streamCli = null;
 let streamMode = false;
-let manualPresetSwitch = false;
 let webrtcReady = false;
 let streamMeta = null;
 let streamCapLabel = '';
@@ -421,26 +420,8 @@ function connectStream() {
       }
     }, 5000);
   } else {
-    // 移动数据或高延迟环境自动从低码率起播(优先保流畅响应), Wi-Fi 仍保持 极速60
-    const nc = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    const isSlowNet = !!(nc && (
-      nc.type === 'cellular' || nc.saveData ||
-      nc.effectiveType === '2g' || nc.effectiveType === '3g' ||
-      (typeof nc.rtt === 'number' && nc.rtt >= 180) ||
-      (typeof nc.downlink === 'number' && nc.downlink > 0 && nc.downlink < 4)
-    ));
-    let startPreset = S.streamPreset || 'ultra';
-    if (!manualPresetSwitch && (startPreset === 'ultra' || startPreset === 'native' || startPreset === 'hd')) {
-      if (pingEma >= 350) {
-        startPreset = 'eco';
-        showPadToast('当前网络延迟较高，已自动以「极弱网」起播保流畅');
-      } else if (isSlowNet || pingEma >= 180) {
-        startPreset = 'cellular';
-        showPadToast('检测到移动数据/弱网，已自动以「4G省流」起播');
-      }
-    }
-    manualPresetSwitch = false;
-    cli.connect(viewerId, startPreset);
+    // 严格按用户选择的画质起播(默认 极速60), 不做自动网络类型猜测避免误判 Wi-Fi
+    cli.connect(viewerId, S.streamPreset || 'ultra');
   }
   syncEngineUI();
 }
@@ -2093,7 +2074,6 @@ document.querySelectorAll('#set-stream-preset button').forEach((b) => {
     syncEngineUI();
     if (streamMode && streamCli) {
       // 直接干净重建视频流连接: 自动杀旧 ffmpeg + 重建解码器, 无需手动刷新页面
-      manualPresetSwitch = true;
       showPadToast('正在切换画质: ' + b.textContent + '…');
       connect();
     }
