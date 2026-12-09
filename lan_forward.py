@@ -83,6 +83,32 @@ def list_ipv4_addresses():
     return out
 
 
+def _tune_socket(sock, keepalive=False):
+    """低延迟 + 半死连接快检: 禁用 Nagle, 对外侧连接开启内核 keepalive。"""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    if not keepalive:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 25000)
+    except OSError:
+        pass
+
+
+_RE_CACHE_CONTROL = re.compile(rb"(?im)^cache-control:")
+_RE_CONTENT_TYPE = re.compile(rb"(?im)^content-type:")
+
+
 def make_handler(port):
     class ForwardHandler(socketserver.BaseRequestHandler):
         def handle(self):
@@ -97,52 +123,60 @@ def make_handler(port):
                 # 远程桌面静止(画面没变化)时正好没数据 → 手机端每 5 秒断一次,
                 # 表现就是"延迟正常但画面一直重连"; 终端挂机、音频静音同理。
                 remote.settimeout(None)
-                # 终端按键/VNC 输入等小包禁用 Nagle, 避免延迟堆积
-                for s in (self.request, remote):
-                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                # 终端按键/VNC 输入等小包禁用 Nagle, 避免延迟堆积;
+                # 外侧连接开内核 keepalive, 切网/锁屏的半死连接更快释放。
+                _tune_socket(self.request, keepalive=True)
+                _tune_socket(remote, keepalive=False)
             except OSError:
                 return
             with remote:
-                def pump(src, dst):
+                def pump(src, dst, rewrite_headers=False):
                     try:
-                        header_done = False
-                        pending = b""
-                        while True:
-                            data = src.recv(65536)
-                            if not data:
-                                break
-                            if not header_done:
+                        if rewrite_headers:
+                            header_done = False
+                            pending = bytearray()
+                            while not header_done:
+                                data = src.recv(65536)
+                                if not data:
+                                    return
                                 # 缓冲到响应头结束, 改写缓存策略:
                                 # 皮肤/前端资源改为不缓存(手机 webview
                                 # 否则会把 custom.css 抓住一天不更新)。
-                                pending += data
-                                if b"\r\n\r\n" in pending:
-                                    head, _, rest = pending.partition(
-                                        b"\r\n\r\n")
+                                pending.extend(data)
+                                idx = pending.find(b"\r\n\r\n")
+                                if idx != -1:
+                                    head = bytes(pending[:idx])
+                                    rest = memoryview(pending)[idx + 4:]
                                     # 只在**响应里没有** Cache-Control 时才补
                                     # no-cache。原来是一刀切(先删掉已有的再强加),
                                     # 结果把控制台给 /static/vendor/** 设的长缓存
                                     # 也一起抹掉了 —— 浏览器每次进远程桌面页都要
                                     # 重下 542 KB 的 noVNC 模块(50 个请求)。
-                                    if not re.search(rb"(?im)^cache-control:",
-                                                     head):
-                                        if re.search(rb"(?im)^content-type:",
-                                                     head):
+                                    if not _RE_CACHE_CONTROL.search(head):
+                                        if _RE_CONTENT_TYPE.search(head):
                                             # rstrip 防止剥离行后 head 以 \r\n
                                             # 结尾, 拼接时产生空行把响应头挤进 body
                                             head = (head.rstrip(b"\r\n") +
                                                     b"\r\nCache-Control: "
                                                     b"no-cache")
-                                    dst.sendall(head + b"\r\n\r\n" + rest)
-                                    pending = b""
+                                    dst.sendall(head + b"\r\n\r\n")
+                                    if rest:
+                                        dst.sendall(rest)
+                                    del rest
+                                    pending.clear()
                                     header_done = True
-                                    continue
-                                if len(pending) > 262144:
+                                elif len(pending) > 262144:
                                     dst.sendall(pending)
-                                    pending = b""
+                                    pending.clear()
                                     header_done = True
-                                continue
-                            dst.sendall(data)
+                        # 热路径: 预分配缓冲区 + memoryview, 避免每包反复分配 64KB bytes
+                        buf = bytearray(65536)
+                        view = memoryview(buf)
+                        while True:
+                            n = src.recv_into(buf)
+                            if not n:
+                                break
+                            dst.sendall(view[:n])
                     except OSError:
                         pass
                     finally:
@@ -151,10 +185,12 @@ def make_handler(port):
                         except OSError:
                             pass
 
+                # 只对"后端 -> 客户端"方向做响应头改写;
+                # 客户端 -> 后端方向直接零缓冲透传, 不再误扫/误改请求头。
                 t = threading.Thread(
-                    target=pump, args=(self.request, remote), daemon=True)
+                    target=pump, args=(self.request, remote, False), daemon=True)
                 t.start()
-                pump(remote, self.request)
+                pump(remote, self.request, True)
                 t.join(timeout=5)
     return ForwardHandler
 
