@@ -5,40 +5,65 @@ const path = require('path');
 
 const src = fs.readFileSync(path.join(__dirname, '../static/vnc.js'), 'utf8');
 const start = src.indexOf('const BASE_STEP =');
-const end = src.indexOf('// 滚轮档位也按帧合并发送。', start);
-assert(start >= 0 && end > start, 'scroll accumulator code must exist');
-const scrollCode = src.slice(start, end) + `
-this.setScrollAcc = (axis, value) => { SCROLL[axis] = value; };
-this.runScrollDrain = () => drainScroll();
-this.getScrollAcc = (axis) => SCROLL[axis];
-`;
-const yExpr = src.match(/const dAcc = ([^;]+);/)?.[1];
-const xExpr = src.match(/const dAccX = ([^;]+);/)?.[1];
-assert(yExpr && xExpr, 'pointer scroll accumulation expressions must exist');
+const end = src.indexOf('// ================= 触控板手势', start);
+assert(start >= 0 && end > start, 'scroll accumulator helpers must exist');
+const scrollHelpers = src.slice(start, end);
 
-function notchCount(speed, axis) {
+function body(marker) {
+  const index = src.indexOf(marker);
+  assert(index >= 0, `source marker missing: ${marker}`);
+  const open = src.indexOf('{', index);
+  let depth = 1;
+  for (let i = open + 1; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    if (src[i] === '}' && --depth === 0) return src.slice(open + 1, i);
+  }
+  throw new Error(`unterminated body: ${marker}`);
+}
+const flushBody = body('function flushPadScroll(');
+
+function scrollNotches(speed, axis, direction) {
   const steps = [];
-  const context = {
-    S: { scrollSpeed: speed },
-    SCROLL: { acc: 0, accX: 0 },
-    wheelStep: (y, x) => steps.push([y, x]),
+  const c = {
+    S: { scrollSpeed: speed, scrollDir: direction },
     Math,
+    performance: { now: () => 16 },
+    cancelAnimationFrame() {},
+    wheelStep: (y, x) => steps.push([y, x]),
   };
-  vm.createContext(context);
-  vm.runInContext(scrollCode, context);
-  context.dy = 40;
-  context.dx = 40;
-  context.dir = 1;
-  const delta = vm.runInContext(axis === 'y' ? yExpr : xExpr, context);
-  context.setScrollAcc(axis === 'y' ? 'acc' : 'accX', delta);
-  context.runScrollDrain();
-  assert.strictEqual(context.getScrollAcc(axis === 'y' ? 'acc' : 'accX'), 0);
-  return steps.length;
+  vm.createContext(c);
+  vm.runInContext(`${scrollHelpers}
+    let scrollFrame = 0, scrollDX = 0, scrollDY = 0;
+    let gesture = null;
+    function flushPadScroll() {${flushBody}}
+    this.prepare = (dx, dy) => {
+      scrollDX = dx; scrollDY = dy;
+      gesture = { scrollMove: 0, scrolled: false };
+      SCROLL.acc = SCROLL.accX = SCROLL.vel = SCROLL.velX = 0;
+      SCROLL.lastT = 0;
+    };
+    this.flush = () => flushPadScroll();
+    this.getAcc = (which) => SCROLL[which];
+  `, c);
+
+  c.prepare(axis === 'x' ? -40 : 0, axis === 'y' ? -40 : 0);
+  c.flush();
+  assert.strictEqual(c.getAcc(axis === 'y' ? 'acc' : 'accX'), 0);
+  return steps;
 }
 
 for (const axis of ['x', 'y']) {
-  const counts = [0.5, 1, 2].map((speed) => notchCount(speed, axis));
-  assert.deepStrictEqual(counts, [1, 2, 4],
-    `${axis}-axis scroll should scale linearly at 0.5x/1x/2x`);
+  for (const direction of [1, -1]) {
+    const expectedStep = axis === 'y' ? [direction, 0] : [0, direction];
+    const counts = [0.5, 1, 2].map((speed) => {
+      const steps = scrollNotches(speed, axis, direction);
+      assert.deepStrictEqual(steps, Array.from({ length: [1, 2, 4][[0.5, 1, 2].indexOf(speed)] },
+        () => expectedStep),
+      `${axis}-axis scroll should follow the same direction factor at ${speed}x`);
+      return steps.length;
+    });
+    assert.deepStrictEqual(counts, [1, 2, 4],
+      `${axis}-axis scroll should scale linearly at 0.5x/1x/2x`);
+  }
 }
-console.log('PASS touchpad scroll gain is linear at 0.5x, 1x, and 2x');
+console.log('PASS touchpad scroll gain and direction match across both axes');

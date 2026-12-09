@@ -38,8 +38,9 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 # 0) 审计日志写别处(否则会污染线上 audit.log)
 m.AUDIT_FILE = {audit!r}
 
-# 1) 假装有一个设备节点
+# 1) 假装有一个设备节点; 曝光控制也跳过 —— 自检用的是虚拟源, 不该去动真机
 m.cam_devices = lambda *a, **k: ['/dev/video0']
+m._cam_auto_exposure = lambda dev: None
 
 # 2) 把 ffmpeg 的 v4l2 采集换成 lavfi 虚拟源(无摄像头环境下也能验证链路)。
 #    注意 -re: 不加的话 ffmpeg 输出到管道会**全速**编码(实测 3 秒 8000+ 帧),
@@ -293,7 +294,9 @@ try:
         if not is_mp3:
             ok = False
         ac.close()                    # 断开 -> 服务端应该停采
-        time.sleep(2.0)
+        # 共享采集对最后一个订阅者留 AUDIO_LINGER=2.5s 宽限(重连零空档),
+        # 等 2s 必然还能看到进程 —— 必须比宽限多等一截。
+        time.sleep(3.5)
         af = count_ffmpeg("sine=frequency=440")
         print(f"  断开后音频 ffmpeg: {af} 个 "
               f"{'✓ 已停止' if not af else '✗ 仍在跑'}")
