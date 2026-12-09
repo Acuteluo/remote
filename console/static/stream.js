@@ -75,6 +75,8 @@ export class StreamClient {
     this.ctx = null;
     this.decoder = null;
     this.needKey = true;
+    this.pendingFrame = null;
+    this.drawRaf = 0;
     this.frameSeq = 0;
 
     // MSE 状态
@@ -163,6 +165,8 @@ export class StreamClient {
   disconnect() {
     this.closed = true;
     this.connected = false;
+    this.mseInit = null;
+    this.mseInitAppended = false;
     if (this.ws) {
       const w = this.ws;
       this.ws = null;
@@ -248,17 +252,38 @@ export class StreamClient {
     try {
       const dec = new window.VideoDecoder({
         output: (frame) => {
-          if (this.ctx && this.el) {
-            if (this.el.width !== frame.displayWidth || this.el.height !== frame.displayHeight) {
-              this.el.width = frame.displayWidth;
-              this.el.height = frame.displayHeight;
-            }
-            this.ctx.drawImage(frame, 0, 0);
+          // 同一渲染周期内若突发多帧, 只保留最新一帧在 rAF 绘制, 既不丢 GOP 又不白绘旧帧
+          if (this.pendingFrame) {
+            try { this.pendingFrame.close(); } catch (e) {}
           }
-          frame.close();
+          this.pendingFrame = frame;
+          if (!this.drawRaf) {
+            this.drawRaf = requestAnimationFrame(() => {
+              this.drawRaf = 0;
+              const f = this.pendingFrame;
+              this.pendingFrame = null;
+              if (!f) return;
+              try {
+                if (this.ctx && this.el) {
+                  if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
+                    this.el.width = f.displayWidth;
+                    this.el.height = f.displayHeight;
+                  }
+                  this.ctx.drawImage(f, 0, 0);
+                }
+              } finally {
+                f.close();
+              }
+            });
+          }
         },
         error: () => {
           this.needKey = true;
+          this.wcErrors = (this.wcErrors || 0) + 1;
+          if (!this.gotFirstFrame && this.wcErrors >= 2) {
+            this.opts.onError?.('WebCodecs 硬解不兼容当前设备，请刷新或切 VNC');
+            return;
+          }
           this.requestKeyFrame();
         },
       });
@@ -277,8 +302,9 @@ export class StreamClient {
     if (!this.decoder || this.decoder.state !== 'configured') return;
     const isKey = ftype === FRAME_KEY;
     if (this.needKey && !isKey) return;
-    // 如果解码队列积压 > 2 帧, 丢掉陈旧 delta 帧等下一个关键帧, 压到最低延迟
-    if (!isKey && this.decoder.decodeQueueSize > 2) {
+    // 60fps 下 TCP 突发一次送来 3~8 帧属完全正常, 不能在 >2 时就丢 P 帧(那样会整段冻住等 4 秒关键帧)!
+    // 仅在真正解码器积压 >24 帧时才跳到下一关键帧。
+    if (!isKey && this.decoder.decodeQueueSize > 24) {
       this.needKey = true;
       return;
     }
@@ -286,16 +312,21 @@ export class StreamClient {
     try {
       this.decoder.decode(new window.EncodedVideoChunk({
         type: isKey ? 'key' : 'delta',
-        timestamp: (this.frameSeq++) * 33333,
+        timestamp: (this.frameSeq++) * 16667,
         data: payload,
       }));
-      this.opts.onFrame?.(tsMs, totalBytes);
+      this.opts.onFrame?.(tsMs, totalBytes, 0);
     } catch (e) {
       this.needKey = true;
     }
   }
 
   _teardownWebCodecs() {
+    if (this.drawRaf) { cancelAnimationFrame(this.drawRaf); this.drawRaf = 0; }
+    if (this.pendingFrame) {
+      try { this.pendingFrame.close(); } catch (e) {}
+      this.pendingFrame = null;
+    }
     if (this.decoder) {
       try { this.decoder.close(); } catch (e) {}
       this.decoder = null;

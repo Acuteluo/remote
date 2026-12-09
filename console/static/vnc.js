@@ -22,7 +22,7 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
-import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=5';
+import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=7';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard } from '/static/hw_keyboard.js?v=2';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';

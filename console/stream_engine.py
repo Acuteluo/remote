@@ -1154,6 +1154,10 @@ AUDIO_CHANNELS = 1
 AUDIO_CHUNK_BYTES = int(AUDIO_SAMPLE_RATE * 0.02) * AUDIO_CHANNELS * 2
 
 
+_audio_sessions_lock = threading.Lock()
+_audio_sessions = []
+
+
 def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"):
     """超低延迟扬声器回环音频流 (/ws/audio-low):
     绕开浏览器 <audio> ~5 秒直播缓冲, 直接经 WebSocket 推送 20ms s16le PCM 包,
@@ -1194,8 +1198,32 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
     stop = threading.Event()
     aq = queue.Queue(maxsize=6)  # 最多缓存 120ms, 拥堵直接丢旧包保同步
 
+    def _teardown():
+        stop.set()
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            ws.alive = False
+            ws.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    # 单活跃低延迟音频会话: 刷新/开关时异步清掉旧音频 ffmpeg(锁外执行绝不死锁)
+    evict = []
+    with _audio_sessions_lock:
+        _audio_sessions.append(_teardown)
+        while len(_audio_sessions) > 1:
+            evict.append(_audio_sessions.pop(0))
+    for old_td in evict:
+        threading.Thread(target=old_td, name="audio-evict", daemon=True).start()
+
     try:
         ws.sock.settimeout(30)
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 16384)
         ws.send_text(json.dumps({
             "t": "meta",
             "sampleRate": AUDIO_SAMPLE_RATE,
@@ -1206,18 +1234,29 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         stop.set()
 
     def _cap():
+        # s16le 每采样 2 字节: read1 偶发返回奇数字节时必须保留 1 字节尾数到下一包,
+        # 否则后续全部采样字节错位会变成刺耳白噪音!
+        carry = b""
         try:
             while not stop.is_set():
-                chunk = _read_chunk(proc.stdout, AUDIO_CHUNK_BYTES * 2)
-                if not chunk:
+                raw = _read_chunk(proc.stdout, AUDIO_CHUNK_BYTES * 2)
+                if not raw:
                     break
+                data = carry + raw if carry else raw
+                if len(data) & 1:
+                    carry = data[-1:]
+                    data = data[:-1]
+                else:
+                    carry = b""
+                if not data:
+                    continue
                 if aq.full():
                     try:
                         aq.get_nowait()
                     except queue.Empty:
                         pass
                 try:
-                    aq.put_nowait(chunk)
+                    aq.put_nowait(data)
                 except queue.Full:
                     pass
         except Exception:
@@ -1252,19 +1291,10 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         th.start()
 
     stop.wait()
-    try:
-        proc.terminate()
-        proc.wait(timeout=1.5)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    try:
-        ws.alive = False
-        ws.sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
+    with _audio_sessions_lock:
+        if _teardown in _audio_sessions:
+            _audio_sessions.remove(_teardown)
+    _teardown()
     for th in threads:
         th.join(timeout=2)
     ws.close()
