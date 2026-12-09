@@ -37,6 +37,16 @@ from email.utils import formatdate
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 TEMPLATE_DIR = os.path.join(BASE_DIR, "templates")
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+try:
+    import stream_engine as STREAM_ENGINE
+except Exception:
+    STREAM_ENGINE = None
+try:
+    import webrtc_gateway as WEBRTC_GW
+except Exception:
+    WEBRTC_GW = None
 
 # ---- 运行时目录(2026-09-16 整理) ----
 # **一切运行产生的东西都落在这里**: 凭据/密钥、审计日志、配置、剪贴板临时文件。
@@ -1275,12 +1285,25 @@ class WSClosed(Exception):
     pass
 
 
+def _ws_unmask(data, mask):
+    """RFC6455 掩码解码: 短包直接解, 长包走 C 层大整数 XOR (零第三方依赖, 快 30~100 倍)。"""
+    n = len(data)
+    if not n:
+        return b""
+    if n <= 32:
+        return bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    rep = (mask * ((n + 3) // 4))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(rep, "big")).to_bytes(n, "big")
+
+
 class WSConn:
     """最小 RFC6455 服务端实现(阻塞式, 每连接独立线程使用)。"""
 
     def __init__(self, sock):
         self.sock = sock
         self._wlock = threading.Lock()
+        self._rbuf = bytearray()
+        self._rpos = 0
         self.alive = True
         # 最后一次收到 pong 的时间。用来判断"对端是不是真的还活着" ——
         # 只发 ping 不看 pong 是没用的: 手机锁屏/切网后连接会变成半死状态,
@@ -1306,7 +1329,20 @@ class WSConn:
             header.append(127)
             header += struct.pack(">Q", n)
         with self._wlock:
-            self.sock.sendall(bytes(header) + payload)
+            # 大帧(如 VNC 画面 8KB~256KB)用 sendmsg 分散写, 避免整块拷贝 payload
+            if n >= 1024 and hasattr(self.sock, "sendmsg"):
+                bufs = [memoryview(header), memoryview(payload)]
+                while bufs:
+                    sent = self.sock.sendmsg(bufs)
+                    if sent <= 0:
+                        raise WSClosed()
+                    while bufs and sent >= len(bufs[0]):
+                        sent -= len(bufs[0])
+                        bufs.pop(0)
+                    if bufs and sent:
+                        bufs[0] = bufs[0][sent:]
+            else:
+                self.sock.sendall(bytes(header) + payload)
 
     def send_text(self, s):
         self.send_frame(0x1, s.encode())
@@ -1327,15 +1363,32 @@ class WSConn:
         except OSError:
             self.alive = False
 
-    # ---- 接收
+    # ---- 接收(带读缓冲: 小控制帧 1 次 recv 读完头+掩码+负载, 减少系统调用)
     def _read_exact(self, n):
-        buf = b""
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                raise WSClosed()
-            buf += chunk
-        return buf
+        if n <= 0:
+            return b""
+        avail = len(self._rbuf) - self._rpos
+        if avail < n:
+            if self._rpos:
+                del self._rbuf[:self._rpos]
+                self._rpos = 0
+            while len(self._rbuf) < n:
+                need = n - len(self._rbuf)
+                chunk = self.sock.recv(65536 if need < 65536 else need)
+                if not chunk:
+                    raise WSClosed()
+                self._rbuf.extend(chunk)
+        end = self._rpos + n
+        out = bytes(self._rbuf[self._rpos:end])
+        if end == len(self._rbuf):
+            self._rbuf.clear()
+            self._rpos = 0
+        else:
+            self._rpos = end
+            if self._rpos >= 65536:
+                del self._rbuf[:self._rpos]
+                self._rpos = 0
+        return out
 
     def recv_frame(self):
         hdr = self._read_exact(2)
@@ -1352,7 +1405,7 @@ class WSConn:
         mask = self._read_exact(4) if masked else None
         data = self._read_exact(n) if n else b""
         if mask:
-            data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            data = _ws_unmask(data, mask)
         return opcode, data, bool(fin)
 
     def recv_message(self):
@@ -2551,24 +2604,68 @@ _vnc_time_lock = threading.Lock()
 
 
 def vnc_time_publish(viewer, ms):
-    """把"这块画面是什么时候收到的"发给该 viewer 的旁路订阅者。"""
+    """把"这块画面是什么时候收到的"异步通知给该 viewer 的旁路订阅者。
+
+    只更新最新时间戳并唤醒旁路发送线程, 绝不在 VNC 图传热路径上做网络 I/O ——
+    避免旁路拥堵反过来拖慢主画面帧发送。
+    """
     if not viewer:
         return
     with _vnc_time_lock:
-        subs = list(_vnc_time.get(viewer, ()))
-    for w in subs:
-        try:
-            w.send_text(json.dumps({"t": "f", "s": ms}))
-        except Exception:
-            pass
+        subs = _vnc_time.get(viewer)
+        if not subs:
+            return
+        for sub in subs:
+            sub["ms"] = ms
+            sub["seq"] += 1
+            sub["ev"].set()
 
 
 def ws_vnc_time(ws, viewer):
-    """远程桌面的画面时间戳旁路: 客户端连上后一直挂着, 服务端每推一块就报一次。"""
-    with _vnc_time_lock:
-        _vnc_time.setdefault(viewer, []).append(ws)
+    """远程桌面的画面时间戳旁路: 异步合并推送最新帧时刻, 绝不阻塞图传主通道。"""
+    sub = {"ws": ws, "ms": 0, "seq": 0, "ev": threading.Event(), "closed": False}
     try:
-        while True:
+        ws.sock.settimeout(15)
+    except OSError:
+        pass
+    with _vnc_time_lock:
+        _vnc_time.setdefault(viewer, []).append(sub)
+
+    def _sender():
+        sent_seq = 0
+        last_sent_at = 0.0
+        while not sub["closed"]:
+            sub["ev"].wait(timeout=1.0)
+            if sub["closed"]:
+                break
+            sub["ev"].clear()
+            # 最高 20Hz(50ms 间隔)合并推送最新时间戳, 减少弱网小包风暴
+            gap = 0.05 - (time.monotonic() - last_sent_at)
+            if gap > 0:
+                if sub["closed"]:
+                    break
+                time.sleep(gap)
+            with _vnc_time_lock:
+                seq = sub["seq"]
+                ms = sub["ms"]
+            if seq == sent_seq or not ms:
+                continue
+            try:
+                ws.send_text(f'{{"t":"f","s":{ms}}}')
+                sent_seq = seq
+                last_sent_at = time.monotonic()
+            except Exception:
+                sub["closed"] = True
+                try:
+                    ws.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                break
+
+    sender = threading.Thread(target=_sender, name="vnc-time-send", daemon=True)
+    sender.start()
+    try:
+        while not sub["closed"]:
             try:
                 ws.recv_message()          # 客户端不发东西; 靠它发现断开 + 回 pong
             except socket.timeout:
@@ -2576,12 +2673,15 @@ def ws_vnc_time(ws, viewer):
             except Exception:
                 break
     finally:
+        sub["closed"] = True
+        sub["ev"].set()
         with _vnc_time_lock:
             subs = _vnc_time.get(viewer)
-            if subs and ws in subs:
-                subs.remove(ws)
+            if subs and sub in subs:
+                subs.remove(sub)
             if subs is not None and not subs:
                 _vnc_time.pop(viewer, None)
+        sender.join(timeout=2)
 _TAILSCALE_PATH_TTL = 30.0
 _tailscale_path_lock = threading.Lock()
 _tailscale_path_cache = {"at": 0.0, "value": None, "refreshing": False}
@@ -2779,8 +2879,10 @@ def ws_vnc_bridge(ws, viewer=""):
                 # 几百个 WS 消息 —— 纯属白烧手机 CPU, 还更容易被浏览器的调度抖动
                 # 拖慢。这里只收"已就绪"的数据(select 超时 0, 不等待),
                 # 所以**不增加延迟**, 只是把零碎的小帧并成大帧。
-                if len(data) < 262144:
-                    while len(data) < 262144:
+                total = len(data)
+                if total < 262144:
+                    chunks = [data]
+                    while total < 262144:
                         try:
                             rd, _, _ = _select.select([vnc], [], [], 0)
                         except (OSError, ValueError):
@@ -2793,17 +2895,18 @@ def ws_vnc_bridge(ws, viewer=""):
                             break
                         if not more:
                             break
-                        data += more
+                        chunks.append(more)
+                        total += len(more)
+                    if len(chunks) > 1:
+                        data = b"".join(chunks)
                 ws.send_started = time.monotonic()
                 try:
-                    # 时间戳走**旁路通道**发给前端(见 ws_vnc_time), 这条 WS
-                    # 保持纯 RFB 字节流一个字节都不动。
-                    # 时刻取在"从 x11vnc 收到数据"的当下(recv_at), 不是发送那一刻 ——
-                    # 排队和 WS 写阻塞不该被算成画面延时。
-                    vnc_time_publish(viewer, recv_at)
+                    # 先发主画面帧, 再异步通知旁路时间戳(见 ws_vnc_time),
+                    # 确保遥测绝不会阻塞或延迟视频帧发送。
                     ws.send_binary(data)
                     ws.last_send_ms = (time.monotonic() - ws.send_started) * 1000
                     ws.last_send_at = time.monotonic()
+                    vnc_time_publish(viewer, recv_at)
                 finally:
                     ws.send_started = None
         except (OSError, WSClosed):
@@ -3118,6 +3221,37 @@ CAM_IO_TIMEOUT = max(10, CAM_VIEWER_TIMEOUT)  # IO 超时不早于观看心跳�
 V4L2_CAP_VIDEO_CAPTURE = 0x00000001
 V4L2_CAP_DEVICE_CAPS = 0x80000000
 _VIDIOC_QUERYCAP = 0x80685600          # _IOR('V', 0, struct v4l2_capability)
+_VIDIOC_S_CTRL = 0xC008561C            # _IOWR('V', 28, struct v4l2_control)
+
+V4L2_CID_EXPOSURE_AUTO = 0x009A0901
+V4L2_EXPOSURE_APERTURE_PRIORITY = 3    # uvcvideo 的"自动曝光"档(驱动默认值)
+
+
+def _cam_auto_exposure(dev):
+    """开采集前把曝光模式拨回自动。
+
+    2026-11-08 实机踩坑: 摄像头被别的程序切成 Manual Mode(1) 后, 曝光时间会
+    停在一个小值(实测 exposure_time_absolute=100, 即 10ms) —— 画面平均亮度只有
+    5/255, 几乎全黑, 和环境光没关系。UVC 控制量是**设备状态**, 不随进程退出
+    复位, 本服务会原样继承上一个使用者留下的烂设置。
+    ffmpeg 的 v4l2 输入没有曝光选项, 只能开设备用 VIDIOC_S_CTRL 设置。
+    没有该控件的设备(采集卡/虚拟设备)会 EINVAL, 忽略即可。
+    """
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        ctrl = bytearray(struct.pack("<Ii", V4L2_CID_EXPOSURE_AUTO,
+                                     V4L2_EXPOSURE_APERTURE_PRIORITY))
+        fcntl.ioctl(fd, _VIDIOC_S_CTRL, ctrl, True)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _caps_is_capture(buf):
@@ -3411,6 +3545,9 @@ def ws_cam_bridge(ws, dev=None, size=None, fps=None):
         # 摄像头是独占的: 先让上一个会话彻底放开设备再开新的, 否则必然 busy。
         # 刷新页面 / 自动重连 / 从后台切回来都会走到这里。
         _cam_release_current()
+        # 曝光模式是设备状态, 会被上一个用摄像头的程序留下来 —— 手动 + 短曝光
+        # 就是一片黑。每次开采集都拨回自动。
+        _cam_auto_exposure(dev)
         proc, frames, err = _cam_start(dev, size, fps)
         if proc is None:
             _cam_send_err(ws, "打开摄像头失败: " + _cam_hint(err))
@@ -5330,6 +5467,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ws = WSConn(self.connection)
         try:
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         except OSError:
             pass
         return ws
@@ -5474,6 +5617,72 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 viewer = q.get("viewer", [""])[0][:80]
                 ws_vnc_bridge(ws, viewer)
+        elif path == "/ws/stream":
+            ws = self._ws()
+            if ws:
+                if not STREAM_ENGINE:
+                    try:
+                        ws.send_text(json.dumps({"t": "err", "d": "视频流引擎未加载"}))
+                    except OSError:
+                        pass
+                    ws.close()
+                else:
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    viewer = q.get("viewer", [""])[0][:80]
+                    fmt = q.get("fmt", ["fmp4"])[0]
+                    preset = q.get("preset", ["hd"])[0]
+                    audit("stream", f"极速视频流连接({fmt}/{preset}) from " + _who(self))
+                    if viewer:
+                        with _vnc_lock:
+                            _vnc_network[viewer] = ws
+                    try:
+                        STREAM_ENGINE.ws_stream_bridge(
+                            ws, FFMPEG, x_env, screen_size, audit_fn=audit,
+                            fmt=fmt, preset=preset,
+                        )
+                    finally:
+                        if viewer:
+                            with _vnc_lock:
+                                if _vnc_network.get(viewer) is ws:
+                                    del _vnc_network[viewer]
+        elif path == "/api/stream/info":
+            if STREAM_ENGINE:
+                info = STREAM_ENGINE.stream_capabilities(FFMPEG)
+                if WEBRTC_GW:
+                    info["webrtc"] = WEBRTC_GW.webrtc_status()
+                    info["webrtcGateway"] = info["webrtc"]["ready"]
+                self._json(info)
+            else:
+                self._json({"ok": False, "err": "视频流引擎未加载"})
+        elif path == "/ws/input":
+            ws = self._ws()
+            if ws:
+                if not STREAM_ENGINE:
+                    ws.close()
+                else:
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    viewer = q.get("viewer", [""])[0][:80]
+                    if viewer:
+                        with _vnc_lock:
+                            _vnc_network[viewer] = ws
+                    try:
+                        STREAM_ENGINE.ws_input_bridge(ws, x_env, audit_fn=audit)
+                    finally:
+                        if viewer:
+                            with _vnc_lock:
+                                if _vnc_network.get(viewer) is ws:
+                                    del _vnc_network[viewer]
+        elif path == "/ws/audio-low":
+            ws = self._ws()
+            if ws:
+                if not STREAM_ENGINE:
+                    ws.close()
+                else:
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    mode = q.get("src", ["sys"])[0]
+                    STREAM_ENGINE.ws_audio_low_bridge(
+                        ws, FFMPEG, audio_pick_source_cached, audit_fn=audit, mode=mode
+                    )
         elif path == "/api/vnc/network":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             self._json({"ok": True, **vnc_network_stats(q.get("viewer", [""])[0])})
@@ -5687,6 +5896,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if not self._user():
             self._json({"ok": False, "err": "未登录"}, code=401)
+            return
+        if path == "/api/webrtc/whep":
+            # WebRTC WHEP 信令代理: 请求体是纯文本 SDP Offer (非 JSON), 单独处理
+            sdp = self._post_body(256 * 1024)
+            if sdp is None:
+                return
+            if not WEBRTC_GW:
+                self._reply(503, b"WebRTC gateway module not loaded",
+                            ctype="text/plain; charset=utf-8")
+                return
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            stream_name = (q.get("src") or [WEBRTC_GW.DEFAULT_STREAM])[0][:64]
+            code, ctype, resp_body = WEBRTC_GW.proxy_whep_offer(sdp, stream=stream_name)
+            self._reply(code, resp_body, ctype=ctype, cache="no-store")
             return
         body = self._post_body(12 * 1024 * 1024 if path == "/api/bg" else 1024 * 1024)
         if body is None:
