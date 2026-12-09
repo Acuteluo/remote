@@ -585,6 +585,11 @@ export class StreamClient {
     return this._sendJson({ t: 'cfg', preset });
   }
 
+  sendAge(ms) {
+    if (typeof ms !== 'number' || !isFinite(ms)) return false;
+    return this._sendJson({ t: 'age', ms: Math.max(0, Math.round(ms)) });
+  }
+
   requestKeyFrame() {
     return this._sendJson({ t: 'idr' });
   }

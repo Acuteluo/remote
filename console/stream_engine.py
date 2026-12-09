@@ -48,39 +48,40 @@ PRESETS = {
         "label": "极弱网",
         "fps": 15,
         "scale": 0.5,
-        "max_w": 1024,
-        "kbps": 450,
+        "max_w": 960,
+        "kbps": 350,
         "gop_sec": 1,
         "tight": True,
-        "desc": "15fps · 450kbps · 极弱网保活",
+        "desc": "15fps · 350kbps · 极弱网保流畅响应",
     },
     "cellular": {
         "label": "4G省流",
         "fps": 24,
         "scale": 0.5,
-        "max_w": 1280,
-        "kbps": 900,
+        "max_w": 1152,
+        "kbps": 750,
         "gop_sec": 1,
         "tight": True,
-        "desc": "24fps · 0.9Mbps · 4G/5G 弱网极稳",
+        "desc": "24fps · 750kbps · 4G/5G 移动数据流畅",
     },
     "smooth": {
         "label": "流畅",
         "fps": 30,
         "scale": 0.5,
         "max_w": 1280,
-        "kbps": 1800,
+        "kbps": 1600,
         "gop_sec": 2,
         "tight": True,
-        "desc": "30fps · 1.8Mbps · 移动网络均衡",
+        "desc": "30fps · 1.6Mbps · 移动网络均衡",
     },
     "hd": {
         "label": "高清",
         "fps": 30,
         "scale": 0.75,
-        "kbps": 4500,
+        "max_w": 1440,
+        "kbps": 3500,
         "gop_sec": 4,
-        "desc": "30fps · 4.5Mbps · 清晰文字(推荐)",
+        "desc": "30fps · 3.5Mbps · 清晰文字(推荐)",
     },
     "ultra": {
         "label": "极速60",
@@ -89,7 +90,7 @@ PRESETS = {
         "max_w": 1600,
         "kbps": 6000,
         "gop_sec": 4,
-        "desc": "60fps · 6.0Mbps · 超清低延迟",
+        "desc": "60fps · 6.0Mbps · Wi-Fi 超清丝滑",
     },
     "native": {
         "label": "原画",
@@ -760,6 +761,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         "drop_win": 0,
         "good_secs": 0,
         "bad_secs": 0,
+        "client_age_ms": 0.0,         # 手机端实测的真实端到端画面延迟(穿透 tailscale serve 反代)
+        "client_age_at": 0.0,
         "last_switch_at": time.monotonic(),
     }
 
@@ -1041,6 +1044,15 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     )
                 elif t == "k":
                     injector.key(msg.get("ks", 0), bool(msg.get("down", 1)))
+                elif t == "age":
+                    # 手机端每 1.5s 回报真实画面年龄, 解决 tailscale serve 反代隐藏本机 send_ms 的盲区
+                    try:
+                        age = float(msg.get("ms", 0))
+                    except (TypeError, ValueError):
+                        age = 0.0
+                    with cfg_lock:
+                        state["client_age_ms"] = max(0.0, age)
+                        state["client_age_at"] = time.monotonic()
                 elif t == "cfg":
                     np = msg.get("preset")
                     if np in PRESETS:
@@ -1065,7 +1077,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
             stop.set()
 
     def _hb_loop():
-        # 每 1 秒做一次 4G/5G 服务端主动拥堵评估 + 每 5 秒发一次 WS ping
+        # 每 1 秒做一次端到端 4G/5G 拥堵评估 + 每 2 秒发一次 WS ping 测真实 RTT
         tick = 0
         while not stop.is_set():
             if stop.wait(1):
@@ -1074,9 +1086,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
             if not ws.alive or time.time() - ws.last_pong > 40:
                 stop.set()
                 return
-            if tick % 5 == 0:
+            if tick % 2 == 0:
                 ws.ping()
-            # 服务端主动自适应升降档(参考 GCC 思想: 快速降档防卡死, 慢速升档防抖动)
             now = time.monotonic()
             with cfg_lock:
                 sent = state["sent_win"]
@@ -1086,32 +1097,43 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 cur_pr = state["preset"]
                 tgt_pr = state["target_preset"]
                 since_sw = now - state["last_switch_at"]
+                c_age = state["client_age_ms"] if (now - state["client_age_at"] < 4.5) else 0.0
             total = sent + dropped
             drop_ratio = (dropped / total) if total >= 5 else 0.0
             send_ms = ws.last_send_ms if (now - ws.last_send_at < 3.0) else 0.0
-            congested = (drop_ratio >= 0.15) or (send_ms >= 220.0)
-            healthy = (dropped == 0) and (send_ms < 45.0) and (ws.ping_rtt_ms is None or ws.ping_rtt_ms < 180.0)
+            rtt_ms = ws.ping_rtt_ms if ws.ping_rtt_ms is not None else 0.0
 
-            cur_idx = PRESET_LADDER.index(cur_pr) if cur_pr in PRESET_LADDER else 2
-            tgt_idx = PRESET_LADDER.index(tgt_pr) if tgt_pr in PRESET_LADDER else 2
+            # 结合本机丢帧 + 端到端 RTT + 手机实测画面延迟(穿透 tailscale serve 反代):
+            # 优先保流畅与响应! 4G/DERP 高延迟下迅速压低画质到 350~750kbps, 不让高码率把网络打死。
+            severe = (rtt_ms >= 350.0) or (c_age >= 900.0) or (send_ms >= 300.0) or (drop_ratio >= 0.30)
+            congested = severe or (rtt_ms >= 180.0) or (c_age >= 400.0) or (drop_ratio >= 0.12) or (send_ms >= 160.0)
+            healthy = (dropped == 0) and (send_ms < 45.0) and (rtt_ms < 110.0) and (c_age < 200.0)
+
+            cur_idx = PRESET_LADDER.index(cur_pr) if cur_pr in PRESET_LADDER else 3
+            tgt_idx = PRESET_LADDER.index(tgt_pr) if tgt_pr in PRESET_LADDER else 3
 
             new_pr = None
             with cfg_lock:
                 if congested:
                     state["bad_secs"] += 1
                     state["good_secs"] = 0
-                    # 连续 2 秒拥堵且冷却 >= 5 秒 -> 主动降档; 严重拥堵且在高档时直接跨 2 档保活
-                    if state["bad_secs"] >= 2 and since_sw >= 5.0 and cur_idx > 0:
-                        step = 2 if (cur_idx >= 3 and (send_ms >= 350.0 or drop_ratio >= 0.30)) else 1
-                        new_pr = PRESET_LADDER[max(0, cur_idx - step)]
+                    # 严重拥堵(4G/DERP)直接一步压到 cellular/eco 保流畅; 一般拥堵 2 秒降一档
+                    if severe and since_sw >= 3.0 and cur_idx > 0:
+                        target_down = 0 if (cur_idx <= 1 or rtt_ms >= 550.0 or c_age >= 1500.0) else 1
+                        new_pr = PRESET_LADDER[min(cur_idx - 1, target_down)]
+                        state["preset"] = new_pr
+                        state["bad_secs"] = 0
+                        state["last_switch_at"] = now
+                    elif state["bad_secs"] >= 2 and since_sw >= 4.0 and cur_idx > 0:
+                        new_pr = PRESET_LADDER[cur_idx - 1]
                         state["preset"] = new_pr
                         state["bad_secs"] = 0
                         state["last_switch_at"] = now
                 elif healthy:
                     state["bad_secs"] = 0
                     state["good_secs"] += 1
-                    # 连续 8 秒顺畅且冷却 >= 10 秒 -> 尝试往用户目标档位回升一档
-                    if state["good_secs"] >= 8 and since_sw >= 10.0 and cur_idx < tgt_idx:
+                    # 连续 10 秒非常顺畅再缓慢回升一档, 避免 4G 下反复横跳
+                    if state["good_secs"] >= 10 and since_sw >= 12.0 and cur_idx < tgt_idx:
                         new_pr = PRESET_LADDER[cur_idx + 1]
                         state["preset"] = new_pr
                         state["good_secs"] = 0
@@ -1121,8 +1143,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     state["good_secs"] = 0
             if new_pr:
                 if audit_fn:
-                    audit_fn("stream", f"4G/5G 自适应切档: {cur_pr} -> {new_pr} "
-                                       f"(drop={drop_ratio:.0%}, send={send_ms:.0f}ms)")
+                    audit_fn("stream", f"弱网自适应切档: {cur_pr} -> {new_pr} "
+                                       f"(rtt={rtt_ms:.0f}ms, age={c_age:.0f}ms, drop={drop_ratio:.0%})")
                 restart_ev.set()
                 _kill_proc()
 

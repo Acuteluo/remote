@@ -22,7 +22,7 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
-import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=7';
+import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=8';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard } from '/static/hw_keyboard.js?v=2';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
@@ -73,6 +73,7 @@ const QUALITY_MAP = { 1: 4, 3: 3, 6: 2, 9: 1 };   // qualityLevel -> compression
 let rfb = null;
 let streamCli = null;
 let streamMode = false;
+let manualPresetSwitch = false;
 let webrtcReady = false;
 let streamMeta = null;
 let streamCapLabel = '';
@@ -420,14 +421,25 @@ function connectStream() {
       }
     }, 5000);
   } else {
-    // 移动数据(4G/5G)自动从 4G省流 起播, 避免一上来 6Mbps 冲爆蜂窝基站缓冲(Wi-Fi 仍保持 极速60)
+    // 移动数据或高延迟环境自动从低码率起播(优先保流畅响应), Wi-Fi 仍保持 极速60
     const nc = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    const isCell = !!(nc && (nc.type === 'cellular' || nc.saveData));
+    const isSlowNet = !!(nc && (
+      nc.type === 'cellular' || nc.saveData ||
+      nc.effectiveType === '2g' || nc.effectiveType === '3g' ||
+      (typeof nc.rtt === 'number' && nc.rtt >= 180) ||
+      (typeof nc.downlink === 'number' && nc.downlink > 0 && nc.downlink < 4)
+    ));
     let startPreset = S.streamPreset || 'ultra';
-    if (isCell && (startPreset === 'ultra' || startPreset === 'native' || startPreset === 'hd')) {
-      startPreset = 'cellular';
-      showPadToast('检测到移动数据，已用 4G省流 起播以防卡顿');
+    if (!manualPresetSwitch && (startPreset === 'ultra' || startPreset === 'native' || startPreset === 'hd')) {
+      if (pingEma >= 350) {
+        startPreset = 'eco';
+        showPadToast('当前网络延迟较高，已自动以「极弱网」起播保流畅');
+      } else if (isSlowNet || pingEma >= 180) {
+        startPreset = 'cellular';
+        showPadToast('检测到移动数据/弱网，已自动以「4G省流」起播');
+      }
     }
+    manualPresetSwitch = false;
     cli.connect(viewerId, startPreset);
   }
   syncEngineUI();
@@ -624,6 +636,10 @@ setInterval(() => {
   const kbs = (wsRxBytes - rateBytes0) / 1024 / dt;
   rateAt = now; rateBytes0 = wsRxBytes; rateFrames0 = fbFrames;
   renderRate(fps, kbs);
+  // 每秒把手机实测的端到端画面年龄回报给服务端, 供弱网自适应迅速压低码率
+  if (streamMode && streamCli && connected && typeof curFrameAge === 'number' && typeof streamCli.sendAge === 'function') {
+    streamCli.sendAge(curFrameAge);
+  }
 }, 1000);
 
 function fetchAbort(url, ms) {
@@ -2076,8 +2092,10 @@ document.querySelectorAll('#set-stream-preset button').forEach((b) => {
     saveS();
     syncEngineUI();
     if (streamMode && streamCli) {
-      streamCli.setPreset(S.streamPreset);
-      showPadToast('画质已切换为: ' + b.textContent);
+      // 直接干净重建视频流连接: 自动杀旧 ffmpeg + 重建解码器, 无需手动刷新页面
+      manualPresetSwitch = true;
+      showPadToast('正在切换画质: ' + b.textContent + '…');
+      connect();
     }
   });
 });
