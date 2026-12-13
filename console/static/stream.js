@@ -71,6 +71,9 @@ export class StreamClient {
     this.ws = null;
     this.connected = false;
     this.closed = false;
+    // 会话开始的时刻: 高刷兜底用它判断"本次连接". 以前用全局 connectedAt, 换档后可能
+    // 还是上一轮的时间, 于是刚连上就立刻判"解不了高刷"-> 退档 -> 再连, 形成抖动.
+    this.createdAt = Date.now();
     this.meta = null;
     this.el = null;
     this.ctx = null;

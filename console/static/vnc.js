@@ -171,9 +171,13 @@ function fetchLinkPath() {
     linkBufferMs = PATH_BUFFER[p] || 80;
     // 判定不出来(服务端刚起来/读不到 tailscale)时保留原档位: 以前会兜底成
     // 移动60 并写进本地存储, 下次进来就一直是低档。
-    if (!S.presetManual && PATH_PRESET[p]) {
+    // 注意: 只在**还没连上过**时按链路定档。以前不看这个, /api/path 慢个两秒回来就把
+    // 档位改回默认 -> applyQuality 又重启一次编码器 -> 用户看到"糊一下"。链路类型真正
+    // 影响的是缓冲(bufferMs), 那个照常更新。
+    if (!S.presetManual && !everConnected && PATH_PRESET[p]) {
       S.streamPreset = PATH_PRESET[p];
       saveS();
+      syncEngineUI();
     }
     return p;
   }).catch(() => {
@@ -268,7 +272,21 @@ let wsRxBytes = 0;          // 收到的总字节(累加)
 let fbFrames = 0;           // FramebufferUpdate 次数(累加)
 let rateAt = 0, rateBytes0 = 0, rateFrames0 = 0;
 
-function connect() {
+// ---- 连接冷却: 防止"翻档 -> 重启 -> 再翻档"的抖动 ----
+// 起因: 实测一秒内连了 ultra90 -> native -> native120 三路(见 audit.log)。每换一次档
+// 服务端就重启一次 ffmpeg, 码控缓冲重新充能 + 分辨率也变了(1920 vs 2880) —— 用户看到的
+// 就是"一时清楚一时糊"。所有**非用户触发**的重连(看门狗/高刷兜底/链路刷新)都要过这道闸;
+// 用户手点档位用 connect(true) 直接放行, 保持"点了就换"的手感。
+const CONNECT_COOLDOWN_MS = 1500;
+let lastConnectAt = 0;
+function connectAllowed(now, lastAt, force) {
+  return !!force || !lastAt || (now - lastAt) >= CONNECT_COOLDOWN_MS;
+}
+
+function connect(force) {
+  const _now = Date.now();
+  if (!connectAllowed(_now, lastConnectAt, force)) return;   // 冷却中: 直接忽略
+  lastConnectAt = _now;
   clearTimeout(reconnectTimer);
   resetDragLock(true);
   if (streamCli) { try { streamCli.disconnect(); } catch (e) {} streamCli = null; }
@@ -811,8 +829,11 @@ setInterval(() => {
     : '';
   // 高刷档(90/120fps)兜底: 解码器可能直接拒绝这个配置, 那第一帧永远等不到。
   // 4 秒还不出图就退回同族的 60fps 档(那几档是真机验过的), 不让用户对着黑屏猜。
+  // 只在**本次会话**满 4 秒仍无首帧时才退回: 以前用全局 connectedAt, 换档后可能已经是
+  // 上一轮的时间, 于是刚连上就立刻判"解不了" -> 退档 -> 再连, 形成抖动。
+  const _sessAt = streamCli && streamCli.createdAt ? streamCli.createdAt : connectedAt;
   if (streamMode && connected && streamCli && !streamCli.lastDisplayAt && !hiFallbackDone &&
-      HI_FALLBACK[S.streamPreset] && connectedAt && now - connectedAt >= 4000) {
+      HI_FALLBACK[S.streamPreset] && _sessAt && now - _sessAt >= 4000) {
     hiFallbackDone = true;
     const back = HI_FALLBACK[S.streamPreset];
     S.streamPreset = back;
@@ -2521,7 +2542,7 @@ document.querySelectorAll('#set-stream-preset button').forEach((b) => {
     if (streamMode && streamCli) {
       // 直接干净重建视频流连接: 自动杀旧 ffmpeg + 重建解码器, 无需手动刷新页面
       showPadToast('正在切换画质: ' + b.textContent + '…');
-      connect();
+      connect(true);
     }
   });
 });
