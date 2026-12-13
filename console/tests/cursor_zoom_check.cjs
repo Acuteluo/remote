@@ -45,6 +45,9 @@ const pieces = [
     throw new Error('computeContainRect unterminated');
   })(),
   'function invalidateRect() { cRect = null; }',
+  // syncViewport 现在会顺带安排一次"背板重算"(fit_draw), 这个测试不关心它, 给个空实现
+  'function scheduleRefit() { refitCalls++; }',
+  'var refitCalls = 0;',
   fn(vncSrc, 'canvasRect'),
   fn(vncSrc, 'placeCursor'),
   fn(vncSrc, 'applyCursorSize'),

@@ -1761,18 +1761,24 @@ function applyCursorSize() {
 //   3. 按新显示比例重算光标大小;
 //   4. 重新摆放光标。
 // 以前 zApply 只做了第 3 步, 所以缩放后指针一直停在缩放前的像素位置 —— 看起来就是"跑偏"。
-let refitRaf = 0;
+let refitTimer = 0;
+function scheduleRefit() {
+  if (refitTimer) clearTimeout(refitTimer);
+  refitTimer = setTimeout(() => {
+    refitTimer = 0;
+    try { streamCli?.refit?.(); } catch (e) { /* 忽略 */ }
+  }, 150);
+}
 function syncViewport(clamp) {
   invalidateRect();
   virtRescale();
   if (clamp) virtClamp();
   applyCursorSize();
   placeCursor();
-  // "按屏幕尺寸绘制"模式下, 缩放/旋转/地址栏收放都会改变该用多大的背板
-  if (streamCli && typeof streamCli.refit === 'function') {
-    if (refitRaf) cancelAnimationFrame(refitRaf);
-    refitRaf = requestAnimationFrame(() => { refitRaf = 0; streamCli?.refit?.(); });
-  }
+  // "按屏幕尺寸绘制"模式下, 缩放/旋转/地址栏收放都会改变该用多大的背板。
+  // 但**不能在缩放过程中每帧都改**: 改 canvas 尺寸会清空内容, 连续改就是连续闪。
+  // 所以只在手势停下 150ms 后重算一次; 过程中的那几帧由合成器拉伸(略软但不出错)。
+  scheduleRefit();
 }
 
 // 画面矩形变了(全屏/旋转/地址栏收放): 按归一化位置把虚拟光标摆回去。
@@ -1800,6 +1806,7 @@ function stopCursorSync() {
 
 window.addEventListener('resize', () => {
   scheduleScreenFit();
+  scheduleRefit();
 });
 window.addEventListener('orientationchange', () => {
   scheduleScreenFit(); setTimeout(scheduleScreenFit, 300);
@@ -1809,8 +1816,8 @@ if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(scheduleScreenFit).observe($('screen-wrap'));
 }
 if (window.visualViewport) {
-  window.visualViewport.addEventListener('resize', scheduleScreenFit);
-  window.visualViewport.addEventListener('scroll', scheduleScreenFit);
+  window.visualViewport.addEventListener('resize', () => { scheduleScreenFit(); scheduleRefit(); });
+  window.visualViewport.addEventListener('scroll', () => { scheduleScreenFit(); scheduleRefit(); });
 }
 
 $('vnc-padbtn').addEventListener('click', () => {

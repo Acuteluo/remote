@@ -25,8 +25,15 @@ assert(refit, '缺 refit()');
 const rb = refit[1];
 assert(/getBoundingClientRect\(\)/.test(rb), 'refit 应取画布实际占位(getBoundingClientRect)');
 assert(/devicePixelRatio/.test(rb), 'refit 必须乘 DPR(否则高 DPR 手机等于没高清)');
-assert(/Math\.min\(W, w\)/.test(rb) && /Math\.min\(H, h\)/.test(rb),
-  'refit 必须把背板 clamp 到码流尺寸(否则无谓放大)');
+// 关键: 必须**保持码流宽高比**(否则画面会变形/被拉伸), 且不允许超过码流尺寸
+assert(/const s = Math\.min\(1, \(rectW \* dpr\) \/ W, \(rectH \* dpr\) \/ H\)/.test(rb),
+  'refit 必须按同一比例缩放(保持码流宽高比, 避免变形), 且不超过 1');
+assert(/Math\.round\(W \* s\)/.test(rb) && /Math\.round\(H \* s\)/.test(rb),
+  '背板宽高都要从同一个比例 s 算出来');
+// 量不到尺寸时必须"什么都不做"(上一版兜底成 16px -> 画面糊成一团)
+assert(/if \(!\(rectW > 32\) \|\| !\(rectH > 32\)\) return;/.test(rb),
+  '量不到显示尺寸时必须直接返回, 不能兜底成极小背板');
+assert(/if \(!\(W > 0\) \|\| !\(H > 0\)\) return;/.test(rb), '还没拿到码流尺寸时应直接返回');
 assert(/this\.el\.width !== w/.test(rb) || /el\.width = w/.test(rb), 'refit 应只在尺寸变化时改画布');
 
 // 2) 绘制: 高质量平滑 + 自己算留边(contain)
@@ -34,9 +41,12 @@ const paint = /_paintFit\(f\) \{([\s\S]*?)\n  \}/.exec(stream);
 assert(paint, '缺 _paintFit()');
 const pb = paint[1];
 assert(/imageSmoothingQuality = 'high'/.test(pb), '按显示尺寸绘制必须用高质量平滑');
-assert(/Math\.min\(cv\.width \/ W, cv\.height \/ H\)/.test(pb), '必须自己算 contain 缩放比');
-assert(/fillRect/.test(pb), '留边要填黑, 否则看不清边界');
-assert(/drawImage\(f, x, y, w, h\)/.test(pb), '应按留边后的矩形绘制');
+// 绘制: 直接铺满背板(比例已一致, 留边交给 CSS 的 object-fit: contain)
+assert(/drawImage\(f, 0, 0, cv\.width, cv\.height\)/.test(pb), '应按背板尺寸铺满绘制');
+assert(/imageSmoothingQuality = 'high'/.test(pb), '必须用高质量平滑');
+// 兜底: 量不到尺寸时退回"画布=码流尺寸", 宁可高分辨率也不糊
+assert(/cv\.width = f\.displayWidth; cv\.height = f\.displayHeight;/.test(pb),
+  '量不到尺寸时应退回码流尺寸(而不是画小)');
 
 // 3) 关掉时行为不变(画布=码流尺寸, 直接 drawImage)
 assert(/if \(this\.fitToScreen\) \{\s*this\._paintFit\(f\);/.test(stream), 'fitToScreen 分支没接上');
@@ -45,8 +55,11 @@ assert(/this\.ctx\.drawImage\(f, 0, 0\);/.test(stream), '老路径(画布=码流
 // 4) 重算时机: 首帧到达 + 视口/缩放变化
 assert(/cli\.refit\?\.\(\)/.test(vnc), '首帧到达(知道码流尺寸)后应 refit');
 assert(/streamCli\?\.refit\?\.\(\)/.test(vnc), '视口/缩放变化后应 refit');
-assert(/let refitRaf = 0;/.test(vnc) && /cancelAnimationFrame\(refitRaf\)/.test(vnc),
-  'refit 应合并到一帧里做(别在缩放过程中每帧都算布局)');
+// 缩放过程中不能每帧改画布(会连续清空 -> 闪), 必须防抖
+assert(/function scheduleRefit\(\)/.test(vnc) && /clearTimeout\(refitTimer\)/.test(vnc),
+  '缺 scheduleRefit 防抖');
+assert(/\}, 150\);/.test(vnc), 'refit 防抖应在手势停下后再算');
+assert(!/requestAnimationFrame\(\(\) => \{ refitRaf/.test(vnc), '不应在每帧 rAF 里改画布尺寸');
 
 // 5) 默认关 + URL 覆盖 + 设置项
 assert(/fitDraw: false/.test(vnc), '默认应关闭(未经真机确认前不动老路径)');

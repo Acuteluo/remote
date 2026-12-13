@@ -344,42 +344,49 @@ export class StreamClient {
     }
   }
 
-  // 重算背板尺寸 = 画布**实际占的设备像素**(含 #screen 的缩放和 DPR), 上限是码流尺寸。
-  // 注意: getBoundingClientRect() 已经是"变换后"的尺寸, 不能再乘一遍 zoom。
+  // 重算背板尺寸: 取画布**实际占的设备像素**(含 DPR 与 #screen 的缩放), 但**保持码流
+  // 的宽高比** —— 这样仍然用原来的 drawImage(f,0,0) 铺满画布, contain 留边交给 CSS,
+  // 不会变形, 也不需要在 JS 里算留边(上一版就是这里算错, 直接把画面弄糊/变形)。
   refit() {
     if (!this.fitToScreen || !this.el) return;
-    let w = 0, h = 0, dpr = 1;
+    let rectW = 0, rectH = 0, dpr = 1;
     try {
       const r = this.el.getBoundingClientRect();
+      rectW = r.width; rectH = r.height;
       dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
-      w = Math.round(r.width * dpr);
-      h = Math.round(r.height * dpr);
     } catch (e) { return; }
-    const W = (this.meta && this.meta.w) || 2880;
-    const H = (this.meta && this.meta.h) || 1920;
-    w = Math.max(16, Math.min(W, w));
-    h = Math.max(16, Math.min(H, h));
+    // 量不到尺寸(刚切换/还没布局/隐藏)时**什么都不做**: 上一版在这里兜底成 16px,
+    // 结果背板被压成 16x16 再拉伸铺满 -> 一开就糊成一团。
+    if (!(rectW > 32) || !(rectH > 32)) return;
+    const W = (this.meta && this.meta.w) || 0;
+    const H = (this.meta && this.meta.h) || 0;
+    if (!(W > 0) || !(H > 0)) return;          // 还不知道码流尺寸, 等 meta 再说
+    const s = Math.min(1, (rectW * dpr) / W, (rectH * dpr) / H);
+    const w = Math.max(32, Math.round(W * s));
+    const h = Math.max(32, Math.round(H * s));
     if (Math.abs(w - this._fitW) < 2 && Math.abs(h - this._fitH) < 2) return;
     this._fitW = w; this._fitH = h;
-    // 改 canvas 尺寸会清空内容, 下一帧(120fps 下 ~8ms)就会重新画上, 不需要缓存旧帧
+    // 改画布尺寸会清空内容, 下一帧(120fps 下 ~8ms)就重画, 不需要缓存旧帧
     if (this.el.width !== w || this.el.height !== h) { this.el.width = w; this.el.height = h; }
   }
 
-  // 按显示尺寸绘制: 自己算 contain 的留边, 让内容正好铺满背板
+  // 按背板尺寸绘制(比例与码流一致, 直接铺满, 不做变形)
   _paintFit(f) {
-    if (!this._fitW) this.refit();
     const cv = this.el, ctx = this.ctx;
-    if (!this._fitW || cv.width !== this._fitW || cv.height !== this._fitH) {
-      if (this._fitW) { cv.width = this._fitW; cv.height = this._fitH; }
-      else { cv.width = f.displayWidth; cv.height = f.displayHeight; }
+    if (!this._fitW) this.refit();
+    if (!this._fitW) {
+      // 量不到显示尺寸: 退回"画布=码流尺寸"的老行为, 宁可分辨率高一点也不糊
+      if (cv.width !== f.displayWidth || cv.height !== f.displayHeight) {
+        cv.width = f.displayWidth; cv.height = f.displayHeight;
+      }
+      ctx.drawImage(f, 0, 0);
+      return;
     }
-    const W = f.displayWidth || 1, H = f.displayHeight || 1;
-    const sc = Math.min(cv.width / W, cv.height / H);
-    const w = Math.max(1, Math.round(W * sc)), h = Math.max(1, Math.round(H * sc));
-    const x = Math.round((cv.width - w) / 2), y = Math.round((cv.height - h) / 2);
-    if (x > 0 || y > 0) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height); }
+    if (cv.width !== this._fitW || cv.height !== this._fitH) {
+      cv.width = this._fitW; cv.height = this._fitH;
+    }
     try { ctx.imageSmoothingQuality = 'high'; } catch (e) { /* 老浏览器 */ }
-    ctx.drawImage(f, x, y, w, h);
+    ctx.drawImage(f, 0, 0, cv.width, cv.height);
   }
 
   _pumpFrame() {
