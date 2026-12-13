@@ -91,70 +91,20 @@ const QUALITY_MAP = { 1: 4, 3: 3, 6: 2, 9: 1 };   // qualityLevel -> compression
 // ================= 连接管理(自动重连) =================
 let rfb = null;
 let streamCli = null;
-let retryPreset = '';
 let streamRates = null;
 // 高刷档解不了/降档时退回的同族 60fps 档
 const HI_FALLBACK = { native120: 'native', ultra90: 'ultra' };
-// 停帧/积压时的降档目标。
-// 以前是"直接打到极弱20"(250kbps): 从原画120(32M)一次掉到 250k，画面直接糊成马赛克，
-// 而大多数拥塞只是暂时的，降到移动档就够用。现在按界面上的码率阶梯来退：
-//   - 原画/极速这类高清档(含高刷档)一路落到移动60 —— 32M->24M->16M 这种磨蹭救不回
-//     拥塞，一次到 7M 才有意义；
-//   - 已经在中低档就往下退一级，最低到极弱20。
-// 阶梯直接用界面按钮的顺序(按码率从高到低)，不再另抄一份名单。
-function lowerStreamPreset() {
-  const list = [...document.querySelectorAll('#set-stream-preset button[data-sp]')]
-    .filter((b) => !b.hasAttribute('data-hi'));      // 高刷档不是码率档，不参与降档阶梯
-  const order = list.map((b) => b.dataset.sp);
-  const pick = (name) => list.find((b) => b.dataset.sp === name);
-  const labelOf = (name) => {
-    const b = pick(name);
-    return b ? b.textContent.split('·')[0].trim() : name;
-  };
-
-  const cur = HI_FALLBACK[retryPreset || S.streamPreset] || retryPreset || S.streamPreset;
-  const i = order.indexOf(cur);
-  const HD = ['native', 'ultra'];                     // 高清档: 一步落到移动档
-  const landing = order.includes('mobile60') ? 'mobile60' : order[Math.min(1, order.length - 1)];
-  let next;
-  if (i < 0 || HD.includes(cur)) next = landing;       // 未知档位/高清档 -> 移动档
-  else next = order[Math.min(i + 1, order.length - 1)];
-  retryPreset = next || 'eco';
-  return labelOf(retryPreset);
-}
-
-// ---- 什么时候才允许自动降档 ----
-// 教训: 刚进页面那几秒, 帧龄的时钟对齐还没稳、解码器也没预热, 拿它当"网络卡"
-// 会把人从极速60 直接打到极弱20; 而极弱20 的恢复门槛在 4G 上几乎过不了, 结果
-// 就是"一进去就极弱网, 半天回不来"。被别的页面顶掉、服务端还没起流(首帧超时)
-// 也都不是链路问题 —— 降档只会更糟。
-const DOWNGRADE_GRACE_MS = 8000;        // 起播/重连后这段时间内的帧龄不可信
-const DOWNGRADE_MIN_UPTIME_MS = 15000;  // 断开降档: 至少先稳定出图这么久
-const AGE_PLAUSIBLE_MAX_MS = 10000;     // 比这还大基本是对钟误差, 不是真延迟
-const RECOVER_RTT_MS = 350;             // 4G 上 HTTP 往返本来就有 100~300ms
-const RECOVER_NET_AGE_MS = 350;
-function shouldDowngradeOnStall(age, uptimeMs) {
-  if (!(uptimeMs >= DOWNGRADE_GRACE_MS)) return false;
-  if (age == null || !isFinite(age)) return false;
-  if (age <= 1500) return false;                  // 没到"明显积压"
-  if (age > AGE_PLAUSIBLE_MAX_MS) return false;   // 时钟没对齐, 别拿它当拥塞
-  return true;
-}
-function shouldDowngradeOnDisconnect(reason, wasConnected, uptimeMs) {
-  // 只有"跑了一阵子之后真的停住"才降档; 首帧/握手超时、被顶掉、正常关闭都不降。
-  return !!wasConnected && reason === '画面停滞' &&
-         (uptimeMs || 0) >= DOWNGRADE_MIN_UPTIME_MS;
-}
-function shouldRecoverPreset(rttMs, netAgeMs, freshMs) {
-  if (!(rttMs < RECOVER_RTT_MS)) return false;
-  if (netAgeMs == null || !(netAgeMs < RECOVER_NET_AGE_MS)) return false;
-  return (freshMs || 0) < 2000;
-}
-function presetNetAge(ageMs, bufMs) {
-  // 帧龄 = 网络传输 + 本地播放缓冲。判断恢复只看网络那一段。
-  if (ageMs == null || !isFinite(ageMs)) return null;
-  return Math.max(0, ageMs - (bufMs || 0));
-}
+// ---- 档位策略: **只在"出不了帧"时才降档** ----
+// 用户明确要求: 进入页面时按链路自动选一次档(见 PATH_PRESET / fetchLinkPath), 之后就
+// 不许再自动降档/切档乱搞 —— 以前那套"帧龄超了就连环降档、网络好了再自动升档"实测只会
+// 让画面在几个码率档之间来回跳, 每跳一次服务端就重启一次 ffmpeg, 观感是"一时清楚一时糊"。
+//
+// 现在允许的自动行为只有两个, 而且都只在**根本没出过画面**时:
+//   1. fetchLinkPath(): 首次进入、还没连上过时按链路定档;
+//   2. 高刷兜底(下方 4s 无首帧): 解码器解不了 90/120fps 时退回同族 60fps 档。
+// 一旦出过帧(streamCli.lastDisplayAt 有值), 档位就只由用户点击决定。
+// 拥塞不靠换档解决: 服务端会在 TCP 层按帧龄/在途预算做丢帧(见 stream_engine 的
+// _eco_congested), 客户端不再参与"自动降档"这件事。
 
 // ---- 链路类型: 直连 / peer relay / DERP ----
 // 由服务端读 tailscale status 判定, 决定默认档位与播放缓冲。
@@ -186,8 +136,6 @@ function fetchLinkPath() {
     return 'local';
   });
 }
-let recoverySamples = 0;
-let delayedSamples = 0;
 let lastResyncAt = 0;      // 帧龄异常时重对时钟的节流时间戳
 let streamMode = false;
 let webrtcReady = false;
@@ -552,8 +500,7 @@ function connectStream() {
       releaseHold();
       clearTimeout(discoTimer);
       if (detail?.reason && !useWebrtc) {
-        const downgrade = shouldDowngradeOnDisconnect(detail.reason, detail.wasConnected, uptimeMs);
-        showPadToast(detail.reason + (downgrade ? '，正在用' + lowerStreamPreset() + '重试' : '，正在重连'));
+        showPadToast(detail.reason + '，正在重连');
       }
       const why = detail?.reason || (detail && detail.clean === false ? '异常断开' : '连接关闭');
       setStatus(`重连中…(${why})`);
@@ -600,8 +547,7 @@ function connectStream() {
     }, 5000);
   } else {
     // 新连接绕开旧 TCP 积压，保留用户保存的档位。
-    recoverySamples = delayedSamples = 0;
-    activeStreamPreset = retryPreset || S.streamPreset || 'ultra';
+    activeStreamPreset = S.streamPreset || 'ultra';
     cli.connect(viewerId, activeStreamPreset, null, wantHevc ? 'hevc' : '');
     if (wantHevc) {
       // 4 秒还没出图就当 HEVC 这条不行, 退回 H.264(首次出帧本来 <1s)。
@@ -673,7 +619,6 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', () => {
   if (!wantConnected || document.hidden) return;
   fetchLinkPath();
-  retryPreset = '';
   // 切网后旧 TCP 可能仍显示 OPEN；直接重建，避免等待服务端超时。
   reconnectDelay = 1000;
   connect();
@@ -837,8 +782,7 @@ setInterval(() => {
     hiFallbackDone = true;
     const back = HI_FALLBACK[S.streamPreset];
     S.streamPreset = back;
-    retryPreset = '';
-    saveS();
+      saveS();
     syncEngineUI();
     showPadToast('这台设备解不了高刷档，已退回 ' + back);
     connect();
@@ -846,21 +790,13 @@ setInterval(() => {
   // 每秒把手机实测的端到端画面年龄回报给服务端, 供弱网自适应迅速压低码率
   if (streamMode && streamCli && connected && typeof curFrameAge === 'number' && typeof streamCli.sendAge === 'function') {
     streamCli.sendAge(curFrameAge);
-    // TCP 仍在交付旧帧时，停帧检测不会触发。连续收到过旧画面才重连清除积压。
-    if (streamCli.opts?.watchDisplay && activeStreamPreset !== 'eco' && !document.hidden) {
-      const uptimeMs = connectedAt ? now - connectedAt : 0;
-      const stalled = fps > 0 && shouldDowngradeOnStall(curFrameAge, uptimeMs);
-      delayedSamples = stalled ? delayedSamples + 1 : 0;
-      // 帧龄大得不像话(>10s)基本是对钟误差, 先重对一次, 别当成拥塞去降档。
-      if (!stalled && curFrameAge != null && curFrameAge > AGE_PLAUSIBLE_MAX_MS &&
-          now - lastResyncAt > 10000) {
-        lastResyncAt = now;
-        syncClock();
-      }
-      if (delayedSamples >= 3) {
-        showPadToast('画面积压，正在用' + lowerStreamPreset() + '重连');
-        connect();
-      }
+    // 档位不再由"帧龄/积压"驱动(见上方档位策略)。这里只做一件事: 帧龄大得不像话
+    // (>10s)基本是对钟误差, 重新对一次时, 别让画面年龄读数一直错着。
+    if (streamCli.opts?.watchDisplay && !document.hidden &&
+        curFrameAge != null && curFrameAge > AGE_PLAUSIBLE_MAX_MS &&
+        now - lastResyncAt > 10000) {
+      lastResyncAt = now;
+      syncClock();
     }
   }
 }, 1000);
@@ -2368,9 +2304,9 @@ function trafficStop() {
 let activeStreamPreset = '';
 function applyQuality() {
   if (typeof streamMode !== 'undefined' && streamMode && streamCli) {
-    // 档位只由「链路默认 / 用户手选 / 停帧重试」决定; 旧的省流开关不再暗中改档,
-    // 否则会在用户没点任何按钮的情况下重启编码器(表现为突然黑一下)。
-    const want = retryPreset || S.streamPreset || 'mobile60';
+    // 档位只由「链路首次选定 / 用户手选」决定: 出过帧之后不再自动降档/切档。
+    // 旧的省流开关也不暗中改档, 否则会在用户没点任何按钮时重启编码器(表现为突然黑一下)。
+    const want = S.streamPreset || 'mobile60';
     if (want !== activeStreamPreset) {
       activeStreamPreset = want;
       streamCli.setPreset(want);
@@ -2386,20 +2322,9 @@ function applyQuality() {
   rfb.compressionLevel = QUALITY_MAP[q] ?? 2;
 }
 function updateAutoSaver(ms) {
-  if (typeof streamMode !== 'undefined' && streamMode) {
-    // 切回 Wi-Fi 可能没有 online 事件。连续三次网络和出图都恢复后再试原档。
-    if (!retryPreset || !connected || !streamCli?.opts?.watchDisplay || S.streamPreset === retryPreset) return;
-    // 帧龄里含着播放缓冲(直连60/中继160/DERP220ms), 先减掉再和网络延迟比 ——
-    // 以前用固定的 250ms 门槛, DERP 链路光缓冲就 220ms, 等于永远恢复不回来。
-    const netAge = presetNetAge(curFrameAge, streamBufMs);
-    const freshMs = Date.now() - (streamCli.lastDisplayAt || 0);
-    recoverySamples = shouldRecoverPreset(ms, netAge, freshMs) ? recoverySamples + 1 : 0;
-    if (recoverySamples >= 3) {
-      retryPreset = '';
-      connect();
-    }
-    return;
-  }
+  // 图传模式下**不做任何自动升降档**(见上方档位策略)。这里只在 VNC(noVNC)模式下
+  // 根据延迟调 JPEG 质量, 那是渲染质量不是档位。
+  if (typeof streamMode !== 'undefined' && streamMode) return;
   const age = (lastFps > 0 && typeof curFrameAge === 'number') ? curFrameAge : 0;
   const metric = Math.max(ms, age);
   slowSamples = metric >= 400 ? slowSamples + 1 : 0;
@@ -2490,7 +2415,7 @@ function syncEngineUI() {
         : '当前: VNC 备用模式，点击切换回 H.264 极速流';
   }
   document.querySelectorAll('#set-stream-preset button').forEach((b) => {
-    b.classList.toggle('on', b.dataset.sp === (retryPreset || S.streamPreset || 'ultra'));
+    b.classList.toggle('on', b.dataset.sp === (S.streamPreset || 'native120'));
 
   });
 }
@@ -2533,8 +2458,7 @@ applyCursorSize();
 document.querySelectorAll('#set-stream-preset button').forEach((b) => {
   b.addEventListener('click', () => {
     const preset = b.dataset.sp;
-    retryPreset = '';
-    S.streamPreset = preset;
+      S.streamPreset = preset;
     hiFallbackDone = false;
     S.presetManual = true;   // 手动选择后不再按链路自动改档
     saveS();
