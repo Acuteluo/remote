@@ -74,11 +74,6 @@ export class StreamClient {
     // 会话开始的时刻: 高刷兜底用它判断"本次连接". 以前用全局 connectedAt, 换档后可能
     // 还是上一轮的时间, 于是刚连上就立刻判"解不了高刷"-> 退档 -> 再连, 形成抖动.
     this.createdAt = Date.now();
-    // "按屏幕物理像素绘制": 画布不留码流尺寸, 而是按**最终显示尺寸**重画, 由我们用
-    // imageSmoothingQuality='high' 做那一次缩小 —— 浏览器对大画布的 CSS 缩放质量一般
-    // (双线性, 细笔画会被平均掉), 这是"缩小后发糊"的最后一段。
-    this.fitToScreen = !!opts.fitToScreen;
-    this._fitW = 0; this._fitH = 0;
     this.meta = null;
     this.el = null;
     this.ctx = null;
@@ -344,51 +339,6 @@ export class StreamClient {
     }
   }
 
-  // 重算背板尺寸: 取画布**实际占的设备像素**(含 DPR 与 #screen 的缩放), 但**保持码流
-  // 的宽高比** —— 这样仍然用原来的 drawImage(f,0,0) 铺满画布, contain 留边交给 CSS,
-  // 不会变形, 也不需要在 JS 里算留边(上一版就是这里算错, 直接把画面弄糊/变形)。
-  refit() {
-    if (!this.fitToScreen || !this.el) return;
-    let rectW = 0, rectH = 0, dpr = 1;
-    try {
-      const r = this.el.getBoundingClientRect();
-      rectW = r.width; rectH = r.height;
-      dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
-    } catch (e) { return; }
-    // 量不到尺寸(刚切换/还没布局/隐藏)时**什么都不做**: 上一版在这里兜底成 16px,
-    // 结果背板被压成 16x16 再拉伸铺满 -> 一开就糊成一团。
-    if (!(rectW > 32) || !(rectH > 32)) return;
-    const W = (this.meta && this.meta.w) || 0;
-    const H = (this.meta && this.meta.h) || 0;
-    if (!(W > 0) || !(H > 0)) return;          // 还不知道码流尺寸, 等 meta 再说
-    const s = Math.min(1, (rectW * dpr) / W, (rectH * dpr) / H);
-    const w = Math.max(32, Math.round(W * s));
-    const h = Math.max(32, Math.round(H * s));
-    if (Math.abs(w - this._fitW) < 2 && Math.abs(h - this._fitH) < 2) return;
-    this._fitW = w; this._fitH = h;
-    // 改画布尺寸会清空内容, 下一帧(120fps 下 ~8ms)就重画, 不需要缓存旧帧
-    if (this.el.width !== w || this.el.height !== h) { this.el.width = w; this.el.height = h; }
-  }
-
-  // 按背板尺寸绘制(比例与码流一致, 直接铺满, 不做变形)
-  _paintFit(f) {
-    const cv = this.el, ctx = this.ctx;
-    if (!this._fitW) this.refit();
-    if (!this._fitW) {
-      // 量不到显示尺寸: 退回"画布=码流尺寸"的老行为, 宁可分辨率高一点也不糊
-      if (cv.width !== f.displayWidth || cv.height !== f.displayHeight) {
-        cv.width = f.displayWidth; cv.height = f.displayHeight;
-      }
-      ctx.drawImage(f, 0, 0);
-      return;
-    }
-    if (cv.width !== this._fitW || cv.height !== this._fitH) {
-      cv.width = this._fitW; cv.height = this._fitH;
-    }
-    try { ctx.imageSmoothingQuality = 'high'; } catch (e) { /* 老浏览器 */ }
-    ctx.drawImage(f, 0, 0, cv.width, cv.height);
-  }
-
   _pumpFrame() {
     this.drawRaf = 0;
     const q = this.frameQ;
@@ -396,15 +346,14 @@ export class StreamClient {
     const f = q.shift();
     try {
       if (this.ctx && this.el) {
-        if (this.fitToScreen) {
-          this._paintFit(f);
-        } else {
-          if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
-            this.el.width = f.displayWidth;
-            this.el.height = f.displayHeight;
-          }
-          this.ctx.drawImage(f, 0, 0);
+        // 画布 = 码流尺寸, 缩小交给浏览器(CSS + object-fit: contain)。
+        // 试过"客户端按显示尺寸重画 + imageSmoothingQuality=high", 实测**更糊** ——
+        // 浏览器的降采样路径比 drawImage 好, 别再改成自己缩放(见 README 的死路清单)。
+        if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
+          this.el.width = f.displayWidth;
+          this.el.height = f.displayHeight;
         }
+        this.ctx.drawImage(f, 0, 0);
         if (this.counts) this.counts.drawn++;
         this._displayed();
       }
