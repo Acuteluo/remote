@@ -146,3 +146,40 @@ for f in console/tests/*.cjs; do node "$f"; done
 ## 许可证
 
 MIT（见 [LICENSE](LICENSE)）。
+
+## 可选个人中继与流量统计
+
+**普通更新无需重装。** 更新代码后按原流程重启控制台并刷新网页。每台电脑的
+`console/data/relay.json` 和统计文件都由 Git 忽略，更新不会覆盖。默认不连接任何
+ECS，也不显示流量。旧版只在源码写过地址的用户执行一次 `./install.sh --relay configure`，
+填写自己的地址和已有受限密钥即可，不用重新部署。后续改价也用这条命令，回车保留原值。
+检测到旧统计时，确认属于同一台服务器即可沿用。
+
+### 第一次用自己的阿里云 ECS
+
+1. 在 Linux ECS 上[安装并登录 Tailscale](https://tailscale.com/download/linux)，与电脑、手机使用同一网络，三端使用 1.86 或更新版本。
+   确认电脑可通过 OpenSSH 登录服务器，核对主机指纹。使用 root 或能免交互执行
+   `sudo tailscale set` 的用户。用 `ip route show default` 查看公网出口网卡。
+2. 在电脑项目目录运行 **`./install.sh --relay deploy`**，输入地址、SSH 用户和端口、
+   出站单价、网卡名、中继 UDP 端口。确认后生成独立统计密钥，追加仅可读取指定网卡
+   收发字节的公钥，并设置中继端口。管理登录沿用系统 SSH，统计使用标准 known_hosts
+   和独立私钥。脚本不保存登录密码，不修改云安全组或整个网络策略。
+3. 在 ECS 安全组及系统防火墙允许所选 UDP 端口（默认 40000），在
+   [Tailscale 策略](https://tailscale.com/docs/features/peer-relay) 的现有 grants 数组中追加下列对象，
+   将示例地址换成自己的 **Tailscale IP**，src 是桌面电脑，dst 是 ECS。保留已有访问规则。
+
+```json
+{"src":["100.64.0.1"],"dst":["100.64.0.2"],"app":{"tailscale.com/cap/relay":[]}}
+```
+
+4. 手机用移动网络打开桌面时，在电脑运行 `./install.sh --relay check`，查看对应手机那一行。
+   `direct` 优先直连，`peer-relay` 后的端点可核对是否为自己的 ECS，`relay` 为 DERP。
+   统计读取成功只说明 SSH 正常。多个中继可用时由 Tailscale 选路，需在策略中只授权希望使用的中继。
+
+统计是网卡全部流量的估算，非云账单。换主机、用户、SSH 端口或网卡会单独计数。
+统计配置变更重新打开设置面板生效。
+
+关闭本机统计用 `./install.sh --relay disable`。撤销部署需在 ECS 恢复之前的中继端口
+（原来未启用时执行 `sudo tailscale set --relay-server-port=""`），从对应账户
+`~/.ssh/authorized_keys` 移除本次新增的 meow-traffic 公钥，并撤回新增的授权及防火墙规则。
+部署中途失败可能已写入公钥或端口，可核对后重试。不要分享 data 目录或 SSH 私钥。

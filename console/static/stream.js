@@ -62,44 +62,6 @@ export function computeContainRect(boxRect, mediaW, mediaH) {
   return { left, top, right: left + w, bottom: top + h, width: w, height: h };
 }
 
-// 注意: 该自动升降档已不再接入界面(每十几秒切一次档并重启编码器, 是之前"自己黑屏"的根因),
-// 现在档位由「链路默认 / 用户手选」决定, 这里只保留给离线测试。
-// 移动模式按秒观察。低码率也可能只是桌面静止，只有帧龄变差才降档。
-// 切档要重启编码器，因此恢复比降档更谨慎，探高失败后延长冷却。
-export class MobileQuality {
-  constructor(ceiling) {
-    this.levels = ['eco', 'cellular', 'mobile60', 'ultra', 'native'];
-    this.ceiling = this.levels.indexOf(ceiling);
-    this.retryAfter = 0;
-    this.reset();
-  }
-
-  reset() {
-    this.bad = this.good = 0;
-    this.previousAge = null;
-  }
-
-  sample(preset, age, fps, kbps, now) {
-    const i = this.levels.indexOf(preset);
-    if (i < 0 || age == null || !fps) { this.reset(); return; }
-    const rising = this.previousAge != null && age > this.previousAge + 100;
-    this.previousAge = age;
-    const congested = age > 900 || (age > 550 && rising);
-    this.bad = congested ? this.bad + 1 : 0;
-    this.good = age < 450 && !rising ? this.good + 1 : 0;
-    if (this.bad >= 2 && i > 0) {
-      this.retryAfter = now + 45000;
-      // 积压时的接收速率只用来判断是否跳档，不能拿静态桌面的码率估算带宽。
-      if (age > 1500 && i > 1) return 'eco';
-      if (i >= 3 && kbps < 1100) return 'cellular';
-      return this.levels[i - 1];
-    }
-    if (i < this.ceiling && this.good >= 20 && now >= this.retryAfter) {
-      return this.levels[i + 1];
-    }
-  }
-}
-
 export class StreamClient {
   constructor(container, opts = {}) {
     this.container = container;
@@ -314,10 +276,11 @@ export class StreamClient {
         output: (frame) => {
           if (this.counts) this.counts.decoded++;
           // 排队按到达顺序绘制: 之前"只留最新一帧"会在 60fps 解码 + 60Hz rAF 的相位差下
-          // 成批丢帧(表现就是 收/解=60 但 绘在 30~50 抖动)。队列上限 3 帧用于兜住突发,
+          // 成批丢帧(表现就是 收/解=60 但 绘在 30~50 抖动)。短队列用于兜住突发,
           // 超出才丢最旧的, 保证延迟有界。
           if (!this.frameQ) this.frameQ = [];
-          if (this.frameQ.length >= 3) {
+          // 所有链路保留最近两帧，吸收短突发并限制绘制等待。
+          if (this.frameQ.length >= 2) {
             try { this.frameQ.shift().close(); } catch (e) {}
           }
           this.frameQ.push(frame);

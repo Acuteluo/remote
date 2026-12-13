@@ -11,6 +11,7 @@
 #
 # 用法:
 #   ./install.sh                     # 默认端口 8390
+#   ./install.sh --relay deploy      # 单独配置个人中继，不重装桌面
 #   ./install.sh --port 9000         # 换个端口
 #   MEOW_PORT=9000 ./install.sh      # 等价写法
 set -euo pipefail
@@ -24,6 +25,12 @@ die()  { printf '\033[31mfail\033[0m %s\n' "$*" >&2; exit 1; }
 # (服务端自己还支持 data/config.json 里的 port, 但那是装完之后改用的。)
 PORT="${MEOW_PORT:-8390}"
 VNC_PORT="${MEOW_VNC_PORT:-5900}"
+# 独立入口，不触发依赖安装、服务重启或普通更新。
+if [ "${1:-}" = --relay ]; then
+  [ "$(id -u)" != 0 ] || die "请用运行控制台的普通用户执行，不要 sudo"
+  shift
+  exec python3 "$(dirname "${BASH_SOURCE[0]}")/console/meow_relay.py" "$@"
+fi
 while [ $# -gt 0 ]; do
   case "$1" in
     --port)     PORT="${2:-}"; shift 2 ;;
@@ -306,6 +313,7 @@ if [ -f "$DATA_DIR/auth.json" ]; then
 fi
 cat <<'EOF'
 
+  可选的个人中继（见 README）: ./install.sh --relay deploy
   常用命令:
     systemctl --user status meow-console meow-vnc meow-forward
     journalctl --user -u meow-console -f

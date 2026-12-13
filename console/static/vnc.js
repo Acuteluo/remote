@@ -22,7 +22,7 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
-import { StreamClient, MobileQuality, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=11';
+import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=13';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=3';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
@@ -87,12 +87,7 @@ const QUALITY_MAP = { 1: 4, 3: 3, 6: 2, 9: 1 };   // qualityLevel -> compression
 let rfb = null;
 let streamCli = null;
 let retryPreset = '';
-// 移动档只作用于本页，保留本地原有的 Wi-Fi 画质偏好。
-let mobile = null, streamRates = null;
-function selectMobile(preset) {
-  mobile = preset ? new MobileQuality(preset) : null;
-  retryPreset = preset;
-}
+let streamRates = null;
 function lowerStreamPreset() {
   retryPreset = 'eco';
   return '极弱20';
@@ -100,22 +95,19 @@ function lowerStreamPreset() {
 
 // ---- 链路类型: 直连 / peer relay / DERP ----
 // 由服务端读 tailscale status 判定, 决定默认档位与播放缓冲。
-let linkPath = '';
 let linkBufferMs = 60;
 const PATH_PRESET = { direct: 'ultra', 'peer-relay': 'mobile60', derp: 'cellular', local: 'ultra' };
 const PATH_BUFFER = { direct: 60, 'peer-relay': 160, derp: 220, local: 60 };
-const PATH_LABEL = { direct: '直连', 'peer-relay': '中继', derp: 'DERP', local: '本机' };
 function fetchLinkPath() {
   return fetchAbort('/api/path', 6000).then((r) => r.json()).then((j) => {
     const p = (j && j.path) || 'local';
-    linkPath = p;
     linkBufferMs = PATH_BUFFER[p] || 80;
     if (!S.presetManual) {
       S.streamPreset = PATH_PRESET[p] || 'mobile60';
       saveS();
     }
     return p;
-  }).catch(() => { linkPath = 'local'; linkBufferMs = 60; return 'local'; });
+  }).catch(() => { linkBufferMs = 60; return 'local'; });
 }
 let recoverySamples = 0;
 let delayedSamples = 0;
@@ -477,7 +469,6 @@ function connectStream() {
     }, 5000);
   } else {
     // 新连接绕开旧 TCP 积压，保留用户保存的档位。
-    mobile?.reset();
     recoverySamples = delayedSamples = 0;
     activeStreamPreset = retryPreset || S.streamPreset || 'ultra';
     cli.connect(viewerId, activeStreamPreset);
@@ -535,7 +526,7 @@ window.addEventListener('offline', () => {
 window.addEventListener('online', () => {
   if (!wantConnected || document.hidden) return;
   fetchLinkPath();
-  selectMobile('');
+  retryPreset = '';
   // 切网后旧 TCP 可能仍显示 OPEN；直接重建，避免等待服务端超时。
   reconnectDelay = 1000;
   connect();
@@ -692,16 +683,6 @@ setInterval(() => {
   // 每秒把手机实测的端到端画面年龄回报给服务端, 供弱网自适应迅速压低码率
   if (streamMode && streamCli && connected && typeof curFrameAge === 'number' && typeof streamCli.sendAge === 'function') {
     streamCli.sendAge(curFrameAge);
-    if (mobile && streamRates && !document.hidden) {
-      const next = mobile.sample(activeStreamPreset, curFrameAge, streamRates.received,
-                                 streamRates.kbps, now);
-      if (next) {
-        retryPreset = next;
-        // 降档时丢弃旧 TCP 积压，升档也复用同一个连接生命周期。
-        connect();
-      }
-      return;
-    }
     // TCP 仍在交付旧帧时，停帧检测不会触发。连续收到过旧画面才重连清除积压。
     if (streamCli.opts?.watchDisplay && activeStreamPreset !== 'eco' && !document.hidden) {
       delayedSamples = fps > 0 && curFrameAge > 1500 ? delayedSamples + 1 : 0;
@@ -2087,12 +2068,16 @@ async function refreshTraffic() {
   try {
     var r = await fetchAbort('/api/traffic', 10000);
     var j = await r.json();
+    el.hidden = !!(j && j.disabled);
+    if (el.hidden) { trafficStop(); return; }
     if (!j || !j.ok) { el.textContent = '流量: 读取失败（' + ((j && j.err) || '网络错误') + '）'; return; }
     el.textContent = '流量: 今日出站 ' + fmtBytes(j.today_tx) + '（约 ¥' + (j.today_cost || 0).toFixed(2) + '）'
       + ' · 累计出站 ' + fmtBytes(j.total_tx)
       + ' · 入站 ' + fmtBytes(j.today_rx)
-      + ' · 当前 ' + fmtRate(j.rate_kbps);
+      + ' · 当前 ' + fmtRate(j.rate_kbps)
+      + ' · 按整张网卡出站 ' + j.price + ' 元/GiB 估算';
   } catch (e) {
+    el.hidden = false;
     el.textContent = '流量: 读取超时';
   } finally {
     trafficBusy = false;
@@ -2129,17 +2114,14 @@ function applyQuality() {
   rfb.qualityLevel = q;
   rfb.compressionLevel = QUALITY_MAP[q] ?? 2;
 }
-function applySaverUI() {
-  // 旧「省流」按钮已移除; 4G/5G 弱网改由 5 档画质预设 + 服务端自动阶梯升降档统一接管
-}
 function updateAutoSaver(ms) {
   if (typeof streamMode !== 'undefined' && streamMode) {
     // 切回 Wi-Fi 可能没有 online 事件。连续三次网络和出图都恢复后再试原档。
-    if (!retryPreset || !connected || !streamCli?.opts?.watchDisplay || (!mobile && S.streamPreset === retryPreset)) return;
+    if (!retryPreset || !connected || !streamCli?.opts?.watchDisplay || S.streamPreset === retryPreset) return;
     const fresh = Date.now() - streamCli.lastDisplayAt < 2000 && curFrameAge != null && curFrameAge < 250;
     recoverySamples = ms < 150 && fresh ? recoverySamples + 1 : 0;
     if (recoverySamples >= 3) {
-      selectMobile('');
+      retryPreset = '';
       connect();
     }
     return;
@@ -2241,7 +2223,6 @@ if ($('vnc-engine')) {
 document.querySelectorAll('#set-stream-preset button').forEach((b) => {
   b.addEventListener('click', () => {
     const preset = b.dataset.sp;
-    selectMobile('');
     retryPreset = '';
     S.streamPreset = preset;
     S.presetManual = true;   // 手动选择后不再按链路自动改档
@@ -2341,7 +2322,6 @@ document.querySelectorAll('#set-panel .seg.q button').forEach((b) => {
     S.quality = Number(b.dataset.q);
     S.dataSaver = false;
     saveS(); applyQuality();
-    applySaverUI();
     document.querySelectorAll('#set-panel .seg.q button').forEach((x) =>
       x.classList.toggle('on', x === b));
   });

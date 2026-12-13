@@ -17,8 +17,8 @@ const env = {
   },
 };
 vm.runInNewContext(source.replace(/^export /gm, '') +
-  '\nthis.api = { MobileQuality, StreamClient };', env);
-const { MobileQuality, StreamClient } = env.api;
+  '\nthis.api = { StreamClient };', env);
+const { StreamClient } = env.api;
 const client = new StreamClient(null, { watchDisplay: true });
 Object.assign(client, {
   connected: true, cap: { mode: 'webcodecs' }, meta: {}, el: {}, ctx: { drawImage() {} },
@@ -35,17 +35,16 @@ const rates = client.sampleRates(1);
 assert.deepEqual({ ...rates }, { received: 3, decoded: 3, drawn: 1, kbps: 24 });
 assert.equal(client.sampleRates(1).drawn, 0);
 
-const policy = new MobileQuality('mobile60');
-const sample = (preset, age, kbps, now = 0) => policy.sample(preset, age, 60, kbps, now);
-for (let i = 0; i < 30; i++) assert.equal(sample('mobile60', 210, 80), undefined);
-assert.equal(sample('mobile60', 1000, 2200), undefined);
-assert.equal(sample('mobile60', 1100, 2200), 'cellular');
-policy.reset();
-for (let i = 1; i < 45; i++) assert.equal(sample('cellular', 200, 1500, i * 1000), undefined);
-assert.equal(sample('cellular', 200, 1500, 45000), 'mobile60');
-policy.reset();
-sample('mobile60', 1100, 600);
-assert.equal(sample('mobile60', 1300, 600), 'cellular');
-const low = new MobileQuality('cellular');
-for (let i = 0; i < 30; i++) assert.equal(low.sample('cellular', 100, 60, 1200, 60000), undefined);
-console.log('PASS receive/decode/draw, downshift, cooldown, recovery and ceiling');
+// 所有链路和档位都只保留最新两帧，丢弃时释放旧帧。
+for (const [linkPath, preset] of [
+  ['peer-relay', 'mobile60'], ['peer-relay', 'lite60'], ['direct', 'mobile60'],
+  ['direct', 'ultra'], ['derp', 'cellular'], ['unknown', 'eco'], ['local', 'native'],
+]) {
+  const stream = new StreamClient(null, { linkPath });
+  stream._initWebCodecs({ preset });
+  const closed = [];
+  for (let i = 1; i <= 4; i++) stream.decoder.output({ i, close() { closed.push(i); } });
+  assert.deepEqual(Array.from(stream.frameQ, f => f.i), [3, 4]);
+  assert.deepEqual(closed, [1, 2]);
+}
+console.log('PASS receive/decode/draw and WebCodecs queue limits');
