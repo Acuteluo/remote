@@ -1,11 +1,15 @@
 // 回归: 画质档位的「稀有度」动效。
 //
-// 设计意图: 档位越高(码率越大)越炫, 像"模型思考强度"那样分级 —— 原画120 是最高级。
-// 但这是**设置面板里的小按钮**, 不是画面: 必须守住下面几条, 否则会变成"好看但掉帧":
-//   1. 动画只挂在选中(.on)的那一颗上(8 个同时转 = 白烧 GPU);
-//   2. 必须有 prefers-reduced-motion 兜底(系统开了减弱动效就全静止);
-//   3. 等级由位置推导(HTML 已按码率降序, 有 preset_ladder_check 守着), 不在两处手写;
-//   4. 低档保持安静(tier 0/1 不转), 免得最弱档看起来最抢眼。
+// 设计意图: 档位越高(码率越大)越炫, **顶档是全彩彩虹**; 所有档位都有动画(未选中也有很淡
+// 的彩色描边在慢转), 选中态才变亮变快。像"模型思考强度"那种分级。
+//
+// 必须守住(都是踩过的坑):
+//   1. 只有选中态跑"满速"动画; 未选中只允许很淡的慢转(8 颗一起全速转会白烧 GPU);
+//   2. 必须 prefers-reduced-motion 兜底;
+//   3. 不许用 filter —— 大图层滤镜会让手机合成器走软件路径掉帧(之前锐化滤镜就是这么翻车的),
+//      所以彩色一律用 hsl(calc(var(--sp-hue) * 1deg + Ndeg)) 算出来;
+//   4. 等级由位置推导(HTML 已按码率降序, 有 preset_ladder_check 守着), 不在两处手写;
+//   5. 顶档必须是真彩色(彩虹描边 + 彩虹文字), 不能只是"更亮"。
 const fs = require('fs');
 const assert = require('assert');
 const path = require('path');
@@ -13,49 +17,79 @@ const path = require('path');
 const html = fs.readFileSync(path.join(__dirname, '../templates/vnc.html'), 'utf8');
 const js = fs.readFileSync(path.join(__dirname, '../static/vnc.js'), 'utf8');
 
-// 1) 每颗按钮的文字都要包在 .sp-label 里(文字渐变/扫光需要独立一层, 否则要动 background-clip
-//    就会连按钮底色一起裁掉)
+// 只取动效那一段, 避免误判页面其它地方的 filter/background
+const fxStart = html.indexOf('画质档位「稀有度」动效');
+const fxEnd = html.indexOf('prefers-reduced-motion: reduce');
+assert(fxStart > 0 && fxEnd > fxStart, '找不到动效块');
+const fx = html.slice(fxStart, fxEnd);
+
+// 1) 每颗按钮的文字都包 .sp-label(文字渐变/扫光需要独立一层)
 const btns = [...html.matchAll(/<button data-sp="([a-z0-9]+)"[^>]*>([\s\S]*?)<\/button>/g)];
 assert.equal(btns.length, 8, `档位按钮应为 8 颗, 实际 ${btns.length}`);
 for (const [, id, inner] of btns) {
   assert(/class="sp-label"/.test(inner), `${id} 的文字没有包 .sp-label`);
 }
 
-// 2) 描边流光用 mask 抠边框(而不是给按钮加 border), 且角度靠 @property 动
-assert(/@property --sp-angle/.test(html), '缺少 @property --sp-angle 角度动画声明');
-assert(/-webkit-mask-composite: xor/.test(html) && /mask-composite: exclude/.test(html),
-  '描边流光必须用 mask-composite 抠成边框');
-assert(/animation: sp-spin var\(--fx-spin/.test(html), '描边旋转动画没挂上');
+// 2) 描边流光: mask 抠边框 + 两个可动画的自定义属性
+assert(/@property --sp-angle/.test(fx), '缺少 @property --sp-angle');
+assert(/@property --sp-hue/.test(fx), '缺少 @property --sp-hue(彩虹需要它)');
+assert(/-webkit-mask-composite: xor/.test(fx) && /mask-composite: exclude/.test(fx),
+  '描边必须用 mask-composite 抠成边框');
+assert(/@keyframes sp-spin/.test(fx) && /@keyframes sp-hue/.test(fx), '缺旋转/色相关键帧');
 
-// 3) **只有选中态才动** —— 这是性能底线
-const spinRule = /#set-stream-preset button\.on::before[\s\S]{0,200}?animation: sp-spin/.exec(html);
-assert(spinRule, 'sp-spin 必须只在 button.on::before 上');
-assert(!/#set-stream-preset button::before[\s\S]{0,200}?animation: sp-spin/.test(html),
-  '不能在未选中的按钮上跑旋转动画(8 颗一起转会掉帧)');
+// 3) 性能底线: 不许用 filter; 满速动画只在 .on 上; 未选中只有很淡的慢转
+assert(!/filter:/.test(fx), '动效里不许用 filter(会让手机合成器掉帧, 改成 hsl 算色)');
+assert(/button\.on::before[\s\S]{0,160}?animation: sp-spin var\(--fx-spin/.test(fx),
+  '满速旋转必须挂在 .on::before 上');
+assert(/button::before[\s\S]{0,800}?opacity: var\(--fx-amb/.test(fx),
+  '未选中态的描边应该是 --fx-amb 控制的"很淡"');
+assert(/button:not\(\.on\):hover::before \{ opacity: \.55/.test(fx), 'hover 应该让描边变亮');
 
-// 4) 分级: 7 级必须有最完整的一套(呼吸 + 星点 + 文字扫光), 低档要安静
-for (const t of [0, 1, 2, 3, 4, 5, 6, 7]) {
-  assert(new RegExp(`data-tier="${t}"\\]`).test(html), `缺少 tier ${t} 的配色规则`);
+// 4) 全部 8 档都有动画参数(--fx-amb / --fx-amb-spin), 且越高越快
+const amb = [];
+for (let t = 0; t <= 7; t++) {
+  const rule = new RegExp(`button\\[data-tier="${t}"\\] \\{([^}]*)\\}`).exec(fx);
+  assert(rule, `缺少 tier ${t} 的规则`);
+  const body = rule[1];
+  assert(/--fx-amb: \./.test(body), `tier ${t} 缺 --fx-amb(未选中也要有动画)`);
+  assert(/--fx-amb-spin: \d+s/.test(body), `tier ${t} 缺 --fx-amb-spin`);
+  amb.push(Number(/--fx-amb-spin: (\d+)s/.exec(body)[1]));
 }
-assert(/button\.on\[data-tier="7"\] \{ animation: sp-breathe/.test(html), '顶档缺呼吸外发光');
-assert(/button\.on\[data-tier="7"\]::after/.test(html), '顶档缺星点层');
-assert(/button\[data-tier="0"\]\.on::before[\s\S]{0,120}?animation: none/.test(html),
-  '最低档不该转(越弱越安静)');
+for (let i = 1; i < amb.length; i++) {
+  assert(amb[i] < amb[i - 1],
+    `档位越高环境动效应越快: tier ${i} (${amb[i]}s) 应快于 tier ${i - 1} (${amb[i - 1]}s)`);
+}
 
-// 5) 减弱动效兜底
+// 5) 顶档必须是真彩色: 彩虹描边 + 彩虹文字(hsl(calc(--sp-hue ...)))
+const t7border = /button\[data-tier="7"\]::before \{([\s\S]*?)\n  \}\n/.exec(fx);
+assert(t7border, '缺顶档描边规则');
+assert(/hsl\(calc\(var\(--sp-hue\) \* 1deg \+ 0deg\)/.test(t7border[1]),
+  '顶档描边应为彩虹(hsl + --sp-hue)');
+assert(/sp-hue/.test(t7border[1]), '顶档描边要同时转色相');
+const t7label = /button\.on\[data-tier="7"\] \.sp-label \{([\s\S]*?)\n  \}\n/.exec(fx);
+assert(t7label, '缺顶档文字规则');
+assert(/hsl\(195 95% 72%\)/.test(t7label[1]) && /hsl\(45 95% 72%\)/.test(t7label[1]),
+  '顶档文字应是彩虹渐变');
+
+// 6) 中高档要有增强(呼吸发光 / 星点极光)
+assert(/sp-breathe/.test(fx) && /@keyframes sp-breathe/.test(fx), '缺呼吸外发光');
+assert(/button\.on\[data-tier="7"\]::after/.test(fx), '缺星点/极光层');
+assert(/@keyframes sp-drift/.test(fx), '缺星点漂移关键帧');
+
+// 7) 减弱动效兜底
 assert(/@media \(prefers-reduced-motion: reduce\)/.test(html), '缺少 prefers-reduced-motion 兜底');
-assert(/prefers-reduced-motion: reduce\)[\s\S]{0,400}?animation: none !important/.test(html),
+assert(/prefers-reduced-motion: reduce\)[\s\S]{0,600}?animation: none !important/.test(html),
   '减弱动效时没有把动画关掉');
 
-// 6) 等级由 JS 按位置推导, 不在 HTML 手写
-// 只查 <button ...> 标签本身: CSS 里当然有 data-tier 选择器
+// 8) 等级由 JS 按位置推导, 不在 HTML 手写
 const btnTags = [...html.matchAll(/<button[^>]*>/g)].map((m) => m[0]);
-assert(btnTags.length >= 8, '按钮标签没解析到');
 assert(!btnTags.some((t) => /data-tier=/.test(t)),
   '按钮上不该手写 data-tier(等级由 initPresetFx 按顺序推导)');
-assert(/function initPresetFx\(\)/.test(js), '缺少 initPresetFx()');
-assert(/b\.dataset\.tier = String\(Math\.max\(0, top - i\)\)/.test(js),
-  '等级应 = 总数-1-下标(第一颗=最高级)');
+assert(/b\.dataset\.tier = String\(Math\.max\(0, top - i\)\)/.test(js), '等级推导逻辑不对');
 assert(/^initPresetFx\(\);$/m.test(js), 'initPresetFx 没有被调用');
 
-console.log('PASS: preset_fx_check (8 档 / 只动选中态 / 减弱动效兜底 / 等级自动推导)');
+// 9) 已删除的"显示阶段锐化"不许回来(默认关的死功能, 而且会掉帧)
+assert(!/meow-usm/.test(html) && !/feConvolveMatrix/.test(html), '锐化滤镜应已删除');
+assert(!/sharpen/.test(js), 'JS 里不该残留 sharpen 设置');
+
+console.log('PASS: preset_fx_check (8 档全有动画 / 顶档彩虹 / 无 filter / 减弱动效兜底)');

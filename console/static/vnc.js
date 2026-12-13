@@ -52,11 +52,6 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    typeMode: 'auto', typeBatch: 80,
                    speed: 1,          // 触控板指针速度档位
                    keepAwake: true,   // 手机端屏幕常亮
-                   // 合成阶段轻度反锐化: 手机把 2880 的画面缩到 ~1200 物理像素时, CSS 走的是
-                   // 双线性降采样, 细笔画被平均掉 → 文字发虚。用 SVG feConvolveMatrix 在 GPU 上
-                   // 补回约一半的对比度(离线标定: SSIM 0.9935→0.9967, 边缘能量 26.5→27.9,
-                   // 理想值是 27.5)。码率/分辨率都不用动。
-                   sharpen: false,   // 默认关: 合成阶段滤镜在手机上会掉帧, 见 vnc.html
                    bgKeep: false,     // 切后台时保持连接
                    fsWheel: false,    // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
                    engine: 'stream',  // 默认硬件加速 H.264 极速流(不支持时自动回退 VNC)
@@ -2429,8 +2424,6 @@ $('set-padh').value = S.padH;
 $('set-hints').checked = S.hints;
 $('set-smartkb').checked = S.smartKb !== false;
 $('set-awake').checked = S.keepAwake;
-$('set-sharpen').checked = S.sharpen === true;
-applySharpen();
 $('set-bgkeep').checked = S.bgKeep;
 applyTypeUI();
 
@@ -2825,15 +2818,6 @@ async function applyAwake(notify = false) {
   }
 }
 applyAwake();
-// 画面锐化(合成阶段 3x3 反锐化, 见 vnc.html 的 #meow-usm)
-function applySharpen() {
-  document.body.classList.toggle('sharpen', S.sharpen === true);
-}
-$('set-sharpen').addEventListener('change', (e) => {
-  S.sharpen = !!e.target.checked;
-  saveS();
-  applySharpen();
-});
 $('set-awake').addEventListener('change', (e) => {
   S.keepAwake = e.target.checked; saveS(); applyAwake(true);
 });

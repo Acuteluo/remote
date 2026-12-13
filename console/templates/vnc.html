@@ -110,13 +110,6 @@
   @keyframes fs-ripple-out { 0% { transform: scale(.4); opacity: .95; } 100% { transform: scale(1.6); opacity: 0; } }
   /* H.264 视频流画面元素 */
   #screen .stream-media { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
-  /* 画面锐化(SVG feConvolveMatrix) —— **默认关闭**。
-     标定上它确实能补回降采样丢的笔画对比度(SSIM 0.9935→0.9967), 但实测在手机上
-     会让合成器对大画布走软件路径, 120fps 下明显掉帧 —— "变卡"比"锐一点"更难受,
-     所以改成**显式开启**才生效: body.sharpen 时这里才挂 filter。
-     想试就把设置里的「画面锐化」打开; 觉得卡就关掉(默认就是关)。 */
-  body.sharpen #screen .stream-media { filter: url(#meow-usm); }
-
   /* 连接维护 */
   #vnc-clients { font-size: 12px; color: var(--fg); font-variant-numeric: tabular-nums; }
   #vnc-clients.warn { color: var(--warn); }
@@ -182,38 +175,57 @@
     font-variant-numeric: tabular-nums; }
   .setrow .seg button.on { background: var(--acc); color: #04121f; font-weight: 700; }
   /* ================= 画质档位「稀有度」动效 =================
-     档位越高(码率越大)越炫, 像"模型思考强度"那种分级。
-     纯 CSS: conic-gradient 描边 + @property 角度动画 + mask 抠边框, 无依赖
-     (参考 community 的 halogrid 做法: https://github.com/paulwritescode/halogrid)。
-     两条硬性约束:
-       1. 动画**只挂在选中(.on)的那一颗**上 —— 8 个按钮同时转会白烧 GPU;
-       2. prefers-reduced-motion 下全部静止。
-     分级(按码率从高到低): 7 原画120 · 6 原画60 · 5 极速90 · 4 极速60
-                          3 移动60 · 2 省流60 · 1 省流24 · 0 极弱20 */
+     档位越高越炫, 顶档是**全彩**(彩虹描边 + 彩虹文字)。全部档位都有动画:
+       · 未选中: 极慢的彩色描边在转(--fx-amb, 很淡), hover 变亮变快;
+       · 选中: 描边全亮 + 加速, 文字扫光, 中高档加呼吸外发光, 高档加星点/极光。
+     纯 CSS(conic-gradient 描边 + @property 自定义属性动画 + mask 抠边框), 无依赖。
+     性能底线: 动画只作用在小按钮上; 面板关着时 display:none 不渲染;
+              全程不用 filter(大图层滤镜会让手机合成器走软件路径 -> 掉帧, 之前踩过)。
+     prefers-reduced-motion 下全部静止。 */
   @property --sp-angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
+  @property --sp-hue { syntax: "<number>"; initial-value: 0; inherits: false; }
 
   #set-stream-preset button { position: relative; isolation: isolate; overflow: hidden;
     transition: transform .18s ease, background-color .25s ease, box-shadow .25s ease; }
   #set-stream-preset .sp-label { position: relative; z-index: 2; }
   #set-stream-preset button:not(.on):hover { transform: translateY(-1px); }
 
-  /* 描边流光: 用 mask 把 conic 渐变抠成"只剩边框" */
+  /* 彩色描边: 所有档位一直在转, 只是没选中时很淡 */
   #set-stream-preset button::before {
     content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px;
-    pointer-events: none; z-index: 3; opacity: 0;
+    pointer-events: none; z-index: 3;
     background: conic-gradient(from var(--sp-angle),
-      transparent 0deg, var(--fx-c1, #4da3ff) 70deg,
-      var(--fx-c2, #4da3ff) 160deg, transparent 250deg, transparent 360deg);
+      transparent 0deg, var(--fx-c1, #4da3ff) 60deg, var(--fx-c2, #4da3ff) 150deg,
+      var(--fx-c3, var(--fx-c2, #4da3ff)) 230deg, transparent 320deg, transparent 360deg);
     -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
     -webkit-mask-composite: xor; mask-composite: exclude;
+    opacity: var(--fx-amb, .16);
+    animation: sp-spin var(--fx-amb-spin, 28s) linear infinite;
     transition: opacity .35s ease;
   }
+  #set-stream-preset button:not(.on):hover::before { opacity: .55; }
   #set-stream-preset button.on::before {
-    opacity: 1; animation: sp-spin var(--fx-spin, 9s) linear infinite;
+    opacity: 1;
+    animation: sp-spin var(--fx-spin, 9s) linear infinite;
   }
   @keyframes sp-spin { to { --sp-angle: 360deg; } }
 
-  /* 高档: 换成深色玻璃底 + 彩色内发光(不然原来的高亮块会和流光打架) */
+  /* 顶档: 彩虹描边 —— 角度在转, 色相也在转(所以是"流动的全彩") */
+  #set-stream-preset button[data-tier="7"]::before {
+    background: conic-gradient(from var(--sp-angle),
+      hsl(calc(var(--sp-hue) * 1deg + 0deg) 95% 62%),
+      hsl(calc(var(--sp-hue) * 1deg + 60deg) 95% 62%),
+      hsl(calc(var(--sp-hue) * 1deg + 120deg) 95% 62%),
+      hsl(calc(var(--sp-hue) * 1deg + 180deg) 95% 62%),
+      hsl(calc(var(--sp-hue) * 1deg + 240deg) 95% 62%),
+      hsl(calc(var(--sp-hue) * 1deg + 300deg) 95% 62%),
+      hsl(calc(var(--sp-hue) * 1deg + 360deg) 95% 62%));
+    animation: sp-spin var(--fx-spin, 2.2s) linear infinite,
+               sp-hue 5s linear infinite;
+  }
+  @keyframes sp-hue { to { --sp-hue: 360; } }
+
+  /* 选中态: 高档换深色玻璃底 + 内发光(不然原来的高亮块会和流光打架) */
   #set-stream-preset button.on[data-tier="4"],
   #set-stream-preset button.on[data-tier="5"],
   #set-stream-preset button.on[data-tier="6"],
@@ -221,60 +233,86 @@
     background: #0a121c; color: var(--fg);
     box-shadow: inset 0 0 26px -14px var(--fx-c1, #4da3ff);
   }
-  /* 顶档再加一口"呼吸"外发光 */
-  #set-stream-preset button.on[data-tier="7"] { animation: sp-breathe 2.8s ease-in-out infinite; }
+  /* 呼吸外发光: 3 档起, 越高越快 */
+  #set-stream-preset button.on[data-tier="3"],
+  #set-stream-preset button.on[data-tier="4"],
+  #set-stream-preset button.on[data-tier="5"],
+  #set-stream-preset button.on[data-tier="6"],
+  #set-stream-preset button.on[data-tier="7"] { animation: sp-breathe var(--fx-pulse, 3s) ease-in-out infinite; }
   @keyframes sp-breathe {
-    0%, 100% { box-shadow: inset 0 0 26px -14px #22d3ee, 0 0 0 0 rgba(34, 211, 238, 0); }
-    50%      { box-shadow: inset 0 0 34px -8px #a855f7, 0 0 16px -2px rgba(34, 211, 238, .45); }
+    0%, 100% { box-shadow: inset 0 0 24px -15px var(--fx-c1, #4da3ff), 0 0 0 0 var(--fx-glow-a, transparent); }
+    50%      { box-shadow: inset 0 0 34px -8px var(--fx-c2, #4da3ff), 0 0 16px -2px var(--fx-glow-a, transparent); }
   }
 
-  /* 高档文字扫光(金属感) */
+  /* 文字扫光: 4 档起(金属感) */
+  #set-stream-preset button.on[data-tier="4"] .sp-label,
   #set-stream-preset button.on[data-tier="5"] .sp-label,
-  #set-stream-preset button.on[data-tier="6"] .sp-label,
-  #set-stream-preset button.on[data-tier="7"] .sp-label {
+  #set-stream-preset button.on[data-tier="6"] .sp-label {
     background-image: linear-gradient(100deg,
-      var(--fg) 0 36%, var(--fx-c3, #fff) 50%, var(--fg) 64% 100%);
+      var(--fx-text, #dbeafe) 0 34%, var(--fx-shine, #fff) 50%, var(--fx-text, #dbeafe) 66% 100%);
     background-size: 240% 100%; -webkit-background-clip: text; background-clip: text;
     color: transparent; animation: sp-sweep var(--fx-sweep, 3.4s) linear infinite;
   }
   @keyframes sp-sweep { from { background-position: 130% 0; } to { background-position: -30% 0; } }
+  /* 顶档文字也是彩虹 */
+  #set-stream-preset button.on[data-tier="7"] .sp-label {
+    background-image: linear-gradient(100deg,
+      hsl(195 95% 72%), hsl(265 95% 74%), hsl(330 95% 72%), hsl(45 95% 72%), hsl(195 95% 72%));
+    background-size: 300% 100%;
+    animation: sp-sweep 2.4s linear infinite;
+  }
 
-  /* 顶档: 细碎星点缓慢旋转(传说级) */
+  /* 极光+星点(5 档起; 顶档最强) */
+  #set-stream-preset button.on[data-tier="5"]::after,
+  #set-stream-preset button.on[data-tier="6"]::after,
   #set-stream-preset button.on[data-tier="7"]::after {
-    content: ""; position: absolute; inset: -45%; z-index: 1; pointer-events: none; opacity: .55;
+    content: ""; position: absolute; inset: -40%; z-index: 1; pointer-events: none;
+    opacity: var(--fx-spark, .5);
     background-image:
+      radial-gradient(circle at 20% 30%, hsla(calc(var(--sp-hue) * 1deg), 95%, 62%, .45), transparent 45%),
+      radial-gradient(circle at 76% 66%, hsla(calc(var(--sp-hue) * 1deg + 120deg), 95%, 62%, .40), transparent 45%),
+      radial-gradient(circle at 44% 84%, hsla(calc(var(--sp-hue) * 1deg + 240deg), 95%, 62%, .35), transparent 42%),
       radial-gradient(circle at 22% 32%, #fff 0 1px, transparent 1.6px),
       radial-gradient(circle at 68% 58%, #7dd3fc 0 1px, transparent 1.6px),
       radial-gradient(circle at 41% 78%, #fbbf24 0 1px, transparent 1.6px),
-      radial-gradient(circle at 84% 22%, #fff 0 1px, transparent 1.6px);
-    animation: sp-drift 7s linear infinite;
+      radial-gradient(circle at 86% 24%, #fff 0 1px, transparent 1.6px);
+    animation: sp-drift var(--fx-drift, 7s) linear infinite, sp-hue 6s linear infinite;
   }
   @keyframes sp-drift { to { transform: rotate(360deg); } }
 
-  /* ---- 每级配色/速度: 越高越快越彩 ---- */
-  #set-stream-preset button[data-tier="0"] { --fx-c1: #33455a; --fx-c2: #33455a; --fx-spin: 22s; }
-  #set-stream-preset button[data-tier="1"] { --fx-c1: #3b7ea1; --fx-c2: #4a5b7a; --fx-spin: 18s; }
-  #set-stream-preset button[data-tier="2"] { --fx-c1: #38bdf8; --fx-c2: #6366f1; --fx-spin: 14s; }
-  #set-stream-preset button[data-tier="3"] { --fx-c1: #22d3ee; --fx-c2: #818cf8; --fx-spin: 11s; }
-  #set-stream-preset button[data-tier="4"] { --fx-c1: #22d3ee; --fx-c2: #60a5fa; --fx-spin: 8s; }
-  #set-stream-preset button[data-tier="5"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #e0f2fe;
-    --fx-spin: 6s; --fx-sweep: 3.4s; }
-  #set-stream-preset button[data-tier="6"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #fde68a;
-    --fx-spin: 4s; --fx-sweep: 2.8s; }
-  #set-stream-preset button[data-tier="7"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #fbbf24;
-    --fx-spin: 2.4s; --fx-sweep: 2.2s; }
-
-  /* 低档(0~1)不要流光: 越弱越安静, 免得抢眼 */
-  #set-stream-preset button[data-tier="0"].on::before,
-  #set-stream-preset button[data-tier="1"].on::before { animation: none; opacity: .5; }
+  /* ---- 每级配色/速度: 越高越快越彩, 但每级都有动画 ---- */
+  #set-stream-preset button[data-tier="0"] { --fx-c1: #3d5570; --fx-c2: #2b3a4d; --fx-amb: .10;
+    --fx-amb-spin: 40s; --fx-spin: 16s; }
+  #set-stream-preset button[data-tier="1"] { --fx-c1: #3b8fb0; --fx-c2: #46608a; --fx-amb: .13;
+    --fx-amb-spin: 34s; --fx-spin: 13s; }
+  #set-stream-preset button[data-tier="2"] { --fx-c1: #38bdf8; --fx-c2: #6366f1; --fx-amb: .16;
+    --fx-amb-spin: 30s; --fx-spin: 11s; }
+  #set-stream-preset button[data-tier="3"] { --fx-c1: #22d3ee; --fx-c2: #818cf8; --fx-amb: .18;
+    --fx-amb-spin: 26s; --fx-spin: 9s; --fx-pulse: 3.6s;
+    --fx-glow-a: rgba(34, 211, 238, .35); }
+  #set-stream-preset button[data-tier="4"] { --fx-c1: #22d3ee; --fx-c2: #60a5fa; --fx-c3: #a5b4fc;
+    --fx-amb: .20; --fx-amb-spin: 24s; --fx-spin: 7s; --fx-sweep: 3.8s; --fx-pulse: 3.2s;
+    --fx-text: #e0f2fe; --fx-shine: #ffffff; --fx-glow-a: rgba(96, 165, 250, .38); }
+  #set-stream-preset button[data-tier="5"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #f0abfc;
+    --fx-amb: .22; --fx-amb-spin: 22s; --fx-spin: 5.4s; --fx-sweep: 3.2s; --fx-pulse: 2.9s;
+    --fx-spark: .5; --fx-drift: 8s; --fx-text: #e0f7ff; --fx-shine: #f5d0fe;
+    --fx-glow-a: rgba(168, 85, 247, .4); }
+  #set-stream-preset button[data-tier="6"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #fbbf24;
+    --fx-amb: .26; --fx-amb-spin: 20s; --fx-spin: 3.8s; --fx-sweep: 2.6s; --fx-pulse: 2.5s;
+    --fx-spark: .6; --fx-drift: 6.5s; --fx-text: #fef9c3; --fx-shine: #fff;
+    --fx-glow-a: rgba(251, 191, 36, .4); }
+  #set-stream-preset button[data-tier="7"] { --fx-amb: .32; --fx-amb-spin: 16s; --fx-spin: 2.2s;
+    --fx-sweep: 2.4s; --fx-pulse: 2.2s; --fx-spark: .75; --fx-drift: 5s;
+    --fx-glow-a: rgba(34, 211, 238, .5); }
 
   @media (prefers-reduced-motion: reduce) {
     #set-stream-preset button,
     #set-stream-preset button::before,
     #set-stream-preset button::after,
     #set-stream-preset .sp-label { animation: none !important; transition: none !important; }
-    #set-stream-preset button.on .sp-label { color: inherit; -webkit-text-fill-color: currentColor;
-      background: none; }
+    #set-stream-preset button.on .sp-label { color: inherit; background: none;
+      -webkit-text-fill-color: currentColor; }
+    #set-stream-preset button::before { opacity: .5; }
   }
   .setrow input[type="range"] { accent-color: var(--acc); }
   .setrow input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--acc); }
@@ -346,16 +384,6 @@
 <body class="vnc-page">
 <!-- 画面锐化滤镜(见 CSS 里 #screen .stream-media)。3x3 反锐化, 强度按离线标定取 0.5:
      核 = (1+a)*中心 - a*高斯3x3。preserveAlpha=false, 边缘外插用 clamp。 -->
-<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
-  <defs>
-    <filter id="meow-usm" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
-      <feConvolveMatrix order="3" preserveAlpha="true" edgeMode="clamp"
-        kernelMatrix="-0.03125 -0.0625 -0.03125
-                      -0.0625  1.375   -0.0625
-                      -0.03125 -0.0625 -0.03125" />
-    </filter>
-  </defs>
-</svg>
 <div class="topbar">
   <a class="back" href="/home" title="返回" aria-label="返回">‹</a>
   <span class="logo link-state">远程桌面</span>
@@ -564,11 +592,6 @@
     <p class="setnote">开启时：点一次聚焦输入框，停顿约 0.5 秒再点同一处自动弹出手机键盘，再点一次收回；关闭后只通过工具栏或全屏菜单的「键盘」按钮开关。</p>
     <label class="setrow"><span>触控板提示文字</span>
       <input type="checkbox" id="set-hints"></label>
-    <label class="setrow"><span>画面锐化（文字更清楚）</span>
-      <input type="checkbox" id="set-sharpen"></label>
-    <p class="setnote">手机上把 2880 的画面缩到屏幕宽度时，浏览器是双线性降采样，细笔画会被
-      平均掉。这里在合成阶段补一次轻度反锐化（GPU 上的 3×3 卷积，不花带宽、不改码率）。
-      如果觉得画面发"硬"或者帧率掉了，关掉即可。</p>
     <label class="setrow"><span>Dock 贴到底边就弹出(推荐开)</span>
       <input type="checkbox" id="set-dock"></label>
     <div class="setrow"><span>Dock 弹出延迟</span>
