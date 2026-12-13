@@ -51,9 +51,18 @@
   #vnc-fs-ui #vnc-fs-exit { font-size: 30px; padding: 0 14px 6px;
     background: transparent; border: 0;
     text-shadow: 0 1px 4px #000, 0 0 12px rgba(0, 0, 0, .75); }
-  #vnc-fs-ui #vnc-fs-info { flex: 1; color: #cfe3f5; font-size: 12px;
-    font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px #000; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis; }
+  #vnc-fs-ui #vnc-fs-info { flex: 1; min-width: 0; font-size: 12px; line-height: 1.4;
+    font-variant-numeric: tabular-nums; text-shadow: 0 1px 3px #000;
+    text-align: left; white-space: pre-line; overflow-wrap: anywhere; }
+  /* 窄屏让按钮换到下方，避免统计区被挤成一列。 */
+  @media (max-width: 700px) {
+    #vnc-fs-ui { flex-wrap: wrap; }
+    #vnc-fs-ui #vnc-fs-info { flex-basis: calc(100% - 60px); }
+  }
+  #vnc-fs-info:not([data-path="direct"], [data-path="peer-relay"], [data-path="derp"]) { color: #cfe3f5; }
+  /* 透明文字上的黑色阴影会盖住渐变。 */
+  #vnc-fs-ui #vnc-fs-info:is([data-path="direct"], [data-path="peer-relay"]) { text-shadow: none; }
+  #vnc-fs-ui:not(.show) #vnc-fs-info { animation-play-state: paused; }
   /* 全屏里可点亮的开关(「滚轮」)与声音按钮并排, 亮起 = 右侧滚轮钮挂在画面上 */
   #vnc-fs-ui button.on { background: var(--acc);
     background: color-mix(in srgb, var(--acc) 88%, transparent); color: #04121f;
@@ -223,7 +232,7 @@
 <body class="vnc-page">
 <div class="topbar">
   <a class="back" href="/home" title="返回" aria-label="返回">‹</a>
-  <span class="logo">远程桌面</span>
+  <span class="logo link-state">远程桌面</span>
   <span class="host" id="vnc-status">连接中…</span>
   <span class="pingbox">
     <span id="vnc-rate" class="ping" title="本地帧率 + 画面延时(最新一帧是多少秒以前的)">画面 --</span>
@@ -299,7 +308,7 @@
   <button id="vnc-fs-menu" title="显示全屏控制栏" aria-label="显示全屏控制栏">☰</button>
   <div id="vnc-fs-ui" class="hide">
     <button id="vnc-fs-exit" title="退出全屏">‹</button>
-    <span id="vnc-fs-info"></span>
+    <span id="vnc-fs-info" class="link-state"></span>
     <button id="vnc-fs-touch" title="切换全屏只看 / 触屏直控(单指点击拖拽、长按右键、双指滚动缩放)">触控</button>
     <button id="vnc-fs-kb" title="在全屏中呼出软键盘">键盘</button>
     <button id="vnc-fs-prtsc" title="发送 PrtSc 键">PrtSc</button>
@@ -472,6 +481,7 @@
   </div>
 </div>
 {{preloads}}
+<script src="/static/link-state.js"></script>
 <script type="module" src="/static/vnc.js"></script>
 </body>
 </html>

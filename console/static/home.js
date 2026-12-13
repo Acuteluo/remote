@@ -142,7 +142,9 @@ let firstPaint = false;
 function render(s) {
   lastSnap = s;
   if (!firstPaint) { firstPaint = true; if (window.LoadTip) LoadTip.step('首屏数据'); }
-  $('clock').textContent = `${s.host} · ${s.time} · 在线`;
+  // Peer Relay 标签较宽，优先留出完整的时分秒。
+  const peerRelay = $('link-state')?.dataset.path === 'peer-relay';
+  $('clock').textContent = peerRelay ? `${s.time} · 在线` : `${s.host} · ${s.time} · 在线`;
 
   // 异常告警: 阈值判断在服务端(Collector.alerts), 这里只管显示。
   // 没告警时也渲染一条绿色的 —— 否则"一切正常"和"功能坏了"分不清。

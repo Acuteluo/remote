@@ -100,6 +100,7 @@ const PATH_PRESET = { direct: 'ultra', 'peer-relay': 'mobile60', derp: 'cellular
 const PATH_BUFFER = { direct: 60, 'peer-relay': 160, derp: 220, local: 60 };
 function fetchLinkPath() {
   return fetchAbort('/api/path', 6000).then((r) => r.json()).then((j) => {
+    window.showLinkState?.(j?.path);
     const p = (j && j.path) || 'local';
     linkBufferMs = PATH_BUFFER[p] || 80;
     if (!S.presetManual) {
@@ -107,7 +108,11 @@ function fetchLinkPath() {
       saveS();
     }
     return p;
-  }).catch(() => { linkBufferMs = 60; return 'local'; });
+  }).catch(() => {
+    window.showLinkState?.();
+    linkBufferMs = 60;
+    return 'local';
+  });
 }
 let recoverySamples = 0;
 let delayedSamples = 0;
@@ -562,15 +567,16 @@ let tailnetHint = '';
 function renderFsInfo() {
   const el = $('vnc-fs-info');
   if (!el) return;
-  const parts = [];
+  const video = [];
   if (streamMode) {
     const pNames = { eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画30' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
-    parts.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
+    video.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
       + (pLabel ? '·' + pLabel + autoTag : ''));
   }
-  if (connected) parts.push(streamRates ? rateDetails() : lastFps.toFixed(0) + 'fps');
+  if (connected) video.push(streamRates ? rateDetails() : lastFps.toFixed(0) + 'fps');
+  const parts = [];
   if (connected) parts.push('画面 ' + fmtLag(curFrameAge) + ' 前');
   if (lastKbs) {
     parts.push(lastKbs >= 1024 ? (lastKbs / 1024).toFixed(1) + 'MB/s'
@@ -578,8 +584,7 @@ function renderFsInfo() {
   }
   parts.push(pingEma ? '网络 ' + Math.round(pingEma) + 'ms' : '网络 --');
   if (streamRtt != null) parts.push('图传往返 ' + Math.round(streamRtt) + 'ms');
-  if (tailnetHint) parts.push(tailnetHint);
-  el.textContent = parts.join(' · ');
+  el.textContent = [video.join(' · '), parts.join(' · '), tailnetHint].filter(Boolean).join('\n');
 }
 
 // 用户要求这一栏显示**本地帧率**和**画面延时(=最新一帧是多少秒以前的)**。

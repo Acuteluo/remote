@@ -9,10 +9,11 @@
 <link rel="icon" href="/static/vendor/favicon.svg">
 <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
+<body class="home-page">
 <div class="topbar">
   <span class="logo">MEOW控制台</span>
   <span class="host" id="clock">连接中…</span>
+  <span class="link-state" id="link-state" role="status">—</span>
   <a href="/logout">退出</a>
 </div>
 <div class="wrap">
@@ -143,6 +144,7 @@
   </div>
 </div>
 
+<script src="/static/link-state.js"></script>
 <script src="/static/home.js"></script>
 </body>
 </html>
