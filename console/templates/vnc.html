@@ -147,6 +147,8 @@
   .setrow .seg { display: flex; gap: 4px; }
   .setrow .seg button { padding: 5px 14px; border-radius: 8px; border: 1px solid var(--line);
     background: var(--card2); color: var(--fg); font-size: 12px; }
+  #set-stream-preset { flex: 1; min-width: 0; }
+  #set-stream-preset button { padding: 5px 8px; }
   .setrow .seg button.on { background: var(--acc); color: #04121f; font-weight: 700; }
   .setrow input[type="range"] { accent-color: var(--acc); }
   .setrow input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--acc); }
@@ -259,6 +261,7 @@
   <button class="kb" data-key="end">End</button>
   <button class="kb" data-key="pgup">PgUp</button>
   <button class="kb" data-key="pgdn">PgDn</button>
+  <button class="kb" data-key="prtsc">PrtSc</button>
   <span class="sep"></span>
   <button class="kb combo" data-combo="ctrl+a">Ctrl+A</button>
   <button class="kb combo" data-combo="ctrl+c">Ctrl+C</button>
@@ -292,6 +295,7 @@
     <span id="vnc-fs-info"></span>
     <button id="vnc-fs-touch" title="切换全屏只看 / 触屏直控(单指点击拖拽、长按右键、双指滚动缩放)">触控</button>
     <button id="vnc-fs-kb" title="在全屏中呼出软键盘">键盘</button>
+    <button id="vnc-fs-prtsc" title="发送 PrtSc 键">PrtSc</button>
     <button id="vnc-fs-audio" title="声音">🔕</button>
     <button id="vnc-fs-wheel" title="在画面右侧显示滚轮按钮(翻文档用)">滚轮</button>
   </div>
@@ -317,12 +321,16 @@
         <button data-sp="eco">极弱网</button>
         <button data-sp="cellular">4G省流</button>
         <button data-sp="smooth">流畅</button>
+        <button data-sp="lite60" data-mobile hidden>省流60</button>
+        <button data-sp="mobile60" data-mobile hidden>移动60</button>
         <button data-sp="hd">高清</button>
         <button data-sp="ultra">极速60</button>
         <button data-sp="native">原画</button>
       </div>
     </div>
-    <p class="setnote" id="stream-info-note">极速流使用本机核显 VAAPI 硬件编码 H.264，画质更锐利、帧率可达 30~60fps，弱网自动逐级降档，支持全屏直接触控交互。</p>
+    <div class="setnote" id="stream-rates"></div>
+    <p class="setnote">移动60 / 省流60 仅本页生效，拥堵时自动降档。收、解、绘分别为接收、解码和绘制帧率。</p>
+    <p class="setnote" id="stream-info-note">极速流使用本机核显 VAAPI 硬件编码 H.264，画质更锐利、帧率可达 30~60fps，出图超时后临时用极弱网重试，支持全屏直接触控交互。</p>
     <div class="setrow"><span>声音去向</span>
       <div class="seg ao">
         <button data-ao="pc">电脑输出</button><button data-ao="silent">模拟输出</button>

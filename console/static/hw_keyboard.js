@@ -18,6 +18,7 @@ const SPECIAL_KEY_MAP = {
   PageUp: [0xff55, 'PageUp'],
   PageDown: [0xff56, 'PageDown'],
   Insert: [0xff63, 'Insert'],
+  PrintScreen: [0xff61, 'PrintScreen'],
   F1: [0xffbe, 'F1'], F2: [0xffbf, 'F2'], F3: [0xffc0, 'F3'], F4: [0xffc1, 'F4'],
   F5: [0xffc2, 'F5'], F6: [0xffc3, 'F6'], F7: [0xffc4, 'F7'], F8: [0xffc5, 'F8'],
   F9: [0xffc6, 'F9'], F10: [0xffc7, 'F10'], F11: [0xffc8, 'F11'], F12: [0xffc9, 'F12'],

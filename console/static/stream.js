@@ -62,6 +62,42 @@ export function computeContainRect(boxRect, mediaW, mediaH) {
   return { left, top, right: left + w, bottom: top + h, width: w, height: h };
 }
 
+// 移动模式按秒观察。低码率也可能只是桌面静止，只有帧龄变差才降档。
+// 切档要重启编码器，因此恢复比降档更谨慎，探高失败后延长冷却。
+export class MobileQuality {
+  constructor(ceiling) {
+    this.levels = ['rescue', 'eco', 'cellular', 'lite60', 'mobile60'];
+    this.ceiling = this.levels.indexOf(ceiling);
+    this.retryAfter = 0;
+    this.reset();
+  }
+
+  reset() {
+    this.bad = this.good = 0;
+    this.previousAge = null;
+  }
+
+  sample(preset, age, fps, kbps, now) {
+    const i = this.levels.indexOf(preset);
+    if (i < 0 || age == null || !fps) { this.reset(); return; }
+    const rising = this.previousAge != null && age > this.previousAge + 100;
+    this.previousAge = age;
+    const congested = age > 900 || (age > 550 && rising);
+    this.bad = congested ? this.bad + 1 : 0;
+    this.good = age < 450 && !rising ? this.good + 1 : 0;
+    if (this.bad >= 2 && i > 0) {
+      this.retryAfter = now + 45000;
+      // 积压时的接收速率只用来判断是否跳档，不能拿静态桌面的码率估算带宽。
+      if (age > 1500 && i > 1) return 'eco';
+      if (i >= 3 && kbps < 1100) return 'cellular';
+      return this.levels[i - 1];
+    }
+    if (i < this.ceiling && this.good >= 20 && now >= this.retryAfter) {
+      return this.levels[i + 1];
+    }
+  }
+}
+
 export class StreamClient {
   constructor(container, opts = {}) {
     this.container = container;
@@ -133,12 +169,18 @@ export class StreamClient {
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    // 桌面独立监测握手、首帧和后续出图。摄像头保留原来的连接策略。
+    if (this.opts.watchDisplay) {
+      this.lastDisplayAt = 0;
+      this.counts = { received: 0, decoded: 0, drawn: 0, bytes: 0 };
+      this._watchDisplay(ws);
+    }
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
       this.connected = true;
       this.lastFrameAt = Date.now();
-      this._startStallWatchdog();
+      if (!this.opts.watchDisplay) this._startStallWatchdog();
       if (this.cap.mode === 'mse') this._initMse();
     };
 
@@ -231,7 +273,7 @@ export class StreamClient {
         }
         this._initWebCodecs(msg);
       }
-      this.opts.onConnect?.(msg, this.cap);
+      if (!this.opts.watchDisplay || this.lastDisplayAt) this.opts.onConnect?.(msg, this.cap);
       this.opts.onMeta?.(msg, this.cap);
     }
   }
@@ -241,7 +283,13 @@ export class StreamClient {
     this.lastFrameAt = Date.now();
     const view = new DataView(ab);
     const ftype = view.getUint8(0);
-    if (ftype === FRAME_KEY || ftype === FRAME_DELTA) this.gotFirstFrame = true;
+    if (ftype === FRAME_KEY || ftype === FRAME_DELTA) {
+      this.gotFirstFrame = true;
+      if (this.counts) {
+        this.counts.received++;
+        this.counts.bytes += ab.byteLength;
+      }
+    }
     // 8 字节大端无符号毫秒时间戳 (safe within 53-bit JS Number)
     const hi = view.getUint32(1);
     const lo = view.getUint32(5);
@@ -262,6 +310,7 @@ export class StreamClient {
     try {
       const dec = new window.VideoDecoder({
         output: (frame) => {
+          if (this.counts) this.counts.decoded++;
           // 同一渲染周期内若突发多帧, 只保留最新一帧在 rAF 绘制, 既不丢 GOP 又不白绘旧帧
           if (this.pendingFrame) {
             try { this.pendingFrame.close(); } catch (e) {}
@@ -280,6 +329,8 @@ export class StreamClient {
                     this.el.height = f.displayHeight;
                   }
                   this.ctx.drawImage(f, 0, 0);
+                  if (this.counts) this.counts.drawn++;
+                  this._displayed();
                 }
               } finally {
                 f.close();
@@ -356,6 +407,16 @@ export class StreamClient {
     this.msUrl = URL.createObjectURL(ms);
     if (this.el) {
       this.el.src = this.msUrl;
+      const v = this.el;
+      if (this.counts && v.requestVideoFrameCallback) {
+        const presented = () => {
+          if (this.ms !== ms) return;
+          this.counts.drawn++;
+          this._displayed();
+          this.videoFrameId = v.requestVideoFrameCallback(presented);
+        };
+        this.videoFrameId = v.requestVideoFrameCallback(presented);
+      }
       const p = this.el.play();
       if (p && p.catch) p.catch(() => {});
     }
@@ -491,6 +552,10 @@ export class StreamClient {
   }
 
   _teardownMse() {
+    if (this.videoFrameId != null) {
+      this.el?.cancelVideoFrameCallback?.(this.videoFrameId);
+      this.videoFrameId = null;
+    }
     if (this.chaseTimer) { clearInterval(this.chaseTimer); this.chaseTimer = 0; }
     this.mseQueue = [];
     this.sb = null;
@@ -505,6 +570,56 @@ export class StreamClient {
       try { URL.revokeObjectURL(this.msUrl); } catch (e) {}
       this.msUrl = '';
     }
+  }
+
+  // 每秒取一次增量。MSE 没有解码输出回调，不拿分片数冒充解码帧率。
+  sampleRates(dt) {
+    const c = this.counts;
+    if (!c) return null;
+    const wc = this.cap.mode === 'webcodecs';
+    const rates = {
+      received: c.received / dt, kbps: c.bytes * 8 / dt / 1000,
+      decoded: wc ? c.decoded / dt : null,
+      drawn: wc || this.el?.requestVideoFrameCallback ? c.drawn / dt : null,
+    };
+    c.received = c.decoded = c.drawn = c.bytes = 0;
+    return rates;
+  }
+
+  _displayed() {
+    if (!this.opts.watchDisplay || !this.connected || !this.meta) return;
+    const first = !this.lastDisplayAt;
+    this.lastDisplayAt = Date.now();
+    if (first) this.opts.onConnect?.(this.meta, this.cap);
+  }
+
+  _watchDisplay(ws) {
+    let since = Date.now(), opened = false, videoTime = -1;
+    this.stallTimer = setInterval(() => {
+      if (this.ws !== ws) return;
+      const now = Date.now();
+      if (document.hidden) { since = now; return; }
+      if (this.connected && !opened) {
+        opened = true;
+        since = now;
+      }
+      // MSE 以播放器实际推进为准，收到分片或入解码队列都不算出图。
+      const v = this.el;
+      if (opened && this.cap.mode === 'mse' && v && v.readyState >= 2 &&
+          !v.paused && v.currentTime !== videoTime) {
+        videoTime = v.currentTime;
+        this._displayed();
+      }
+      const gap = now - Math.max(since, this.lastDisplayAt);
+      if (gap >= 15000) {
+        const reason = !opened ? '视频握手超时' : !this.lastDisplayAt ? '首帧超时' : '画面停滞';
+        this.disconnect();
+        this.opts.onDisconnect?.({ clean: false, reason, wasConnected: opened });
+      } else if (this.lastDisplayAt && gap > 6000 && now - this.lastIdrAt > 8000) {
+        this.lastIdrAt = now;
+        this.requestKeyFrame();
+      }
+    }, 1000);
   }
 
   _startStallWatchdog() {

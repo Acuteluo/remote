@@ -9,8 +9,7 @@
        (Tailscale HTTPS / localhost 下零容器缓冲, 延迟最低 ~20~35ms)。
      - fmp4  : 每帧独立 fragment (empty_moov+default_base_moof+frag_every_frame),
        搭配浏览器低延迟 MSE, 明文 HTTP 同样 30~60fps 硬解。
-  3. 4G/5G 弱网自愈: 5 档阶梯预设 (cellular/smooth/hd/ultra/native) + 服务端主动
-     升降档 + 2 帧极短队列丢旧保新 + MAX_STREAM_SESSIONS 会话防泄漏。
+  3. 弱网恢复: 桌面客户端按出图状态重连，极弱网按反馈丢弃积压期间的预测帧。
   4. X11 直通操控与光标识别 (X11Injector):
      - libX11 + libXtst 亚毫秒级键鼠注入(归一化坐标精确对齐真实屏幕边缘);
      - libXfixes (XFixesGetCursorImage) 识别远端 I-beam 文本光标, 支撑移动端
@@ -41,9 +40,20 @@ FRAME_DELTA = 3
 FRAME_HDR = struct.Struct(">BQ")
 
 # 清晰度/帧率预设(按码率由低到高排列, 用于 4G/5G 弱网自适应升降档)
-PRESET_LADDER = ("eco", "cellular", "smooth", "hd", "ultra", "native")
+PRESET_LADDER = ("rescue", "eco", "cellular", "smooth", "lite60", "mobile60", "hd", "ultra", "native")
 
 PRESETS = {
+    # 仅在极弱网仍堵塞时临时启用。缩小关键帧，避免中继上单帧就排队数秒。
+    "rescue": {
+        "label": "应急",
+        "fps": 10,
+        "scale": 0.5,
+        "max_w": 384,
+        "kbps": 24,
+        "gop_sec": 1,
+        "tight": True,
+        "desc": "10fps · 24kbps · 优先保持可操作",
+    },
     "eco": {
         "label": "极弱网",
         "fps": 20,
@@ -74,6 +84,16 @@ PRESETS = {
         "tight": True,
         "desc": "30fps · 1.6Mbps · 移动网络均衡",
     },
+    "lite60": {
+        "label": "省流60", "fps": 60, "scale": 0.75, "max_w": 960,
+        "kbps": 1800, "gop_sec": 1, "tight": True,
+        "desc": "60fps · 1.8Mbps · 移动网络省流",
+    },
+    "mobile60": {
+        "label": "移动60", "fps": 60, "scale": 0.75, "max_w": 1280,
+        "kbps": 3500, "gop_sec": 1, "tight": True,
+        "desc": "60fps · 3.5Mbps · 移动网络高清",
+    },
     "hd": {
         "label": "高清",
         "fps": 30,
@@ -88,9 +108,9 @@ PRESETS = {
         "fps": 60,
         "scale": 0.75,
         "max_w": 1600,
-        "kbps": 6000,
+        "kbps": 7500,
         "gop_sec": 4,
-        "desc": "60fps · 6.0Mbps · Wi-Fi 超清丝滑",
+        "desc": "60fps · 7.5Mbps · Wi-Fi 超清丝滑",
     },
     "native": {
         "label": "原画",
@@ -223,7 +243,8 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
     scale = float(scale_override or p["scale"])
     scale = max(0.25, min(1.0, scale))
     kbps = int(kbps_override or p["kbps"])
-    kbps = max(400, min(20000, kbps))
+    # 极弱网预设低于通用的 400 kbps 下限，按该档标称值限幅。
+    kbps = max(min(400, p["kbps"]), min(20000, kbps))
 
     out_w = _even(src_w * scale)
     out_h = _even(src_h * scale)
@@ -233,11 +254,11 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         out_w = _even(max_w)
         out_h = _even(out_h * ratio)
     gop = fps * int(p.get("gop_sec", 4))
-    # 弱网档(eco/cellular/smooth)收紧峰值与 VBV 防止 I 帧冲爆 4G 基站缓冲;
+    # 弱网档收紧峰值与 VBV 防止 I 帧冲爆 4G 基站缓冲;
     # Wi-Fi 高清档(hd/ultra/native)保留 1.5x VBR 余量保证文字持续锐利无呼吸效应。
     if p.get("tight"):
         max_kbps = int(kbps * 1.15)
-        buf_kbps = max(250, int(kbps * 0.40))
+        buf_kbps = max(32 if preset == "rescue" else 250, int(kbps * 0.40))
     else:
         max_kbps = int(kbps * 1.5)
         buf_kbps = max(600, int(kbps * 0.75))
@@ -251,6 +272,7 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         cmd += ["-f", "lavfi", "-i", lavfi_source]
     else:
         cmd += [
+            "-thread_queue_size", "8",
             "-f", "x11grab",
             "-framerate", str(fps),
             "-draw_mouse", "1",
@@ -259,15 +281,15 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         ]
 
     if vaapi:
-        vf = "format=nv12,hwupload"
-        if out_w != src_w or out_h != src_h:
-            vf += f",scale_vaapi=w={out_w}:h={out_h}"
+        # 直接上传原始帧(如 x11grab 的 bgr0)到显存，由 scale_vaapi 在 GPU 内完成缩放与 nv12 转换，
+        # 避免高分屏上 CPU 单线程 format=nv12 拖慢采集导致 60fps 掉到 29fps。
+        vf = f"hwupload,scale_vaapi=w={out_w}:h={out_h}:format=nv12"
         cmd += [
             "-vf", vf,
             "-c:v", "h264_vaapi",
             "-profile:v", "high",
             "-rc_mode", "VBR",
-            "-quality", "3",
+            "-quality", "5",
             "-sei", "0",
             "-bf", "0",
             "-g", str(gop),
@@ -283,7 +305,7 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         cmd += [
             "-vf", ",".join(vf_parts),
             "-c:v", "libx264",
-            "-preset", "ultrafast",
+            "-preset", "veryfast" if preset == "rescue" else "ultrafast",
             "-tune", "zerolatency",
             "-profile:v", "high",
             "-bf", "0",
@@ -294,6 +316,9 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
             "-bufsize", f"{buf_kbps}k",
         ]
 
+    if not vaapi and fmt == "annexb" and preset in ("rescue", "lite60", "mobile60"):
+        # 裸流解析器按单切片分帧，禁止软件编码器把一帧拆成多片。
+        cmd += ["-threads:v", "1"]
     cmd += ["-flush_packets", "1"]
     if fmt == "annexb":
         cmd += ["-f", "h264", "-"]
@@ -729,6 +754,13 @@ class X11Injector:
 
 # ---------------------------------------------------------------- WebSocket 桥接
 
+def _eco_congested(state, now):
+    # 本机反代能很快收下数据，只有手机反馈能看见中继之后的积压。
+    # 反馈中断时恢复正常发送，避免旧样本长期锁住低帧率。
+    return (state["preset"] in ("eco", "rescue") and state["client_age_ms"] > 1500
+            and now - state["client_age_at"] < 4)
+
+
 def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                      fmt="fmp4", preset="hd"):
     """单个 /ws/stream 连接的完整生命周期:
@@ -759,8 +791,6 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         "proc": None,
         "sent_win": 0,
         "drop_win": 0,
-        "good_secs": 0,
-        "bad_secs": 0,
         "client_age_ms": 0.0,         # 手机端实测的真实端到端画面延迟(穿透 tailscale serve 反代)
         "client_age_at": 0.0,
         "last_switch_at": time.monotonic(),
@@ -976,12 +1006,22 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 fast_fails = 0
 
     def _send_loop():
+        wait_key = False
         try:
             while not stop.is_set():
                 try:
                     ftype, ts_ms, payload = frame_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
+                # 已到最低档仍积压时，只发每秒的关键帧让链路排空。
+                # 丢过预测帧后，即使反馈好转也必须等下一关键帧再恢复。
+                if ftype == FRAME_KEY:
+                    wait_key = False
+                elif ftype == FRAME_DELTA:
+                    with cfg_lock:
+                        wait_key = wait_key or _eco_congested(state, time.monotonic())
+                    if wait_key:
+                        continue
                 ws.send_started = time.monotonic()
                 try:
                     ws.send_binary(FRAME_HDR.pack(ftype, ts_ms) + payload)
@@ -1045,7 +1085,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 elif t == "k":
                     injector.key(msg.get("ks", 0), bool(msg.get("down", 1)))
                 elif t == "age":
-                    # 手机端每 1.5s 回报真实画面年龄, 解决 tailscale serve 反代隐藏本机 send_ms 的盲区
+                    # 手机端每秒回报估算帧龄, 解决 tailscale serve 反代隐藏本机 send_ms 的盲区
                     try:
                         age = float(msg.get("ms", 0))
                     except (TypeError, ValueError):
@@ -1053,26 +1093,27 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     with cfg_lock:
                         state["client_age_ms"] = max(0.0, age)
                         state["client_age_at"] = time.monotonic()
-                elif t == "cfg":
-                    np = msg.get("preset")
-                    if np in PRESETS:
-                        with cfg_lock:
-                            state["target_preset"] = np
-                            state["good_secs"] = 0
-                            state["bad_secs"] = 0
-                            if state["preset"] != np:
-                                state["preset"] = np
-                                state["last_switch_at"] = time.monotonic()
-                                restart_ev.set()
-                                _kill_proc()
-                elif t == "idr":
-                    # 限流: 6 秒内不重复重启编码器, 防止弱网下反复杀 ffmpeg 进入死亡循环
+                elif t in ("cfg", "idr"):
+                    # 锁内只更新状态并取出当前进程。_kill_proc 会再次拿锁，
+                    # 在这里调用会让请求关键帧、切档和后续清理一起卡住。
                     now = time.monotonic()
                     with cfg_lock:
-                        if now - state["last_switch_at"] >= 6.0:
-                            state["last_switch_at"] = now
-                            restart_ev.set()
-                            _kill_proc()
+                        if t == "cfg":
+                            np = msg.get("preset")
+                            if np not in PRESETS or np == state["preset"]:
+                                continue
+                            state["target_preset"] = state["preset"] = np
+                        elif now - state["last_switch_at"] < 6.0:
+                            continue
+                        state["last_switch_at"] = now
+                        restart_ev.set()
+                        proc = state["proc"]
+                    # 等待与回收由采集线程的 finally 负责，不能误杀新进程。
+                    if proc is not None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
         except Exception:
             stop.set()
 

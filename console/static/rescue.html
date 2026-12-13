@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>应急桌面</title>
+<link rel="icon" href="data:,">
+<style>
+body{margin:0;background:#0b1019;color:#e3edf9;font:15px system-ui;display:flex;flex-direction:column;height:100vh;height:100dvh}
+header,footer{display:flex;gap:12px;padding:10px;align-items:center;flex-wrap:wrap}
+strong{margin-right:auto}a,button{color:#9cdeff;font:inherit}button{padding:8px 14px;background:#203550;border:0;border-radius:9px}
+main{flex:1;min-height:0;background:black}footer{color:#b1c0d2}
+</style>
+<header><strong id="state">加载应急桌面…</strong><a href="/login" target="_blank" rel="noopener">登录</a><button id="retry">重连</button></header>
+<main id="screen"></main>
+<footer>轻点画面单击 · 双指缩放 <a href="/vnc">完整桌面</a></footer>
+<script type="module">
+import { StreamClient } from '/static/stream.js?v=10';
+const state = document.querySelector('#state');
+const screen = document.querySelector('#screen');
+const client = new StreamClient(screen, {
+  watchDisplay: true,
+  onConnect() { state.textContent = '应急桌面 · 已出图'; },
+  onError(msg) { state.textContent = msg; },
+  onDisconnect(d) { state.textContent = d.reason || '已断开，请登录后重连'; },
+});
+let attempt = 0;
+async function start() {
+  if (window.top !== window.self || document.hidden) return;
+  const id = ++attempt;
+  client.disconnect();
+  state.textContent = '检查连接…';
+  try {
+    // 页面只含公共静态资源，能力查询和视频仍由控制台验证登录。
+    const res = await fetch('/api/stream/info', {cache:'no-store', redirect:'manual'});
+    if (id !== attempt) return;
+    if (res.type === 'opaqueredirect' || res.status === 401) {
+      state.textContent = '请先登录，再点重连';
+      return;
+    }
+    const info = await res.json();
+    if (id !== attempt) return;
+    if (!info.presets?.rescue) { state.textContent = '服务未开启应急档'; return; }
+    state.textContent = '等待首帧…';
+    client.connect('lite-' + Date.now().toString(36), 'rescue');
+  } catch {
+    if (id === attempt) state.textContent = '无法连接控制台，请检查网络';
+  }
+}
+screen.addEventListener('click', e => {
+  const r = client.getMediaRect();
+  if (!client.connected || !client.lastDisplayAt || !r || !r.width || !r.height) return;
+  const x = (e.clientX-r.left)/r.width, y = (e.clientY-r.top)/r.height;
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) client.sendClick(1,x,y);
+});
+function stop() { ++attempt; client.disconnect(); }
+document.querySelector('#retry').onclick = start;
+document.addEventListener('visibilitychange', () => document.hidden ? stop() : start());
+window.addEventListener('pagehide', stop);
+window.addEventListener('online', start);
+start();
+</script>
+</html>

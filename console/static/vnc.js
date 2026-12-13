@@ -22,7 +22,7 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
-import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=8';
+import { StreamClient, MobileQuality, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=11';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=3';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
@@ -55,7 +55,7 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    bgKeep: false,     // 切后台时保持连接
                    fsWheel: false,    // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
                    engine: 'stream',  // 默认硬件加速 H.264 极速流(不支持时自动回退 VNC)
-                   streamPreset: 'ultra', // 默认极速60; 4G/5G 弱网由服务端自动逐级降档保流畅
+                   streamPreset: 'ultra', // 默认极速60; 出图超时后仅本页临时使用极弱网
                    fsTouch: true,     // 全屏直接触控交互模式(默认开: 进全屏即可直接点击/拖拽/缩放)
                    fsTouchVer: 0,
                    smartKb: true };   // 点同一位置二次轻点自动唤出/收回软键盘(默认开)
@@ -79,6 +79,22 @@ const QUALITY_MAP = { 1: 4, 3: 3, 6: 2, 9: 1 };   // qualityLevel -> compression
 // ================= 连接管理(自动重连) =================
 let rfb = null;
 let streamCli = null;
+let retryPreset = '';
+// 移动档只作用于本页，保留本地原有的 Wi-Fi 画质偏好。
+let mobile = null, streamRates = null;
+function selectMobile(preset) {
+  mobile = preset ? new MobileQuality(preset) : null;
+  retryPreset = preset;
+}
+let rescueAvailable = false;
+function lowerStreamPreset() {
+  // 老服务不认识应急档，会把未知档位当作高清，必须先确认能力。
+  const low = activeStreamPreset === 'eco' || activeStreamPreset === 'rescue';
+  retryPreset = low && rescueAvailable ? 'rescue' : 'eco';
+  return retryPreset === 'rescue' ? '应急' : '极弱网';
+}
+let recoverySamples = 0;
+let delayedSamples = 0;
 let streamMode = false;
 let webrtcReady = false;
 let streamMeta = null;
@@ -309,6 +325,10 @@ function connect() {
 
 function connectStream() {
   streamMode = true;
+  streamRates = null;
+  frameSentAt = frameArrivedAt = streamBufMs = 0;
+  curFrameAge = null;
+  rateAt = 0;
   if (!everConnected) {
     overlay.style.display = 'flex';
     overlayMsg.className = '';
@@ -329,6 +349,7 @@ function connectStream() {
   const useWebrtc = (S.engine === 'webrtc') && webrtcReady && WebRTCClient.supported();
   const ClientCtor = useWebrtc ? WebRTCClient : StreamClient;
   const cli = new ClientCtor($('screen'), {
+    watchDisplay: !useWebrtc,
     onConnect(meta, cap) {
       if (streamCli !== cli) return;
       const firstConnect = !connected;
@@ -385,7 +406,10 @@ function connectStream() {
       resetDragLock(false);
       releaseHold();
       clearTimeout(discoTimer);
-      const why = detail && detail.clean === false ? '异常断开' : '连接关闭';
+      if (detail?.reason && !useWebrtc) {
+        showPadToast(detail.reason + (detail.wasConnected ? '，正在用' + lowerStreamPreset() + '重试' : '，正在重连'));
+      }
+      const why = detail?.reason || (detail && detail.clean === false ? '异常断开' : '连接关闭');
       setStatus(`重连中…(${why})`);
       discoTimer = setTimeout(() => {
         if (connected) return;
@@ -427,8 +451,11 @@ function connectStream() {
       }
     }, 5000);
   } else {
-    // 严格按用户选择的画质起播(默认 极速60), 不做自动网络类型猜测避免误判 Wi-Fi
-    cli.connect(viewerId, S.streamPreset || 'ultra');
+    // 新连接绕开旧 TCP 积压，保留用户保存的档位。
+    mobile?.reset();
+    recoverySamples = delayedSamples = 0;
+    activeStreamPreset = retryPreset || S.streamPreset || 'ultra';
+    cli.connect(viewerId, activeStreamPreset);
   }
   syncEngineUI();
 }
@@ -482,6 +509,7 @@ window.addEventListener('offline', () => {
 });
 window.addEventListener('online', () => {
   if (!wantConnected || document.hidden) return;
+  selectMobile('');
   // 切网后旧 TCP 可能仍显示 OPEN；直接重建，避免等待服务端超时。
   reconnectDelay = 1000;
   connect();
@@ -519,13 +547,13 @@ function renderFsInfo() {
   if (!el) return;
   const parts = [];
   if (streamMode) {
-    const pNames = { eco: '极弱网', cellular: '4G省流', smooth: '流畅', hd: '高清', ultra: '极速60', native: '原画' };
+    const pNames = { lite60: '省流60', mobile60: '移动60', rescue: '应急', eco: '极弱网', cellular: '4G省流', smooth: '流畅', hd: '高清', ultra: '极速60', native: '原画' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
     parts.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
       + (pLabel ? '·' + pLabel + autoTag : ''));
   }
-  if (connected) parts.push(lastFps.toFixed(0) + 'fps');
+  if (connected) parts.push(streamRates ? rateDetails() : lastFps.toFixed(0) + 'fps');
   if (connected) parts.push('画面 ' + fmtLag(curFrameAge) + ' 前');
   if (lastKbs) {
     parts.push(lastKbs >= 1024 ? (lastKbs / 1024).toFixed(1) + 'MB/s'
@@ -542,6 +570,10 @@ function renderFsInfo() {
 // (心跳很快但画面卡住的情况完全存在), 两回事。
 // 帧率 0 不上色: 桌面静止时 x11vnc 本来就不发帧, 那不是故障。
 let lastRateText = '', lastRateCls = '', lastRateTitle = '';
+function rateDetails() {
+  const fmt = n => n == null ? '—' : n.toFixed(0);
+  return `收 ${fmt(streamRates.received)} · 解 ${fmt(streamRates.decoded)} · 绘 ${fmt(streamRates.drawn)} fps`;
+}
 function paintRate() {
   if (document.hidden) return;
   const el = $('vnc-rate');
@@ -564,13 +596,11 @@ function paintRate() {
     cls = 'ping bad';
     title = '';
   } else {
-    text = `${lastFps.toFixed(0)}fps · ${fmtLag(curFrameAge)} 前`;
+    text = `${streamRates && streamRates.drawn == null ? '收' : ''}${lastFps.toFixed(0)}fps · ${fmtLag(curFrameAge)} 前`;
     cls = 'ping ' + lvLagVnc(curFrameAge);
-    title = `本地帧率 ${lastFps.toFixed(1)} fps(每秒真正收到的画面帧数)`
-      + `，码率 ${lastKbs >= 1024 ? (lastKbs / 1024).toFixed(2) + ' MB/s'
-                                 : lastKbs.toFixed(0) + ' KB/s'}\n`
-      + `画面延时 ${fmtLag(curFrameAge)}：从服务端收到 x11vnc 的画面数据, 算到你这边`
-      + '显示出来。\n桌面静止时不会有新帧, 这个数就停在上一次的值。';
+    const frames = streamRates ? rateDetails() : `更新 ${lastFps.toFixed(1)} fps`;
+    title = `${frames} · ${lastKbs.toFixed(0)} KB/s · 估算帧龄 ${fmtLag(curFrameAge)}`;
+    if (streamMode && streamRtt != null) title += ` · 图传往返 ${Math.round(streamRtt)} ms`;
   }
   if (text !== lastRateText) { el.textContent = text; lastRateText = text; }
   if (cls !== lastRateCls) { el.className = cls; lastRateCls = cls; }
@@ -617,16 +647,44 @@ setInterval(paintRate, 300);
 
 setInterval(() => {
   const now = Date.now();
-  if (!rateAt) { rateAt = now; rateBytes0 = wsRxBytes; rateFrames0 = fbFrames; return; }
+  if (!rateAt) {
+    rateAt = now; rateBytes0 = wsRxBytes; rateFrames0 = fbFrames;
+    streamCli?.sampleRates?.(1);
+    return;
+  }
   const dt = (now - rateAt) / 1000;
   if (dt < 0.5) return;
   const fps = (fbFrames - rateFrames0) / dt;
   const kbs = (wsRxBytes - rateBytes0) / 1024 / dt;
   rateAt = now; rateBytes0 = wsRxBytes; rateFrames0 = fbFrames;
-  renderRate(fps, kbs);
+  streamRates = streamCli?.sampleRates?.(dt) ?? null;
+  renderRate(streamRates?.drawn ?? fps, streamRates ? streamRates.kbps * 1000 / 8192 : kbs);
+  const detail = $('stream-rates');
+  if (detail) detail.textContent = streamRates && connected
+    ? rateDetails() + ` · ${streamRates.kbps.toFixed(0)} kbps · RTT ${streamRtt == null ? '—' : Math.round(streamRtt) + ' ms'}`
+    : '';
   // 每秒把手机实测的端到端画面年龄回报给服务端, 供弱网自适应迅速压低码率
   if (streamMode && streamCli && connected && typeof curFrameAge === 'number' && typeof streamCli.sendAge === 'function') {
     streamCli.sendAge(curFrameAge);
+    if (mobile && streamRates && !document.hidden) {
+      const next = mobile.sample(activeStreamPreset, curFrameAge, streamRates.received,
+                                 streamRates.kbps, now);
+      if (next) {
+        retryPreset = next;
+        // 降档时丢弃旧 TCP 积压，升档也复用同一个连接生命周期。
+        connect();
+      }
+      return;
+    }
+    // TCP 仍在交付旧帧时，停帧检测不会触发。连续收到过旧画面才重连清除积压。
+    if (streamCli.opts?.watchDisplay && activeStreamPreset !== 'rescue' &&
+        (activeStreamPreset !== 'eco' || rescueAvailable) && !document.hidden) {
+      delayedSamples = fps > 0 && curFrameAge > 1500 ? delayedSamples + 1 : 0;
+      if (delayedSamples >= 3) {
+        showPadToast('画面积压，正在用' + lowerStreamPreset() + '重连');
+        connect();
+      }
+    }
   }
 }, 1000);
 
@@ -728,6 +786,7 @@ const SPECIAL = {
   left: [0xff51, 'ArrowLeft'], right: [0xff53, 'ArrowRight'],
   home: [0xff50, 'Home'], end: [0xff57, 'End'],
   pgup: [0xff55, 'PageUp'], pgdn: [0xff56, 'PageDown'],
+  prtsc: [0xff61, 'PrintScreen'],
 };
 
 // 粘滞修饰键: 按一次点亮, 下一次按键带上它, 用完自动熄灭
@@ -947,7 +1006,8 @@ kb.addEventListener('keydown', (e) => {
   }
   const map = { Enter: 'enter', Backspace: 'backspace', Escape: 'esc', Tab: 'tab',
     ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
-    Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pgup', PageDown: 'pgdn' };
+    Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pgup', PageDown: 'pgdn',
+    PrintScreen: 'prtsc' };
   const name = map[e.key];
   if (name) {
     e.preventDefault();                // 阻止软键盘再插入字符, 否则会发两遍
@@ -1989,11 +2049,11 @@ function onRemoteClipboard(text) {
 let activeStreamPreset = '';
 function applyQuality() {
   if (typeof streamMode !== 'undefined' && streamMode && streamCli) {
-    // 手动点「省流」直接锁 4G省流; 自动弱网时交给服务端 GCC 阶梯升降档(也可在严重拥堵时提示)
-    const want = S.dataSaver ? 'cellular'
+    // 手选或临时极弱网时，不能被旧省流设置反向提档。
+    const want = retryPreset || (S.streamPreset === 'eco' ? 'eco' : S.dataSaver ? 'cellular'
       : autoSaverLevel >= 2 ? 'cellular'
       : autoSaverLevel === 1 ? 'smooth'
-      : (S.streamPreset || 'ultra');
+      : (S.streamPreset || 'ultra'));
     if (want !== activeStreamPreset) {
       activeStreamPreset = want;
       streamCli.setPreset(want);
@@ -2012,8 +2072,17 @@ function applySaverUI() {
   // 旧「省流」按钮已移除; 4G/5G 弱网改由 5 档画质预设 + 服务端自动阶梯升降档统一接管
 }
 function updateAutoSaver(ms) {
-  // 仅保留供备用 VNC 模式自动降质与 network_error_check 兼容
-  if (typeof streamMode !== 'undefined' && streamMode) return;
+  if (typeof streamMode !== 'undefined' && streamMode) {
+    // 切回 Wi-Fi 可能没有 online 事件。连续三次网络和出图都恢复后再试原档。
+    if (!retryPreset || !connected || !streamCli?.opts?.watchDisplay || (!mobile && S.streamPreset === retryPreset)) return;
+    const fresh = Date.now() - streamCli.lastDisplayAt < 2000 && curFrameAge != null && curFrameAge < 250;
+    recoverySamples = ms < 150 && fresh ? recoverySamples + 1 : 0;
+    if (recoverySamples >= 3) {
+      selectMobile('');
+      connect();
+    }
+    return;
+  }
   const age = (lastFps > 0 && typeof curFrameAge === 'number') ? curFrameAge : 0;
   const metric = Math.max(ms, age);
   slowSamples = metric >= 400 ? slowSamples + 1 : 0;
@@ -2077,7 +2146,8 @@ function syncEngineUI() {
         : '当前: VNC 备用模式，点击切换回 H.264 极速流';
   }
   document.querySelectorAll('#set-stream-preset button').forEach((b) => {
-    b.classList.toggle('on', b.dataset.sp === (S.streamPreset || 'ultra'));
+    b.classList.toggle('on', b.dataset.sp === (retryPreset || S.streamPreset || 'ultra'));
+    if (b.dataset.sp === 'eco') b.textContent = retryPreset === 'rescue' ? '应急中 · 点回极弱网' : '极弱网';
   });
 }
 if ($('vnc-engine')) {
@@ -2109,9 +2179,14 @@ if ($('vnc-engine')) {
 }
 document.querySelectorAll('#set-stream-preset button').forEach((b) => {
   b.addEventListener('click', () => {
-    S.streamPreset = b.dataset.sp;
-    activeStreamPreset = S.streamPreset;
-    saveS();
+    const preset = b.dataset.sp;
+    if (b.hasAttribute('data-mobile')) {
+      selectMobile(preset);
+    } else {
+      selectMobile('');
+      S.streamPreset = preset;
+      saveS();
+    }
     syncEngineUI();
     if (streamMode && streamCli) {
       // 直接干净重建视频流连接: 自动杀旧 ffmpeg + 重建解码器, 无需手动刷新页面
@@ -2123,9 +2198,12 @@ document.querySelectorAll('#set-stream-preset button').forEach((b) => {
 // 打开设置面板时顺带探测服务端硬编信息, 显示给用户确认
 function refreshStreamInfo() {
   const note = $('stream-info-note');
-  fetch('/api/stream/info', { cache: 'no-store' }).then((r) => r.json()).then((j) => {
+  return fetchAbort('/api/stream/info', 8000).then((r) => r.json()).then((j) => {
     if (!j || !j.ok) return;
-    const prevRtc = webrtcReady;
+    rescueAvailable = !!j.presets?.rescue;
+    document.querySelectorAll('#set-stream-preset [data-mobile]').forEach(b => {
+      b.hidden = !j.presets?.[b.dataset.sp];
+    });
     webrtcReady = !!(j.webrtc && j.webrtc.ready);
     if (note) {
       const cap = detectStreamMode();
@@ -2137,11 +2215,11 @@ function refreshStreamInfo() {
       note.textContent = `编码: ${j.hwaccel ? 'Intel VAAPI 硬编' : 'libx264'} · 解码: ${cap ? cap.label : 'VNC'}`
         + ` · 活跃流 ${ss} / 编码进程 ${ff}${warn ? '（异常偏多，可点底部重启控制台清理）' : ''}`;
     }
-    if (!prevRtc && webrtcReady && S.engine === 'stream' && !connected) connect();
-  }).catch(() => {});
+    return j.presets;
+  }).catch(() => null);
 }
 syncEngineUI();
-refreshStreamInfo();
+const initialPresets = refreshStreamInfo();
 
 $('vnc-setbtn').addEventListener('click', () => {
   const p = $('set-panel');
@@ -2513,7 +2591,21 @@ noFocusSteal();   // 所有按钮都不抢焦点(否则点一下键, 软键盘�
   } catch (e) {}
 })();
 
-connect();        // 设置就绪后再连接(画质等偏好需先加载)
+// 普通入口不等待能力请求。移动专用链接先确认服务支持，避免旧版按高清兜底。
+if (new URLSearchParams(location.search).get('mobile') === '1' && S.engine === 'stream') {
+  initialPresets.then(presets => {
+    if (rfb || !wantConnected || document.hidden) return;
+    if (presets?.lite60 && presets?.mobile60) {
+      selectMobile('mobile60');
+      retryPreset = 'lite60';
+    } else {
+      retryPreset = 'eco';
+    }
+    connect();
+  });
+} else {
+  connect();
+}
 
 // ================= 电脑声音转发 =================
 // 采集的是**扬声器回环(monitor)**, 所以手机听到的是"电脑正在放的声音"
@@ -2984,6 +3076,13 @@ if ($('vnc-fs-kb')) {
   $('vnc-fs-kb').addEventListener('click', (e) => {
     e.stopPropagation();
     setKb(!kbOpen, !kbOpen);
+    fsShowUi();
+  });
+}
+if ($('vnc-fs-prtsc')) {
+  $('vnc-fs-prtsc').addEventListener('click', (e) => {
+    e.stopPropagation();
+    sendSpecial('prtsc');
     fsShowUi();
   });
 }
