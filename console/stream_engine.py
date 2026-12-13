@@ -1063,11 +1063,19 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
     except OSError:
         pass
 
+    # 本会话**自己拉起过**的 ffmpeg(切档会换新的)。
+    # 为什么不能只杀 state["proc"]: 淘汰旧会话的 _teardown 是异步线程, 可能在新会话已经
+    # 登记自己的 proc **之后**才跑, 于是把新会话的 ffmpeg 杀掉 -> 新流秒断 -> 客户端再连
+    # 一次(表现为刷新页面后 2 秒内连两次, 每次都重启编码器)。这里改成"只杀自己拉起的"。
+    owned = []
+
     def _kill_proc():
         with cfg_lock:
-            proc = state["proc"]
-            state["proc"] = None
-        if proc is not None:
+            procs = list(owned)
+            owned.clear()
+            if state.get("proc") in procs:
+                state["proc"] = None
+        for proc in procs:
             try:
                 proc.kill()
                 proc.wait(timeout=1.0)
@@ -1195,8 +1203,10 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 else:
                     prev_proc = state["proc"]
                     state["proc"] = proc
+                    owned.append(proc)          # 只认本会话拉起的进程
                     state["fps"] = fps
-                    if prev_proc is not None and prev_proc is not proc:
+                    # 切档时杀掉本会话的上一个 ffmpeg; 别的会话的进程绝不碰
+                    if prev_proc is not None and prev_proc is not proc and prev_proc in owned:
                         try:
                             prev_proc.kill()
                         except Exception:

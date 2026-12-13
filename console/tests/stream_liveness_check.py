@@ -42,6 +42,18 @@ def main():
     # 5) 保留 ping(用于穿过中间设备空闲超时), 但不能当判据
     assert "ws.ping()" in eng, "仍应定期发 ping"
 
+    # 6) 拆除必须按"本会话自己拉起的进程"来做。
+    #    淘汰旧会话的 _teardown 是异步线程, 可能在新会话登记 proc **之后**才跑;
+    #    如果它杀 state["proc"], 就会把新会话的 ffmpeg 杀掉 -> 新流秒断 -> 客户端再连一次
+    #    (刷新页面后 2 秒内连两次就是这么来的)。
+    assert re.search(r"owned = \[\]", eng), "缺会话私有的进程列表 owned"
+    assert re.search(r"owned\.append\(proc\)", eng), "拉起进程后没有登记到 owned"
+    assert re.search(r"procs = list\(owned\)", eng), "拆除应只取本会话的进程"
+    assert "proc = state[\"proc\"]\n            state[\"proc\"] = None" not in eng, \
+        "拆除仍在盲杀全局 state['proc'](会把新会话的进程杀掉)"
+    assert re.search(r"prev_proc in owned", eng), \
+        "切档杀上一个 ffmpeg 时也要确认它属于本会话"
+
     print("PASS: stream_liveness_check (任何往来都算活着 / 60s 才判死 / 客户端每 5s 发 hb)")
     return 0
 
