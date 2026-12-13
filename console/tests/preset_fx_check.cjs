@@ -60,7 +60,7 @@ for (let i = 1; i < amb.length; i++) {
     `档位越高环境动效应越快: tier ${i} (${amb[i]}s) 应快于 tier ${i - 1} (${amb[i - 1]}s)`);
 }
 
-// 5) 顶档必须是真彩色: 彩虹描边 + 彩虹文字(hsl(calc(--sp-hue ...)))
+// 5) 顶档必须是真彩色: 彩虹描边 + **彩虹字**(颜色做在字上, 不是字后面铺一层)
 const t7border = /button\[data-tier="7"\]::before \{([\s\S]*?)\n  \}\n/.exec(fx);
 assert(t7border, '缺顶档描边规则');
 assert(/hsl\(calc\(var\(--sp-hue\) \* 1deg \+ 0deg\)/.test(t7border[1]),
@@ -68,13 +68,31 @@ assert(/hsl\(calc\(var\(--sp-hue\) \* 1deg \+ 0deg\)/.test(t7border[1]),
 assert(/sp-hue/.test(t7border[1]), '顶档描边要同时转色相');
 const t7label = /button\.on\[data-tier="7"\] \.sp-label \{([\s\S]*?)\n  \}\n/.exec(fx);
 assert(t7label, '缺顶档文字规则');
-assert(/hsl\(195 95% 72%\)/.test(t7label[1]) && /hsl\(45 95% 72%\)/.test(t7label[1]),
-  '顶档文字应是彩虹渐变');
+const lab = t7label[1];
+// 必须真的"把颜色做到字上", 而不是给文字加一层彩色背景
+assert(/-webkit-background-clip: text/.test(lab) && /background-clip: text/.test(lab),
+  '彩虹字必须用 background-clip: text(颜色做在字形上)');
+assert(/color: transparent/.test(lab), '彩虹字需要 color: transparent 才能露出渐变');
+// 七段色环: 至少 7 个 hsl 停靠点, 且色相覆盖整圈
+const hues = [...lab.matchAll(/hsl\((\d+) 9[0-9]% /g)].map((m) => Number(m[1]));
+assert(hues.length >= 7, `顶档彩虹至少 7 段, 实际 ${hues.length}`);
+assert(Math.max(...hues) - Math.min(...hues) >= 300, `色相跨度要覆盖整圈, 实际 ${hues}`);
+// 流动: 位移循环(参考 rainbow-text 的做法)
+assert(/background-size: 200% auto/.test(lab), '彩虹字要 background-size: 200% auto 才能流动');
+assert(/animation: sp-rainbow/.test(lab), '缺彩虹流动动画');
+assert(/@keyframes sp-rainbow \{ to \{ background-position: 200% 0; \} \}/.test(fx),
+  'sp-rainbow 关键帧应为 background-position 位移');
+// 霓虹描边随色相走(看起来是"彩色的光")
+assert(/text-shadow: 0 0 10px hsla\(calc\(var\(--sp-hue\)/.test(lab),
+  '顶档文字应有随色相变化的霓虹光');
 
-// 6) 中高档要有增强(呼吸发光 / 星点极光)
+// 5b) 字后面不许铺彩色层(用户明确说"不是加字体背景")
+assert(!/::after/.test(fx), '动效里不该再有 ::after 极光层(那是"字体背景", 不是彩虹字)');
+assert(!/sp-drift|sp-sweep/.test(fx), '旧的扫光/极光关键帧应已删除');
+
+// 6) 中高档要有增强(呼吸外发光), 且是"光"不是"底"
 assert(/sp-breathe/.test(fx) && /@keyframes sp-breathe/.test(fx), '缺呼吸外发光');
-assert(/button\.on\[data-tier="7"\]::after/.test(fx), '缺星点/极光层');
-assert(/@keyframes sp-drift/.test(fx), '缺星点漂移关键帧');
+assert(/--fx-glow-a/.test(fx), '呼吸发光缺少光晕色变量');
 
 // 7) 减弱动效兜底
 assert(/@media \(prefers-reduced-motion: reduce\)/.test(html), '缺少 prefers-reduced-motion 兜底');

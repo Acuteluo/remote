@@ -244,41 +244,48 @@
     50%      { box-shadow: inset 0 0 34px -8px var(--fx-c2, #4da3ff), 0 0 16px -2px var(--fx-glow-a, transparent); }
   }
 
-  /* 文字扫光: 4 档起(金属感) */
-  #set-stream-preset button.on[data-tier="4"] .sp-label,
-  #set-stream-preset button.on[data-tier="5"] .sp-label,
-  #set-stream-preset button.on[data-tier="6"] .sp-label {
-    background-image: linear-gradient(100deg,
-      var(--fx-text, #dbeafe) 0 34%, var(--fx-shine, #fff) 50%, var(--fx-text, #dbeafe) 66% 100%);
-    background-size: 240% 100%; -webkit-background-clip: text; background-clip: text;
-    color: transparent; animation: sp-sweep var(--fx-sweep, 3.4s) linear infinite;
+  /* ---- 文字: 越高越"彩", 顶档是真正的彩虹字 ---- */
+  /* 彩色必须**做到字上**(background-clip: text), 不能在字后面铺一层彩色底 —— 那就成
+     "字体背景"了。参考社区做法(Motion.Lab 的 rainbow-text): 七段 hsl 彩虹 +
+     background-size 200% + 位移循环, 颜色就在字上流动。 */
+  @keyframes sp-rainbow { to { background-position: 200% 0; } }
+
+  /* 4 档: 冰蓝金属光泽(最克制的"彩") */
+  #set-stream-preset button.on[data-tier="4"] .sp-label {
+    background-image: linear-gradient(95deg,
+      #dbeafe 0%, #ffffff 18%, #93c5fd 34%, #e0f2fe 50%, #bfdbfe 68%, #ffffff 84%, #dbeafe 100%);
+    background-size: 200% auto; -webkit-background-clip: text; background-clip: text;
+    color: transparent; animation: sp-rainbow 4.2s linear infinite;
   }
-  @keyframes sp-sweep { from { background-position: 130% 0; } to { background-position: -30% 0; } }
-  /* 顶档文字也是彩虹 */
+  /* 5 档: 青 → 紫 → 品红 三色流动 */
+  #set-stream-preset button.on[data-tier="5"] .sp-label {
+    background-image: linear-gradient(95deg,
+      hsl(186 95% 68%), hsl(230 95% 72%), hsl(280 95% 74%), hsl(320 95% 72%),
+      hsl(280 95% 74%), hsl(230 95% 72%), hsl(186 95% 68%));
+    background-size: 200% auto; -webkit-background-clip: text; background-clip: text;
+    color: transparent; animation: sp-rainbow 3.4s linear infinite;
+    text-shadow: 0 0 8px hsla(230 95% 70%, .35);
+  }
+  /* 6 档: 彩虹(慢一档) */
+  #set-stream-preset button.on[data-tier="6"] .sp-label {
+    background-image: linear-gradient(90deg,
+      hsl(0 92% 66%), hsl(48 95% 62%), hsl(110 88% 58%), hsl(175 92% 58%),
+      hsl(230 92% 66%), hsl(285 92% 68%), hsl(330 92% 66%), hsl(0 92% 66%));
+    background-size: 200% auto; -webkit-background-clip: text; background-clip: text;
+    color: transparent; animation: sp-rainbow 3.6s linear infinite;
+    text-shadow: 0 0 9px hsla(285 92% 66%, .35);
+  }
+  /* 7 档(原画120): **全彩彩虹字** —— 七段 hsl 循环 + 更快的流动 + 随色相变化的霓虹描边 */
   #set-stream-preset button.on[data-tier="7"] .sp-label {
-    background-image: linear-gradient(100deg,
-      hsl(195 95% 72%), hsl(265 95% 74%), hsl(330 95% 72%), hsl(45 95% 72%), hsl(195 95% 72%));
-    background-size: 300% 100%;
-    animation: sp-sweep 2.4s linear infinite;
+    background-image: linear-gradient(90deg,
+      hsl(0 95% 68%), hsl(45 98% 64%), hsl(95 90% 58%), hsl(150 92% 56%),
+      hsl(195 95% 60%), hsl(250 95% 70%), hsl(300 95% 70%), hsl(345 95% 68%), hsl(0 95% 68%));
+    background-size: 200% auto; -webkit-background-clip: text; background-clip: text;
+    color: transparent; animation: sp-rainbow 2.4s linear infinite;
+    text-shadow: 0 0 10px hsla(calc(var(--sp-hue) * 1deg), 95% 65%, .5);
   }
 
-  /* 极光+星点(5 档起; 顶档最强) */
-  #set-stream-preset button.on[data-tier="5"]::after,
-  #set-stream-preset button.on[data-tier="6"]::after,
-  #set-stream-preset button.on[data-tier="7"]::after {
-    content: ""; position: absolute; inset: -40%; z-index: 1; pointer-events: none;
-    opacity: var(--fx-spark, .5);
-    background-image:
-      radial-gradient(circle at 20% 30%, hsla(calc(var(--sp-hue) * 1deg), 95%, 62%, .45), transparent 45%),
-      radial-gradient(circle at 76% 66%, hsla(calc(var(--sp-hue) * 1deg + 120deg), 95%, 62%, .40), transparent 45%),
-      radial-gradient(circle at 44% 84%, hsla(calc(var(--sp-hue) * 1deg + 240deg), 95%, 62%, .35), transparent 42%),
-      radial-gradient(circle at 22% 32%, #fff 0 1px, transparent 1.6px),
-      radial-gradient(circle at 68% 58%, #7dd3fc 0 1px, transparent 1.6px),
-      radial-gradient(circle at 41% 78%, #fbbf24 0 1px, transparent 1.6px),
-      radial-gradient(circle at 86% 24%, #fff 0 1px, transparent 1.6px);
-    animation: sp-drift var(--fx-drift, 7s) linear infinite, sp-hue 6s linear infinite;
-  }
-  @keyframes sp-drift { to { transform: rotate(360deg); } }
+
 
   /* ---- 每级配色/速度: 越高越快越彩, 但每级都有动画 ---- */
   #set-stream-preset button[data-tier="0"] { --fx-c1: #3d5570; --fx-c2: #2b3a4d; --fx-amb: .10;
@@ -291,18 +298,14 @@
     --fx-amb-spin: 26s; --fx-spin: 9s; --fx-pulse: 3.6s;
     --fx-glow-a: rgba(34, 211, 238, .35); }
   #set-stream-preset button[data-tier="4"] { --fx-c1: #22d3ee; --fx-c2: #60a5fa; --fx-c3: #a5b4fc;
-    --fx-amb: .20; --fx-amb-spin: 24s; --fx-spin: 7s; --fx-sweep: 3.8s; --fx-pulse: 3.2s;
-    --fx-text: #e0f2fe; --fx-shine: #ffffff; --fx-glow-a: rgba(96, 165, 250, .38); }
+    --fx-amb: .20; --fx-amb-spin: 24s; --fx-spin: 7s; --fx-pulse: 3.2s; --fx-glow-a: rgba(96, 165, 250, .38); }
   #set-stream-preset button[data-tier="5"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #f0abfc;
-    --fx-amb: .22; --fx-amb-spin: 22s; --fx-spin: 5.4s; --fx-sweep: 3.2s; --fx-pulse: 2.9s;
-    --fx-spark: .5; --fx-drift: 8s; --fx-text: #e0f7ff; --fx-shine: #f5d0fe;
+    --fx-amb: .22; --fx-amb-spin: 22s; --fx-spin: 5.4s; --fx-pulse: 2.9s;
     --fx-glow-a: rgba(168, 85, 247, .4); }
   #set-stream-preset button[data-tier="6"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #fbbf24;
-    --fx-amb: .26; --fx-amb-spin: 20s; --fx-spin: 3.8s; --fx-sweep: 2.6s; --fx-pulse: 2.5s;
-    --fx-spark: .6; --fx-drift: 6.5s; --fx-text: #fef9c3; --fx-shine: #fff;
+    --fx-amb: .26; --fx-amb-spin: 20s; --fx-spin: 3.8s; --fx-pulse: 2.5s;
     --fx-glow-a: rgba(251, 191, 36, .4); }
-  #set-stream-preset button[data-tier="7"] { --fx-amb: .32; --fx-amb-spin: 16s; --fx-spin: 2.2s;
-    --fx-sweep: 2.4s; --fx-pulse: 2.2s; --fx-spark: .75; --fx-drift: 5s;
+  #set-stream-preset button[data-tier="7"] { --fx-amb: .32; --fx-amb-spin: 16s; --fx-spin: 2.2s; --fx-pulse: 2.2s;
     --fx-glow-a: rgba(34, 211, 238, .5); }
 
   @media (prefers-reduced-motion: reduce) {
