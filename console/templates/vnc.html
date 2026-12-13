@@ -110,6 +110,13 @@
   @keyframes fs-ripple-out { 0% { transform: scale(.4); opacity: .95; } 100% { transform: scale(1.6); opacity: 0; } }
   /* H.264 视频流画面元素 */
   #screen .stream-media { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  /* 画面锐化(可关): 手机上大比例降采样是双线性, 细笔画被平均掉会发虚。
+     这里用 SVG feConvolveMatrix 在**合成阶段**做一次 3x3 反锐化, GPU 代价可忽略,
+     不碰码率/分辨率。离线标定(2880→1236 双线性 vs 理想 lanczos):
+       SSIM 0.9935 -> 0.9967, 边缘能量 26.5 -> 27.9(理想 27.5)。
+     核 = (1+a)*center - a*gauss3x3, a≈0.5; 即 [−1/32,−1/16,−1/32 …]。 */
+  #screen .stream-media { filter: url(#meow-usm); }
+  body.no-sharpen #screen .stream-media { filter: none; }
 
   /* 连接维护 */
   #vnc-clients { font-size: 12px; color: var(--fg); font-variant-numeric: tabular-nums; }
@@ -243,6 +250,18 @@
 </style>
 </head>
 <body class="vnc-page">
+<!-- 画面锐化滤镜(见 CSS 里 #screen .stream-media)。3x3 反锐化, 强度按离线标定取 0.5:
+     核 = (1+a)*中心 - a*高斯3x3。preserveAlpha=false, 边缘外插用 clamp。 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <filter id="meow-usm" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+      <feConvolveMatrix order="3" preserveAlpha="true" edgeMode="clamp"
+        kernelMatrix="-0.03125 -0.0625 -0.03125
+                      -0.0625  1.375   -0.0625
+                      -0.03125 -0.0625 -0.03125" />
+    </filter>
+  </defs>
+</svg>
 <div class="topbar">
   <a class="back" href="/home" title="返回" aria-label="返回">‹</a>
   <span class="logo link-state">远程桌面</span>
@@ -356,14 +375,16 @@
   <div id="set-panel" style="display:none;position:absolute;right:8px;top:8px;width:302px;
        max-height:calc(100% - 16px);overflow-y:auto;
        background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;z-index:70">
-    <div class="setrow" style="display:block"><span>画质档位（名称-码率-画面宽度）</span>
+    <div class="setrow" style="display:block"><span>画质档位（名称 · 码率 · 画面宽度，按码率从高到低）</span>
       <div class="seg sp" id="set-stream-preset">
-        <button data-sp="native" title="60fps · 16Mbps · 2880×1920（原始分辨率）">原画60 · 2880×1920 · 16M</button>
-        <button data-sp="ultra" title="60fps · 10Mbps · 1920×1280（宽上限 1920）">极速60 · 1920×1280 · 10M</button>
-        <button data-sp="mobile60" title="60fps · 3.5Mbps · 1600×1066（宽上限 1600）">移动60 · 1600×1066 · 3.5M</button>
-        <button data-sp="lite60" title="60fps · 1.8Mbps · 960×640（宽上限 960）">省流60 · 960×640 · 1.8M</button>
-        <button data-sp="cellular" title="24fps · 750kbps · 1152×768（宽上限 1152）">省流24 · 1152×768 · 750k</button>
-        <button data-sp="eco" title="20fps · 220kbps · 720×480（宽上限 720）">极弱20 · 720×480 · 220k</button>
+        <button data-sp="native120" data-hi title="120fps · 32Mbps · 2880×1920（跑满 120Hz 面板；解不了会自动退回原画60）" hidden>原画120 · 32M · 2880×1920</button>
+        <button data-sp="native" title="60fps · 24Mbps · 2880×1920（原始分辨率，锐度已提高）">原画60 · 24M · 2880×1920</button>
+        <button data-sp="ultra90" data-hi title="90fps · 16Mbps · 1920×1280（高刷；解不了会自动退回极速60）" hidden>极速90 · 16M · 1920×1280</button>
+        <button data-sp="ultra" title="60fps · 14Mbps · 1920×1280（宽上限 1920）">极速60 · 14M · 1920×1280</button>
+        <button data-sp="mobile60" title="60fps · 5Mbps · 1600×1066（宽上限 1600，中继默认档）">移动60 · 5M · 1600×1066</button>
+        <button data-sp="lite60" title="60fps · 2.4Mbps · 960×640（宽上限 960）">省流60 · 2.4M · 960×640</button>
+        <button data-sp="cellular" title="24fps · 900kbps · 1152×768（宽上限 1152）">省流24 · 900k · 1152×768</button>
+        <button data-sp="eco" title="20fps · 250kbps · 720×480（宽上限 720）">极弱20 · 250k · 720×480</button>
       </div>
     </div>
     <div class="setrow"><span>光标大小</span>
@@ -449,6 +470,11 @@
     <p class="setnote">开启时：点一次聚焦输入框，停顿约 0.5 秒再点同一处自动弹出手机键盘，再点一次收回；关闭后只通过工具栏或全屏菜单的「键盘」按钮开关。</p>
     <label class="setrow"><span>触控板提示文字</span>
       <input type="checkbox" id="set-hints"></label>
+    <label class="setrow"><span>画面锐化（文字更清楚）</span>
+      <input type="checkbox" id="set-sharpen"></label>
+    <p class="setnote">手机上把 2880 的画面缩到屏幕宽度时，浏览器是双线性降采样，细笔画会被
+      平均掉。这里在合成阶段补一次轻度反锐化（GPU 上的 3×3 卷积，不花带宽、不改码率）。
+      如果觉得画面发"硬"或者帧率掉了，关掉即可。</p>
     <label class="setrow"><span>Dock 贴到底边就弹出(推荐开)</span>
       <input type="checkbox" id="set-dock"></label>
     <div class="setrow"><span>Dock 弹出延迟</span>

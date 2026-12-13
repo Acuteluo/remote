@@ -361,6 +361,7 @@ def sec_judgement():
     print("【F】遗留连接判据(用合成 ss 输出验, 不碰真实服务)")
     sys.path.insert(0, os.path.dirname(HERE))
     import server                                    # noqa: E402
+    import vncproxy                                  # noqa: E402  (桥接状态已拆到这里)
 
     fake = (
         "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
@@ -378,7 +379,7 @@ def sec_judgement():
     real_run = server.subprocess.run
     server.subprocess.run = lambda *a, **k: R()
     try:
-        socks = server.vnc_client_sockets()
+        socks = vncproxy.vnc_client_sockets()
         ports = sorted(s["port"] for s in socks)
         chk("只数'客户端 -> x11vnc'方向的 ESTAB", ports == ["41001", "41002"],
             f"{ports}")
@@ -388,14 +389,14 @@ def sec_judgement():
             any("pid=999" in s["owner"] for s in socks),
             str([s["owner"][:28] for s in socks]))
 
-        real_bridges = server._vnc_bridges
-        server._vnc_bridges = [[time.time(), lambda: None, "41001"]]
-        foreign = server.vnc_foreign_sockets(socks)
+        real_bridges = vncproxy._vnc_bridges
+        vncproxy._vnc_bridges = [[time.time(), lambda: None, "41001"]]
+        foreign = vncproxy.vnc_foreign_sockets(socks)
         chk("登记过的端口不算遗留", [s["port"] for s in foreign] == ["41002"],
             f"遗留={[s['port'] for s in foreign]}")
-        server._vnc_bridges = [[time.time(), lambda: None, None]]
-        chk("端口没记下时不乱判(空)", server.vnc_foreign_sockets(socks) == [])
-        server._vnc_bridges = real_bridges
+        vncproxy._vnc_bridges = [[time.time(), lambda: None, None]]
+        chk("端口没记下时不乱判(空)", vncproxy.vnc_foreign_sockets(socks) == [])
+        vncproxy._vnc_bridges = real_bridges
     finally:
         server.subprocess.run = real_run
 

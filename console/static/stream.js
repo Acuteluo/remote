@@ -749,7 +749,9 @@ export class LowLatencyAudioPlayer {
     this.nextPlayTime = 0;
     this.readyFired = false;
     this.stopped = false;
-    this.lastAt = 0;          // 最近一次收到 PCM 的时刻(看门狗用)
+    this.lastAt = 0;          // 最近一次收到音频包的时刻(看门狗用)
+    this.opus = false;        // 当前是不是 Opus 通道(解不了会自动退回 PCM)
+    this.dec = null;          // WebCodecs AudioDecoder
   }
 
   sinceLastPcm() {
@@ -836,6 +838,7 @@ export class LowLatencyAudioPlayer {
           if (msg.t === 'meta') {
             this.sampleRate = msg.sampleRate || 24000;
             this.channels = msg.channels || 1;
+            if (msg.codec === 'opus') this._initOpusDecoder();
           } else if (msg.t === 'err') {
             this.opts.onError?.(msg.d || '音频流错误');
           }
@@ -846,6 +849,22 @@ export class LowLatencyAudioPlayer {
         if (!this.readyFired) {
           this.readyFired = true;
           this.opts.onReady?.();
+        }
+        if (this.opus && this.dec) {
+          // 一个 WS 帧 = 一个 Opus 帧(20ms)。时间戳用到达时刻: 抖动缓冲自己按
+          // nextPlayTime 排序, 这里不需要媒体时间轴。
+          this.lastAt = Date.now();
+          try {
+            this.dec.decode(new window.EncodedAudioChunk({
+              type: 'key',
+              timestamp: Math.round(performance.now() * 1000),
+              data: ev.data,
+            }));
+          } catch (e) {
+            this._dropOpus();
+            this._schedulePcmFallbackHint();
+          }
+          return;
         }
         this._schedulePcm(ev.data);
       }
@@ -862,20 +881,83 @@ export class LowLatencyAudioPlayer {
     return true;
   }
 
+  _initOpusDecoder() {
+    if (this.dec || typeof window === 'undefined' || !window.AudioDecoder) {
+      this.opus = false;
+      return;
+    }
+    try {
+      const dec = new window.AudioDecoder({
+        output: (data) => this._onAudioData(data),
+        error: () => {
+          // 解码器报错(设备不支持/流不对): 放弃 Opus, 由调用方重连回 PCM
+          if (this.dec === dec) this._dropOpus();
+          this.opts.onOpusFailed?.();
+        },
+      });
+      dec.configure({
+        codec: 'opus',
+        sampleRate: this.sampleRate || 48000,
+        numberOfChannels: 1,
+      });
+      this.dec = dec;
+      this.opus = true;
+    } catch (e) {
+      this.opus = false;
+      this.dec = null;
+    }
+  }
+
+  _dropOpus() {
+    this.opus = false;
+    const d = this.dec;
+    this.dec = null;
+    if (d) { try { d.close(); } catch (e) {} }
+  }
+
+  // 提示上层重连(它会改用 PCM 地址再来一次; 服务端不认 opus 时本来就直接给 PCM)
+  _schedulePcmFallbackHint() {
+    this.opts.onPcmFallback?.();
+  }
+
+  _onAudioData(data) {
+    try {
+      const frames = data.numberOfFrames;
+      const rate = data.sampleRate || this.sampleRate || 48000;
+      if (frames) {
+        const f32 = new Float32Array(frames);
+        try {
+          data.copyTo(f32, { planeIndex: 0, format: 'f32-planar' });
+        } catch (e) {
+          data.copyTo(f32, { planeIndex: 0 });
+        }
+        this._enqueue(f32, rate);
+      }
+    } finally {
+      try { data.close(); } catch (e) {}
+    }
+  }
+
   _schedulePcm(ab) {
+    const samples = ab.byteLength >> 1;
+    if (!samples) return;
+    const i16 = new Int16Array(ab, 0, samples);
+    const f32 = new Float32Array(samples);
+    for (let i = 0; i < samples; i++) f32[i] = i16[i] / 32768;
+    this._enqueue(f32, this.sampleRate);
+  }
+
+  // PCM / Opus 解出来的 Float32 都从这里进抖动缓冲
+  _enqueue(samples, rate) {
     this.lastAt = Date.now();
     const ctx = this.ctx;
-    if (!ctx || ctx.state === 'closed') return;
+    if (!ctx || ctx.state === 'closed' || !samples.length) return;
     if (ctx.state === 'suspended') {
       const p = ctx.resume();
       if (p && p.catch) p.catch(() => {});
     }
-    const samples = ab.byteLength >> 1;
-    if (!samples) return;
-    const i16 = new Int16Array(ab, 0, samples);
-    const buf = ctx.createBuffer(1, samples, this.sampleRate);
-    const ch = buf.getChannelData(0);
-    for (let i = 0; i < samples; i++) ch[i] = i16[i] / 32768;
+    const buf = ctx.createBuffer(1, samples.length, rate || this.sampleRate);
+    buf.getChannelData(0).set(samples);
 
     const now = ctx.currentTime;
     // 目标缓冲 65ms; 落伍或积压超过 220ms 时直接拉齐到 65ms, 永不累积延迟
@@ -892,6 +974,7 @@ export class LowLatencyAudioPlayer {
   stop() {
     this.stopped = true;
     this.readyFired = false;
+    this._dropOpus();
     if (this.ws) {
       const w = this.ws;
       this.ws = null;

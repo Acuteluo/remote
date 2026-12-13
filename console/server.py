@@ -5,17 +5,45 @@
 # 的 8390 流量镜像进来(外网只暴露这一个端口)。远程桌面链路:
 #   浏览器 noVNC --WebSocket(/ws/vnc)--> 本进程 --原始RFB--> x11vnc(仅回环:5900) --> X11 :0
 # 依赖: 仅 Python3 标准库; 前端资源已本地化在 static/vendor/。
+#
+# ---------------------------------------------------------------- 模块划分
+# 这个文件原来是 6500 行的单体, 已按"领域库 / 应用核心"拆开。**改代码前先看这里**:
+#
+#   领域库(无进程级状态, 可以放心复用/单元测试):
+#     conf.py       路径、端口默认值、config.json 读写、审计日志
+#     netinfo.py    链路判定(直连/中继/DERP)、访问者标识、tailscale peer 解析
+#     auth.py       凭据(盐+sha256)、登录限速、会话 token；**SECRET/AUTH 归它所有**
+#     xenv.py       X11/DBus 会话环境、屏幕尺寸、gnome 设置、ffmpeg 二进制选择
+#     clip.py       系统剪贴板(xclip 子进程 + 临时文件)
+#     xinput.py     X11 输入注入(键鼠/滚轮/组合键)、打字、输入法门禁、粘贴投递
+#     media.py      相机采集 + 系统音频(源选择、静音空设备、低延迟会话、多路复用 hub)
+#     term.py       Web 终端(pty 进程 + WS 桥)
+#     wsproto.py    最小 RFC6455 WebSocket 实现(阻塞式, 每连接一线程)
+#
+#   进程级状态与基础设施:
+#     state.py      PORT/VNC_PORT/BIND/LOCAL_EXTRAS 的唯一来源(读写都走 state.X,
+#                   不要 `from state import X` 拷副本 —— 拷了命令行改端口就不生效)
+#     vncproxy.py   noVNC <-> x11vnc 原始 RFB 转发、桥接登记、客户端统计、遗留连接巡检
+#     collector.py  系统状态采样(CPU/内存/磁盘/进程/网络/桌面/告警) + 图标/窗口查找
+#
+#   应用核心(留在本文件, 因为它是"路由 + 进程生命周期"本身):
+#     Collector 实例、COLLECTOR 预热
+#     Handler       HTTP 路由(55 条) + 静态资源 + 登录态 + 设置项读写; 它横向依赖
+#                   上面所有模块(实测 51 个模块级名字), 单独拆出去会形成一张环形依赖网,
+#                   所以它和 main() 一起留在这里 —— 这是"路由层", 不是杂物堆。
+#     ws_status_push / ws_cam 之外的推送、main() 启动/信号/自检。
+#
+# 两条纪律:
+#   1. **不要在模块之间复制可变状态**。谁的模块级变量就归谁; 别的模块要用就
+#      `import 那个模块` 然后读 `模块.变量`(这样改密码/换端口才不会被旧副本挡住)。
+#   2. 纯逻辑往领域库里放; 只有"需要进程级单例(Collector/路由/桥)"才进本文件。
+#      本文件应当随重构继续变小, 而不是变大。
 
 import atexit
 import base64
 import collections
-import ctypes
-import concurrent.futures
-import fcntl
-import glob
 import gzip
 import hashlib
-import hmac
 import http.server
 import json
 import os
@@ -25,20 +53,37 @@ import secrets
 import shutil
 import signal
 import socket
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
 from email.utils import formatdate
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-STATIC_DIR = os.path.join(BASE_DIR, "static")
-TEMPLATE_DIR = os.path.join(BASE_DIR, "templates")
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
+# 本文件被拆成多个模块后, 这里必须先把自己的目录放进 sys.path, 再做本地 import ——
+# 否则 `import server`(不是 python3 server.py)时, 下面的 from conf import 会找不到模块。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from conf import (  # noqa: E402  (拆分自本文件)
+    DEFAULT_PORT as DEFAULT_PORT,
+    BASE_DIR as BASE_DIR,
+    STATIC_DIR as STATIC_DIR,
+    TEMPLATE_DIR as TEMPLATE_DIR,
+    DATA_DIR as DATA_DIR,
+    AUTH_FILE as AUTH_FILE,
+    AUDIT_FILE as AUDIT_FILE,
+    CONFIG_FILE as CONFIG_FILE,
+    DEFAULT_CONFIG as DEFAULT_CONFIG,
+    _cfg_lock as _cfg_lock,
+    load_config as load_config,
+    save_config as save_config,
+    _resolve_port as _resolve_port,
+    ensure_config as ensure_config,
+    audit as audit,
+)
+
 import traffic_history
 try:
     import stream_engine as STREAM_ENGINE
@@ -53,7 +98,6 @@ except Exception:
 # **一切运行产生的东西都落在这里**: 凭据/密钥、审计日志、配置、剪贴板临时文件。
 # 好处: 备份就是拷一个目录、清空就是删一个目录、.gitignore 只要一条 data/。
 # 代码本身(static/templates/server.py)保持只读, 干净可分。
-DATA_DIR = os.path.join(BASE_DIR, "data")
 try:
     os.makedirs(DATA_DIR, exist_ok=True)
 except OSError:
@@ -63,27 +107,18 @@ except OSError:
 # 优先级: 命令行(--port/--bind) > 环境变量(MEOW_PORT/MEOW_BIND) >
 #         data/config.json(port/vncPort/bind) > 默认值
 # 换端口不用改代码: 写进 data/config.json 重启即可, 或 `--port 9000`。
-DEFAULT_PORT = 8390
-DEFAULT_VNC_PORT = 5900
-DEFAULT_BIND = "127.0.0.1"      # 只听回环; 外网访问走 lan_forward.py 镜像
 
 # ---- 静态资源传输优化（2026-09-16）----
 # 背景: noVNC 要加载 50 个 ES 模块、源码共 542 KB。原来每个文件都是
 # "Cache-Control: no-cache + 不压缩 + 没有 ETag" —— 浏览器连 304 都做不了,
 # **每次进页面都要完整重下这 542 KB**; 在 54ms 往返的链路上光这一项就 >1 秒。
 # 现在: vendor 目录长期缓存(第三方库内容永不变) + 全部文本资源 gzip + 其余走 ETag/304。
-VENDOR_DIR = os.path.realpath(os.path.join(STATIC_DIR, "vendor")) + os.sep
+from conf import VENDOR_DIR as VENDOR_DIR, BUILT_BUNDLE as BUILT_BUNDLE, _GZIP_OK as _GZIP_OK  # noqa: E402  (拆分自本文件, 见 conf.py)
 # 我们自己用 esbuild 打出来的 noVNC 包(542KB 源码 → 180KB, 51 个请求 → 1 个)。
 # 它**可能会重新生成**, 所以不能跟着 vendor 一起 immutable —— 否则手机上会一直
 # 用旧的那份。走 no-cache + ETag: 一个 304 往返, 很便宜且不会出错。
-BUILT_BUNDLE = os.path.realpath(
-    os.path.join(STATIC_DIR, "vendor", "novnc-bundle.js"))
-_GZIP_OK = ("text/", "application/json", "image/svg+xml")
 _gzip_cache = {}                    # (path, mtime, size) -> gzip 后的字节
 _gzip_lock = threading.Lock()
-AUTH_FILE = os.path.join(DATA_DIR, "auth.json")
-SECRET_FILE = os.path.join(DATA_DIR, ".secret")
-AUDIT_FILE = os.path.join(DATA_DIR, "audit.log")
 
 # ---------------------------------------------------------------- 全局配置
 # 存在**电脑**上的 config.json, 和"只跟这台手机有关"的设置(画质/触控板/滚动,
@@ -97,117 +132,30 @@ AUDIT_FILE = os.path.join(DATA_DIR, "audit.log")
 # 启动时读一次; 之后文件 mtime 变了就重读 —— 手改文件也能即时生效, 不用重启。
 # 注意: save_config 只认 DEFAULT_CONFIG 里有的键(防脏数据), 新设置**必须**加进来,
 # 否则 POST 会"看着成功"但什么都没存(2026-09-22 加 brightness 时就踩了这个)。
-CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
-DEFAULT_CONFIG = {"typeMode": "auto", "typeBatch": 80, "typeDelayMs": 20,
-                  "volume": 100, "brightness": 100, "themeAcc": "#4da3ff",
-                  # 自定义背景: 面板透明度 / 底图暗化 / 模糊(见 render() 注入的 CSS)
-                  "bgTrans": 35, "bgDim": 45, "bgBlur": 0,
-                  # 声音去向: pc=电脑也响(默认) / silent=只发手机(电脑静音, 走虚拟输出)
-                  "audioOut": "pc",
-                  # 进"模拟输出"前的电脑音量, 切回来时恢复(见 _restore_pre_silent_volume)
-                  "preSilentVol": None,
-                  # 主页各信息面板的折叠状态: {卡片id: true=已折叠}。
-                  # 存服务端(而不是 localStorage)是为了换设备也一致 —— 和主题色/
-                  # 背景一样属于"这台电脑的偏好"。
-                  "collapsed": {},
-                  # 端口也归配置管(命令行 --port / 环境变量 MEOW_PORT 优先级更高):
-                  # port = 控制台对外端口; vncPort = x11vnc 的内部 RFB 端口。
-                  "port": DEFAULT_PORT, "vncPort": DEFAULT_VNC_PORT,
-                  # 按窗口类名记住用户选过的投递方式。VSCode 这类"类名是 code、
-                  # 但编辑器里 Ctrl+V 正常、集成终端里不行"的应用, 光看类名分不出来,
-                  # 只能靠"用户手动选一次 -> 按类名记住"。
-                  "modeByClass": {}}
-_cfg_lock = threading.RLock()
-_cfg_mtime = -1
-_cfg_data = dict(DEFAULT_CONFIG)
 
 
-def load_config():
-    global _cfg_mtime, _cfg_data
-    with _cfg_lock:
-        try:
-            mt = os.stat(CONFIG_FILE).st_mtime_ns
-        except OSError:
-            return dict(_cfg_data)
-        if mt == _cfg_mtime:
-            return dict(_cfg_data)
-        try:
-            with open(CONFIG_FILE) as f:
-                d = json.load(f)
-            if isinstance(d, dict):
-                merged = dict(DEFAULT_CONFIG)
-                for k in DEFAULT_CONFIG:
-                    if k in d and d[k] is not None:
-                        merged[k] = d[k]
-                _cfg_data = merged
-        except (OSError, ValueError) as e:
-            audit("cfg", f"读取 config.json 失败(沿用旧值): {e}")
-        _cfg_mtime = mt
-        return dict(_cfg_data)
 
 
-def save_config(patch):
-    global _cfg_mtime, _cfg_data
-    with _cfg_lock:
-        d = load_config()
-        for k, v in (patch or {}).items():
-            if k in DEFAULT_CONFIG and v is not None:
-                d[k] = v
-        tmp_path = None
-        try:
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=".config.", suffix=".tmp", dir=os.path.dirname(CONFIG_FILE))
-            with os.fdopen(fd, "w") as f:
-                json.dump(d, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, CONFIG_FILE)
-            tmp_path = None
-        except OSError as e:
-            return False, str(e), d
-        finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-        # Read-modify-write is serialized, and replacement makes readers see either
-        # the old complete JSON or the new complete JSON, never a partially written file.
-        try:
-            _cfg_mtime = os.stat(CONFIG_FILE).st_mtime_ns
-        except OSError:
-            _cfg_mtime = -1
-        _cfg_data = d
-        return True, "ok", d
 
 
-def _resolve_port(cli, env_key, cfg_key, default, lo=1024, hi=65535):
-    """端口: 命令行 > 环境变量 > config.json > 默认值。值不合法就退回默认。"""
-    for v in (cli, os.environ.get(env_key, "")):
-        v = (v or "").strip()
-        if v:
-            try:
-                n = int(v)
-                if lo <= n <= hi:
-                    return n
-            except ValueError:
-                pass
-    try:
-        n = int(load_config().get(cfg_key))
-        if lo <= n <= hi:
-            return n
-    except (TypeError, ValueError):
-        pass
-    return default
 
 
-# 命令行参数在 main() 里解析后回填, 所以这里读的是"运行时可覆盖的初值"
-_CLI_ARGS = {}
-PORT = _resolve_port(None, "MEOW_PORT", "port", DEFAULT_PORT)
-VNC_PORT = _resolve_port(None, "MEOW_VNC_PORT", "vncPort", DEFAULT_VNC_PORT)
-BIND = (os.environ.get("MEOW_BIND") or "").strip() or DEFAULT_BIND
+# 命令行参数在 main() 里解析后回填; 端口/绑定地址的唯一来源是 state.py
+# (读写一律 state.PORT / state.VNC_PORT / state.BIND, 不要拷成本模块的变量)
+import state
 
-SESSION_TTL = 90 * 86400          # 90 天滑动过期
+from auth import (  # noqa: E402  (拆分自本文件)
+    need_setup as need_setup,
+    setup_credentials as setup_credentials,
+    check_login as check_login,
+    change_password as change_password,
+    rate_limited as rate_limited,
+    record_login as record_login,
+    make_token as make_token,
+    parse_token as parse_token,
+    SESSION_TTL as SESSION_TTL,
+)
+
 COOKIE_NAME = "meow_session"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # 本进程的启动标识, 每次重启都会变。前端"清理并重启"靠它判断"服务真的换了进程",
@@ -215,332 +163,78 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # **旧进程**在应答, 那时 reload 会正好撞进重启窗口, 页面直接打不开(用户报的 bug)。
 BOOT_ID = secrets.token_hex(4)
 _BOOT_AT = time.time()          # 进程起来的大致时刻(自检里报"已跑多久"用)
-CLK_TCK = os.sysconf("SC_CLK_TCK") or 100
-PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+from collector import Collector as Collector, find_icon as find_icon, _ICON_CACHE_DIR as _ICON_CACHE_DIR, _ICON_ROOTS as _ICON_ROOTS, icon_scaled as icon_scaled  # noqa: E402  (拆分自本文件, 见 collector.py)
 
-MAX_TERMINALS = 4
 
 # ---------------------------------------------------------------- 基础设施
 
-def _who(handler):
-    """日志里想看到"谁连的": 客户端 IP + 截断的 User-Agent。
-
-    只记 IP 的话, 同一台手机上分不出是哪个浏览器/是不是微信内置; 整串 UA 又太长,
-    把日志刷得没法看 —— 所以头 44 个字符 + 省略号。
-    """
-    try:
-        ip = handler.client_address[0]
-    except (AttributeError, IndexError):
-        ip = "?"
-    ua = (handler.headers.get("User-Agent") or "").strip() if hasattr(handler, "headers") else ""
-    if len(ua) > 46:
-        ua = ua[:44] + "..."
-    return "%s%s" % (ip, (" · " + ua) if ua else "")
+from netinfo import (  # noqa: E402  (拆分自本文件)
+    _who as _who,
+    link_path_info as link_path_info,
+)
 
 
-def _client_ip(handler):
-    """tailscale serve 会把请求代理到 127.0.0.1, 真实来源在 X-Forwarded-For。"""
-    try:
-        xff = (handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    except Exception:
-        xff = ""
-    if xff:
-        return xff
-    try:
-        return handler.client_address[0]
-    except (AttributeError, IndexError):
-        return "?"
 
 
-_PATH_PEERS = {"at": 0.0, "data": None, "self": set()}
 
 
-def _ts_peers():
-    """缓存 5 秒的 tailscale 对端表, 避免每请求都 fork 一次。"""
-    now = time.time()
-    if _PATH_PEERS["data"] is not None and now - _PATH_PEERS["at"] < 5:
-        return _PATH_PEERS["data"]
-    peers = {}
-    self_ips = set()
-    try:
-        r = subprocess.run(["tailscale", "status", "--json"], capture_output=True,
-                           text=True, timeout=4)
-        data = json.loads(r.stdout or "{}")
-        for p in (data.get("Peer") or {}).values():
-            for a in (p.get("TailscaleIPs") or []):
-                peers[a.split("/")[0]] = p
-        for a in ((data.get("Self") or {}).get("TailscaleIPs") or []):
-            self_ips.add(a.split("/")[0])
-    except Exception:
-        pass
-    _PATH_PEERS.update({"at": now, "data": peers, "self": self_ips})
-    return peers
 
 
-def _peer_path(p):
-    if p.get("CurAddr"):
-        return "direct"
-    if p.get("PeerRelay"):
-        return "peer-relay"
-    if p.get("Relay"):
-        return "derp"
-    return "unknown"
 
 
-def link_path_info(handler):
-    """当前连接走直连 / peer relay / DERP —— 前端据此选默认档位和播放缓冲。"""
-    host = _client_ip(handler)
-    out = {"ok": True, "path": "local", "peer": "", "ip": host}
-    if not (host.startswith("100.") or host.startswith("fd7a:")):
-        return out
-    p = _ts_peers().get(host)
-    if not p:
-        out["path"] = "local" if host in (_PATH_PEERS.get("self") or set()) else "unknown"
-        return out
-    out["peer"] = p.get("HostName") or ""
-    out["path"] = _peer_path(p)
-    if out["path"] == "derp":
-        # 空闲一会儿 peer relay 会退回 DERP; 先 ping 一次把它唤起来再判定,
-        # 否则每次打开页面都会被误判成 DERP 并用最低档位。
-        try:
-            subprocess.run(["tailscale", "ping", "--c", "1", host],
-                           capture_output=True, timeout=3)
-        except Exception:
-            pass
-        _PATH_PEERS["at"] = 0.0
-        out["path"] = _peer_path(_ts_peers().get(host) or p)
-    return out
 
 
-def audit(action, detail=""):
-    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {action} {detail}".rstrip()
-    try:
-        with open(AUDIT_FILE, "a") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
-    print(f"[audit] {line}", flush=True)
 
 
-def load_auth():
-    """auth.json: {"user": "...", "salt": "...", "hash": "<sha256(salt+password)>"}"""
-    try:
-        with open(AUTH_FILE) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
 
 
-def init_auth_and_secret():
-    """准备好会话密钥; 凭据有没有, 决定要不要走"首次设置"。
-
-    **不再自动生成随机密码**(2026-09-16 改): 新机器第一次打开网页时,
-    由使用者自己在页面上设账号密码 —— 不需要先看日志找随机串, 也不会
-    把密码明文写进任何文件。想无人值守部署时, 可以用环境变量/命令行:
-      MEOW_USER / MEOW_PASSWORD 有值 -> 直接用它生成 auth.json(不进设置页)
-    已经设过凭据的机器完全不受影响。
-    """
-    if not os.path.exists(SECRET_FILE):
-        with open(SECRET_FILE, "w") as f:
-            f.write(secrets.token_hex(32))
-        os.chmod(SECRET_FILE, 0o600)
-    if load_auth() is not None:
-        return
-    # 无人值守: 环境变量给了完整凭据就直接落盘, 跳过设置页
-    user = (os.environ.get("MEOW_USER") or "").strip()
-    pw = os.environ.get("MEOW_PASSWORD")
-    if user and pw:
-        set_credentials(user, pw)
-        audit("init", "凭据已由环境变量生成(跳过首次设置页)")
 
 
-def set_credentials(user, pw):
-    """写入凭据: 随机盐 + sha256(盐+密码)。**不存明文密码**。"""
-    salt = secrets.token_hex(8)
-    auth = {"user": user, "salt": salt,
-            "hash": hashlib.sha256((salt + pw).encode()).hexdigest()}
-    with open(AUTH_FILE, "w") as f:
-        json.dump(auth, f)
-    os.chmod(AUTH_FILE, 0o600)
-    global AUTH
-    AUTH = auth
-    return auth
 
 
-_setup_lock = threading.Lock()
 
 
-def need_setup():
-    """还没有凭据 -> 必须先走一次"首次设置"。"""
-    return AUTH is None
 
 
-def setup_credentials(user, pw):
-    with _setup_lock:
-        if not need_setup():
-            return False
-        set_credentials(user, pw)
-        return True
 
 
-def ensure_config():
-    """第一次启动时落一份带默认值的 config.json。
-
-    不写的话要等"用户改了某个设置"才出现 —— 新机器上想改端口/看有哪些配置
-    就得先猜文件名。写一份出来, 打开就能看懂有什么可调(注释在 README 里)。
-    """
-    if os.path.exists(CONFIG_FILE):
-        return
-    save_config({})
 
 
-init_auth_and_secret()
-with open(SECRET_FILE) as f:
-    SECRET = bytes.fromhex(f.read().strip())
-AUTH = load_auth()
+
 ensure_config()          # 第一次启动就落一份默认 config.json, 方便查看/手改
 
-_login_fails = {}                  # ip -> [count, lock_until]
-_login_lock = threading.Lock()
 
 
-def check_login(user, pw):
-    # 还没设凭据时(AUTH 为 None)一律拒绝 —— 设置页是唯一入口
-    if not AUTH:
-        return False
-    ok = (user == AUTH.get("user") and isinstance(pw, str) and hmac.compare_digest(
-        hashlib.sha256((AUTH.get("salt", "") + pw).encode()).hexdigest(),
-        AUTH.get("hash", "")))
-    return ok
 
 
-def change_password(old_pw, new_pw):
-    """校验旧密码后, 换新盐+哈希写回 auth.json。返回 (ok, msg)。"""
-    global AUTH                    # 写回成功后要更新模块内缓存的 AUTH
-    if not check_login(AUTH.get("user", ""), old_pw):
-        return False, "原密码不正确"
-    if not isinstance(new_pw, str) or len(new_pw) < 6:
-        return False, "新密码至少 6 位"
-    if len(new_pw) > 128:
-        return False, "新密码太长(上限 128 位)"
-    salt = secrets.token_hex(8)
-    auth = {"user": AUTH.get("user", "user"), "salt": salt,
-            "hash": hashlib.sha256((salt + new_pw).encode()).hexdigest()}
-    try:
-        with open(AUTH_FILE, "w") as f:
-            json.dump(auth, f)
-        os.chmod(AUTH_FILE, 0o600)
-    except OSError as e:
-        return False, f"写入 auth.json 失败: {e}"
-    # 不踢已签发会话: token 是独立 HMAC+过期体系, 与密码无关;
-    # 改密码的人就是持有者本人(要输原密码), 没必要让自己手机掉线。
-    AUTH = auth
-    return True, "ok"
 
 
-def rate_limited(ip):
-    with _login_lock:
-        fails, lock_until = _login_fails.get(ip, [0, 0])
-        return time.time() < lock_until
 
 
-def record_login(ip, ok):
-    with _login_lock:
-        fails, lock_until = _login_fails.get(ip, [0, 0])
-        if ok:
-            _login_fails.pop(ip, None)
-            return
-        fails += 1
-        if fails >= 8:
-            lock_until = time.time() + 300   # 连错8次锁5分钟
-            fails = 0
-        _login_fails[ip] = [fails, lock_until]
 
 
-def make_token():
-    exp = int(time.time()) + SESSION_TTL
-    msg = f"{AUTH['user']}|{exp}".encode()
-    sig = hmac.new(SECRET, msg, hashlib.sha256).hexdigest()
-    return f"{exp}.{sig}"
 
 
-def parse_token(token):
-    try:
-        exp_s, sig = token.split(".", 1)
-        exp = int(exp_s)
-        msg = f"{AUTH['user']}|{exp}".encode()
-        good = hmac.compare_digest(sig, hmac.new(SECRET, msg, hashlib.sha256).hexdigest())
-        if good and exp > time.time():
-            return AUTH["user"]
-    except (ValueError, AttributeError):
-        pass
-    return None
 
 
 # ---------------------------------------------------------------- X11 会话环境
 
-_session_env = None
+from xenv import (  # noqa: E402
+    FFMPEG as FFMPEG,
+    FFMPEG_NEEDS as FFMPEG_NEEDS,
+    _ffmpeg_devices as _ffmpeg_devices,
+    _gs_set as _gs_set,
+    _pick_video_ffmpeg as _pick_video_ffmpeg,
+    dock_state as dock_state,
+    screen_size as screen_size,
+    session_env as session_env,
+    x_env as x_env,
+)
 
 
-def session_env():
-    """探测图形会话的 DISPLAY/XAUTHORITY 等, 供 wmctrl / xset / 终端使用。"""
-    global _session_env
-    # 启动时 X11 可能还没就绪。缺少 DISPLAY 的探测结果不能缓存，
-    # 否则此后所有 /api/type 都会永久报 "Can't open display:"。
-    if _session_env is not None and _session_env.get("DISPLAY"):
-        return _session_env
-    env = {}
-    try:
-        out = subprocess.run(["pgrep", "-x", "gnome-shell"], capture_output=True,
-                             text=True, timeout=3).stdout.split()
-        for pid in out[:1]:
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                for kv in f.read().split(b"\0"):
-                    k, _, v = kv.partition(b"=")
-                    k = k.decode()
-                    if k in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
-                             "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY"):
-                        env[k] = v.decode()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if not env.get("DISPLAY") and os.path.isdir("/tmp/.X11-unix"):
-        xs = sorted(glob.glob("/tmp/.X11-unix/X*"))
-        if xs:
-            env["DISPLAY"] = ":" + os.path.basename(xs[0])[1:]
-    if "DBUS_SESSION_BUS_ADDRESS" not in env:
-        # fcitx-remote / gsettings 都要走会话总线。gnome-shell 的 environ 里
-        # 不一定带, 缺了就按 XDG_RUNTIME_DIR 拼出来 —— 拿不到总线地址的话
-        # 输入法门禁会静默失效(探测当成"没在跑"), 输入就又错回去了。
-        xrd = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-        if os.path.exists(f"{xrd}/bus"):
-            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={xrd}/bus"
-    if "XAUTHORITY" not in env:
-        cand = f"/run/user/{os.getuid()}/gdm/Xauthority"
-        if os.path.exists(cand):
-            env["XAUTHORITY"] = cand
-        elif os.path.exists(os.path.expanduser("~/.Xauthority")):
-            env["XAUTHORITY"] = os.path.expanduser("~/.Xauthority")
-    if not env:
-        return None
-    if env.get("DISPLAY"):
-        _session_env = env
-    return env
 
 
-def x_env():
-    """给 xdotool / xclip / gsettings / wmctrl 用的环境。
 
-    必须保证是 UTF-8 locale: systemd 用户服务不一定继承到 LANG, 而 xdotool 在
-    C locale 下遇到 UTF-8 会直接报 "Invalid multi-byte sequence encountered",
-    一个字符都打不出去 —— 实测确认。所以只在当前 locale 不是 UTF-8 时强制覆盖,
-    不干扰用户自己的设置。
-    """
-    env = {**os.environ, **(session_env() or {})}
-    cur = env.get("LC_ALL") or env.get("LC_CTYPE") or env.get("LANG") or ""
-    if "utf" not in cur.lower():
-        env["LC_ALL"] = "C.UTF-8"
-        env["LANG"] = "C.UTF-8"
-    return env
 
 
 # ---- ffmpeg: 按**能力**挑, 不按 PATH 挑 ----
@@ -552,74 +246,15 @@ def x_env():
 # 页面上点开麦毫无反应, 服务端连一个 /api/audio 都收不到。
 # 更阴的是: 开发时在 shell 里手跑 ffmpeg 一切正常(那个 PATH 里没有 ~/.local/bin),
 # 只有服务进程才复现 —— 所以必须显式挑, 不能 `shutil.which("ffmpeg")` 了事。
-FFMPEG_NEEDS = ("pulse", "v4l2")     # 收音要 pulse, 摄像头要 v4l2
 
 
-def _ffmpeg_devices(path):
-    """这个 ffmpeg 支持的设备名集合(解析 `ffmpeg -devices`)。"""
-    try:
-        r = subprocess.run([path, "-hide_banner", "-devices"],
-                           capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return set()
-    names = set()
-    for line in (r.stdout or "").splitlines():
-        if not line.startswith(" "):
-            continue                       # 设备行都以空格开头, 表头不是
-        parts = line.split()
-        if len(parts) < 2 or parts[1] == "=":
-            continue                       # " D. = Demuxing supported" 这种表头
-        for n in parts[1].split(","):
-            if n:
-                names.add(n.strip())
-    return names
 
 
-def _pick_ffmpeg():
-    """第一个**同时支持 pulse 和 v4l2** 的 ffmpeg; 都没有就退回第一个能跑的。
-
-    先看发行版自带的完整构建(/usr/bin), 再看 PATH —— 顺序很重要: PATH 里那个
-    可能正是被用户自己装的精简构建盖住的。
-    """
-    cands = ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg",
-             shutil.which("ffmpeg") or "ffmpeg"]
-    fallback = None
-    for p in cands:
-        if not p or (p != "ffmpeg" and not os.path.exists(p)):
-            continue
-        devs = _ffmpeg_devices(p)
-        if not devs:
-            continue                       # 跑不起来, 跳过
-        if fallback is None:
-            fallback = p
-        if all(n in devs for n in FFMPEG_NEEDS):
-            return p
-    return fallback or "ffmpeg"
 
 
-FFMPEG = _pick_ffmpeg()
 
 
-def _pick_video_ffmpeg(system):
-    """视频流优先用仓库自带的 bin/ffmpeg(新版)。
 
-    为什么只给视频: 新版才能在现在的 iHD 驱动上走 hevc_vaapi(H.264 也正常);
-    音频/摄像头继续用系统 ffmpeg —— 那边没有要新版才能修的问题, 少一个变量。
-    新版能力不全(跑不起来/没有 h264_vaapi)就自动退回系统 ffmpeg。
-    """
-    bundled = os.path.join(os.path.dirname(BASE_DIR), "bin", "ffmpeg")
-    if not os.path.exists(bundled):
-        return system
-    if not _ffmpeg_devices(bundled):
-        return system
-    try:
-        r = subprocess.run([bundled, "-hide_banner", "-encoders"],
-                           capture_output=True, text=True, timeout=10)
-        if "h264_vaapi" not in (r.stdout or ""):
-            return system
-    except (OSError, subprocess.SubprocessError):
-        return system
-    return bundled
 
 
 VIDEO_FFMPEG = _pick_video_ffmpeg(FFMPEG)
@@ -628,128 +263,25 @@ VIDEO_FFMPEG = _pick_video_ffmpeg(FFMPEG)
 # ---- 真实屏幕几何(缓存 30s) ----
 # 边缘助弹必须用真实像素坐标: 前端看到的帧缓冲被 x11vnc -scale 缩过,
 # 反算回物理坐标总会差 1~2px, 而 Dock 的弹出判定是严格等于最后一行。
-_screen_lock = threading.Lock()
-_screen_cache = {"t": 0.0, "w": 0, "h": 0}
 
 
-def screen_size():
-    with _screen_lock:
-        if _screen_cache["w"] and time.time() - _screen_cache["t"] < 30:
-            return _screen_cache["w"], _screen_cache["h"]
-    env = x_env()
-    w = h = 0
-    try:
-        r = subprocess.run(["xdotool", "getdisplaygeometry"], env=env,
-                           capture_output=True, text=True, timeout=5)
-        parts = r.stdout.split()
-        if len(parts) == 2:
-            w, h = int(parts[0]), int(parts[1])
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    if not w or not h:
-        try:
-            r = subprocess.run(["xdpyinfo"], env=env, capture_output=True,
-                               text=True, timeout=5)
-            m = re.search(r"dimensions:\s+(\d+)x(\d+)", r.stdout)
-            if m:
-                w, h = int(m.group(1)), int(m.group(2))
-        except (OSError, subprocess.SubprocessError):
-            pass
-    with _screen_lock:
-        if w and h:
-            _screen_cache.update({"t": time.time(), "w": w, "h": h})
-        return _screen_cache["w"], _screen_cache["h"]
 
 
 # ---- 边缘助弹 ----
-_edge_lock = threading.Lock()
-_edge_last = [0.0]
+from xinput import _xin_submit as _xin_submit, _type_raw as _type_raw, _type_mode as _type_mode, _focus_key as _focus_key, _set_clip_persistent as _set_clip_persistent, _paste_persistent as _paste_persistent, _combo_raw as _combo_raw, _paste_raw as _paste_raw, _resolve_mode as _resolve_mode, _paste_combo as _paste_combo, edge_nudge as edge_nudge  # noqa: E402  (拆分自本文件, 见 xinput.py)
 
 
-def edge_nudge(edge, fx, fy, fbw, fbh):
-    """把真实指针钉到屏幕最边缘的精确像素行。
-
-    为什么需要: Ubuntu Dock 的自动隐藏有两条路 ——
-      a) require-pressure-to-show=true  -> 压力屏障, VNC/XTEST 的绝对跳转不触发;
-      b) require-pressure-to-show=false -> docking.js 的驻留机制, 但判定是
-         y == monitor.y + monitor.height - 1, 严格相等, 差一像素就不弹。
-    而 x11vnc 用了 -scale 1/2, 客户端能寻址的最后一行换算回物理坐标总差 1~2px,
-    所以这里按比例算出真实坐标, 用 xdotool 直接钉死。
-    """
-    w, h = screen_size()
-    if not w or not h:
-        return False, "无法获取屏幕尺寸(会话环境未探测到?)"
-    with _edge_lock:
-        now = time.time()
-        if now - _edge_last[0] < 0.12:      # 限流, 别把 X 打满
-            return True, "throttled"
-        _edge_last[0] = now
-    x = int(round(fx * (w / fbw))) if fbw else w // 2
-    y = int(round(fy * (h / fbh))) if fbh else h // 2
-    # 驻留判定要求 x 严格落在 workarea 内部(不含两端), 所以夹在 [1, w-2]
-    x = max(1, min(w - 2, x))
-    y = max(0, min(h - 1, y))
-    if edge == "bottom":
-        y = h - 1
-    elif edge == "top":
-        y = 0
-    elif edge == "left":
-        x = 0
-    elif edge == "right":
-        x = w - 1
-    else:
-        return False, "未知边缘"
-    if not shutil.which("xdotool"):
-        return False, "xdotool 未安装"
-    try:
-        subprocess.run(["xdotool", "mousemove", str(x), str(y)], env=x_env(),
-                       capture_output=True, timeout=5)
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, str(e)
-    return True, f"{x},{y}"
 
 
 # ---- Dash to Dock 设置 ----
-DOCK_SCHEMA = "org.gnome.shell.extensions.dash-to-dock"
 
 
-def _gs_get(key):
-    r = subprocess.run(["gsettings", "get", DOCK_SCHEMA, key], env=x_env(),
-                       capture_output=True, text=True, timeout=5)
-    return r.stdout.strip()
 
 
-def _gs_set(key, value):
-    r = subprocess.run(["gsettings", "set", DOCK_SCHEMA, key, str(value)],
-                       env=x_env(), capture_output=True, text=True, timeout=5)
-    return r.returncode == 0
 
 
-DOCK_DELAY_KEYS = (("show_delay", "show-delay"), ("hide_delay", "hide-delay"))
 
 
-def dock_state():
-    """读回真实值: 前端勾选框曾经出现过"点了但没生效"的假象, 必须能自证。"""
-    try:
-        pressure = _gs_get("require-pressure-to-show")
-        out = {"ok": True, "pressure": pressure == "true"}
-        for k, cast in (("autohide", lambda v: v == "true"),
-                        ("dock-fixed", lambda v: v == "true")):
-            try:
-                out[k.replace("-", "_")] = cast(_gs_get(k))
-            except (OSError, subprocess.SubprocessError):
-                pass
-        # 驻留(dwelling)模式下, 指针停在边缘多久才弹出 / 移开多久收起。
-        # 远程指针是被"锁"在边缘的, 延迟长一点也没关系; 但**真实鼠标**快速划过
-        # 底边时不会停那么久, show_delay 大了就"不出现或偶尔才出现"。
-        for outk, key in DOCK_DELAY_KEYS:
-            try:
-                out[outk] = float(_gs_get(key))
-            except (OSError, subprocess.SubprocessError, ValueError):
-                pass
-        return out
-    except (OSError, subprocess.SubprocessError) as e:
-        return {"ok": False, "err": str(e)}
 
 
 # ---- 剪贴板 ----
@@ -757,88 +289,15 @@ def dock_state():
 # core/rfb.js 里写死了 `if (code > 0xff) code = 0x3f; // '?'` —— 中文全变问号。
 # (x11vnc 0.9.16 不支持扩展剪贴板协议, 所以走的必然是这条有损路径。)
 # 这里直接用 xclip 设 X 选区, 与 VNC 协议无关, 任意 Unicode 都正确。
-CLIP_TMP = os.path.join(DATA_DIR, ".clipboard.tmp")
-_clip_procs = []
+from clip import clip_get as clip_get, clip_set as clip_set  # noqa: E402  (拆分自本文件, 见 clip.py)
 
 
-def _reap_clip():
-    _clip_procs[:] = [p for p in _clip_procs if p.poll() is None]
 
 
-def _decode_clip(raw):
-    """猜剪贴板字节流的编码。
-
-    远端程序往剪贴板里塞什么的都有: 现代 GTK/Qt 用 UTF8_STRING, 但老程序、
-    终端里复制的、或者 Wine/Java 应用可能给的是 STRING(Latin-1) 甚至 GBK。
-    一律按 UTF-8 解就会出乱码/替换符 —— 这就是"剪贴板偶尔乱码"。
-    策略: UTF-8 优先(绝大多数), 失败再试中文环境最常见的遗留编码, 最后 latin-1
-    兜底(至少不会整段变问号)。
-    """
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gb18030", "big5"):
-        try:
-            s = raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-        if "\ufffd" not in s:          # 解出来了但不能有替换符
-            if enc != "utf-8":
-                audit("clip", f"剪贴板按 {enc} 解码(非 UTF-8), {len(s)} 字")
-            return s
-    return raw.decode("latin-1")
 
 
-def clip_get(timeout=3, selection="clipboard"):
-    """读 X 选区; 失败返回 None。"""
-    if not shutil.which("xclip"):
-        return None
-    env = x_env()
-    ran_ok = False
-    # 先明确要 UTF8_STRING; 选区持有者不认这个靶子时再退回默认(让 xclip 自己挑)
-    for args in (["-target", "UTF8_STRING", "-o"], ["-o"]):
-        try:
-            r = subprocess.run(["xclip", "-selection", selection, *args],
-                               env=env, capture_output=True, timeout=timeout)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if r.returncode != 0:
-            continue
-        ran_ok = True
-        # 空输出可能是"这个靶子不支持", 换下一个再试; 不空就用它
-        if r.stdout:
-            return _decode_clip(r.stdout)
-    return "" if ran_ok else None      # 跑通了但没内容 = 剪贴板是空的
 
 
-def clip_set(text, selection="clipboard"):
-    """把文本写进 X 选区, 轮询确认真的生效。
-
-    xclip 会 fork 一个子进程常驻持有选区 —— 必须把 stdout/stderr 指向 DEVNULL
-    且不 wait, 否则管道不关, HTTP 请求会一直挂着。
-    """
-    if not shutil.which("xclip"):
-        return False, "xclip 未安装"
-    try:
-        path = CLIP_TMP if selection == "clipboard" else CLIP_TMP + ".primary"
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-    except OSError as e:
-        return False, str(e)
-    _reap_clip()
-    try:
-        p = subprocess.Popen(["xclip", "-selection", selection, "-i", path],
-                             env=x_env(), stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-    except OSError as e:
-        return False, str(e)
-    _clip_procs.append(p)
-    # xclip 要跟当前选区持有者握手, 不是瞬时生效, 所以读回确认
-    for _ in range(12):
-        if clip_get(timeout=0.6, selection=selection) == text:
-            return True, "ok"
-        time.sleep(0.07)
-    return False, "写入后读回不一致(远端可能有程序占着选区)"
 
 
 # ---------------------------------------------------- X 输入注入串行化(重要)
@@ -853,83 +312,18 @@ def clip_set(text, selection="clipboard"):
 # 所以所有往 X 注入输入的动作都必须**串行且保序**。这里用"专职线程 + FIFO
 # 队列"而不是"每个请求抢一把锁": 锁只能保证互斥, 挡不住后到的请求插到前面,
 # 而打字顺序错了比丢字更难发现。
-_XIN_MAX_DEPTH = 20
-_XIN_Q = queue.Queue(maxsize=_XIN_MAX_DEPTH)
-_XIN_LOCK = threading.Lock()
-_XIN_WORKER = None
 
 
-class InputResult(tuple):
-    """保持二元返回值兼容性，同时标明失败后是否能安全改走键入。"""
-    def __new__(cls, ok, msg, retry_safe=False):
-        result = super().__new__(cls, (ok, msg))
-        result.retry_safe = retry_safe
-        return result
 
 
-class _InputJob:
-    def __init__(self, fn):
-        self.fn = fn
-        self.done = threading.Event()
-        self.lock = threading.Lock()
-        self.started = False
-        self.cancelled = False
-        self.result = None
 
 
-def _xin_worker_loop():
-    while True:
-        job = _XIN_Q.get()
-        if job is None:
-            return
-        with job.lock:
-            if job.cancelled:
-                job.done.set()
-                continue
-            job.started = True
-        try:
-            job.result = job.fn()
-        except Exception as e:                      # 绝不能让工作线程死掉
-            job.result = InputResult(False, f"输入线程异常: {e}")
-        finally:
-            job.done.set()
 
 
-def _xin_ensure_worker():
-    global _XIN_WORKER
-    with _XIN_LOCK:
-        if _XIN_WORKER is None or not _XIN_WORKER.is_alive():
-            _XIN_WORKER = threading.Thread(target=_xin_worker_loop,
-                                           name="xinject", daemon=True)
-            _XIN_WORKER.start()
 
 
-_XIN_MAX_WAIT = 120.0               # 单个任务的最长等待, 防止 HTTP 线程无限堆积
-_last_ime_logged = "init"           # 输入法门禁结果只在变化时记一条
 
 
-def _xin_submit(fn, budget):
-    """把一个输入动作丢进串行队列并等它执行完。budget 是耐心上限(秒)。"""
-    _xin_ensure_worker()
-    depth = _XIN_Q.qsize()
-    if depth >= _XIN_MAX_DEPTH:
-        # 宁可明确报错, 也不能让 HTTP 线程无上限地堆下去 —— 那才是真的卡死
-        return False, f"输入队列拥塞(积压 {depth} 个), 请稍后再试"
-    job = _InputJob(fn)
-    try:
-        _XIN_Q.put_nowait(job)
-    except queue.Full:
-        return InputResult(False, "输入队列已满，请稍后再试")
-    wait = min(_XIN_MAX_WAIT, max(budget, 10.0 + depth * 2.0))
-    if not job.done.wait(timeout=wait):
-        with job.lock:
-            if not job.started:
-                job.cancelled = True
-                return InputResult(False, "输入排队超时，已取消未执行的任务")
-        return InputResult(False, "输入执行超时，送达状态未知；请检查远端后再重试")
-    if job.result is None:
-        return False, "输入线程无返回"
-    return job.result
 
 
 # ---------------------------------------------------------------- 输入法守卫
@@ -937,353 +331,54 @@ def _xin_submit(fn, budget):
 # XTEST, 和真人敲键盘是同一条路: 中文态下手机发来的英文会先被 fcitx 收进拼音
 # 候选框, 一个字符都到不了目标程序; 中文又会被 fcitx 二次转换。这就是
 # "电脑端输入法影响手机输入"。所以服务端键入前先把 fcitx 捏成英文态, 打完还原。
-def _ime_guard_enter(env):
-    """返回 True=我改了状态(打完要还原), False=没动, None=探测不了。
-
-    **刻意不依赖 fcitx-remote 状态码的含义**: 不同版本/不同打包的 fcitx-remote
-    返回码定义不一致(本机的 -h 就写着 "0 for close, 1 for inactive, 2 for
-    active", 和常见的 "0=英文 1=中文 2=没跑" 正好相反)。所以这里只认一件事:
-    `-c` 之后状态**有没有发生变化**。没变就当它没生效, 也不去做还原 ——
-    否则会把输入法状态越改越乱。
-    """
-    if not shutil.which("fcitx-remote"):
-        return None
-
-    def state():
-        try:
-            return subprocess.run(["fcitx-remote"], env=env, capture_output=True,
-                                  timeout=2).returncode
-        except (OSError, subprocess.SubprocessError):
-            return None
-
-    before = state()
-    if before is None:
-        return None
-
-    def try_switch(flag):
-        try:
-            subprocess.run(["fcitx-remote", flag], env=env, capture_output=True,
-                           timeout=2)
-        except (OSError, subprocess.SubprocessError):
-            return before
-        # 轮询等它生效(是 D-Bus 请求, 不是同步的), 最多 ~300ms
-        deadline = time.time() + 0.30
-        while time.time() < deadline:
-            now = state()
-            if now is None or now != before:
-                return now
-            time.sleep(0.03)
-        return before
-
-    # 先试标准的 -c(inactivate); 有些版本/输入法对它没反应, 再退一步试 -t(切换)
-    after = try_switch("-c")
-    if after == before:
-        after = try_switch("-t")
-    if after == before:
-        return False                 # 都没起作用 -> 别乱还原, 也别假装成功
-    time.sleep(0.02)
-    return True
 
 
-def _ime_guard_exit(env, changed):
-    if not changed:
-        return
-    try:
-        subprocess.run(["fcitx-remote", "-o"], env=env, capture_output=True, timeout=3)
-    except (OSError, subprocess.SubprocessError):
-        pass
 
 
-def _type_delay_ms(text):
-    """每个字符之间隔多少毫秒。
-
-    **非 ASCII 必须留足时间**, 这是个反直觉但极关键的坑:
-    xdotool 打中文/emoji 时, 键盘上根本没有对应的键, 它会临时用
-    XChangeKeyboardMapping 把某个 keycode 改成目标字, 敲完再改下一个。
-    但接收方应用(GTK/Qt)手里有一份 **keymap 缓存**, 要靠 X 发来的
-    MappingNotify 才会更新 —— 间隔太短的话应用还在用上一版的映射,
-    于是屏幕上出现同一个字反复刷("检检检检"), 或者整段乱掉。
-    实测 6ms 扛不住(手机上连续打不同的汉字必现), 默认给到 20ms。
-
-    值统一取自 data/config.json 的 typeDelayMs(历史上有过散装的
-    .type_delay_ms 文件, 2026-09-16 整理时已并入 config, 不再读它)。
-    """
-    v = load_config().get("typeDelayMs")
-    try:
-        v = int(v)
-        if 0 <= v <= 200:
-            return str(v)
-    except (TypeError, ValueError):
-        pass
-    if any(ord(c) > 0x7F for c in text):
-        return "20"          # 需要重映射: 留足时间给应用更新 keymap
-    return "6" if len(text) <= 60 else "2"
 
 
-def _type_raw(text):
-    """真正的键入。调用方必须保证同一时刻只有一个在执行。"""
-    env = x_env()
-    ime_changed = _ime_guard_enter(env)
-    # 只在结果变化时记一条, 否则每个字都刷一行日志没法看。
-    # "未生效"是关键信号: 说明 fcitx 仍是中文态, 键入会被它截胡。
-    global _last_ime_logged
-    if ime_changed is not _last_ime_logged:
-        _last_ime_logged = ime_changed
-        audit("ime", "输入法门禁=" + {True: "已切英文", False: "未生效(仍在中文态, 输入会被截胡)",
-                                    None: "未探测到 fcitx-remote"}.get(ime_changed, str(ime_changed)))
-    # 6ms/字敲 8000 字要 48 秒, 期间整条队列都堵着 —— 按长度自适应降延迟。
-    # delay 只是字符间隔, 1ms 已足够 X 端按序收下; 0 = xdotool 能跑多快跑多快。
-    n = len(text)
-    delay = _type_delay_ms(text)
-    try:
-        for i in range(0, n, 800):          # 分片, 避免单次命令行过长
-            part = text[i:i + 800]
-            try:
-                p = subprocess.run(["xdotool", "type", "--clearmodifiers",
-                                    "--delay", delay, "--", part],
-                                   env=env, capture_output=True,
-                                   timeout=max(20, len(part) // 8 + 20))
-            except (OSError, subprocess.SubprocessError) as e:
-                return False, str(e)
-            if p.returncode != 0:
-                return False, p.stderr.decode("utf-8", "replace")[:200]
-        return True, "ok"
-    finally:
-        _ime_guard_exit(env, ime_changed)   # 无论成败都要把输入法还回去
 
 
 TYPE_MAX_LEN = 5000              # 单次投递上限(粘贴/键入都受它管)
-TERMINAL_HINTS = ("xterm", "gnome-terminal", "konsole", "kitty", "alacritty",
-                  "tilix", "terminator", "xfce4-terminal", "kgx", "ptyxis",
-                  "guake", "xtermjs", "foot", "wezterm", "deepin-terminal",
-                  "lxterminal", "mate-terminal", "sakura", "qterminal",
-                  "yakuake", "tilda", "hyper", "tabby", "contour", "blackbox",
-                  "terminal", "console")
 # 类名判不出来时的兜底: 看窗口标题
-TERMINAL_NAME_HINTS = ("terminal", "终端", "bash", "zsh", "fish", "tty", "sh -")
 
 
-def _type_mode():
-    """投递方式: auto / type / paste / term。
-
-    唯一来源是 data/config.json 的 typeMode(历史上有过散装的 .type_mode 文件,
-    2026-09-16 整理时已并入 config, 不再读它)。
-    """
-    v = load_config().get("typeMode")
-    if v in ("auto", "type", "paste", "term"):
-        return v
-    return "auto"
 
 
-def _focus_wid():
-    try:
-        r = subprocess.run(["xdotool", "getactivewindow"], env=x_env(),
-                           capture_output=True, text=True, timeout=5)
-        return (r.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
 
 
-def _focus_class():
-    """焦点窗口的类名(小写)。
-
-    **不能用 `xdotool getwindowclassname`** —— 本机装的 xdotool 没有这个子命令,
-    实测报 "Unknown command: getwindowclassname", 于是永远返回空字符串,
-    终端识别因此**一直没生效过**。改用 xprop 读 WM_CLASS 的第二段(真正的 class)。
-    """
-    wid = _focus_wid()
-    if not wid:
-        return ""
-    try:
-        r = subprocess.run(["xprop", "-id", wid, "WM_CLASS"], env=x_env(),
-                           capture_output=True, text=True, timeout=5)
-        m = re.search(r'=\s*"([^"]*)"(?:\s*,\s*"([^"]*)")?', r.stdout or "")
-        if m:
-            return (m.group(2) or m.group(1) or "").strip().lower()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
 
 
-def _focus_pid():
-    try:
-        r = subprocess.run(["xdotool", "getactivewindow", "getwindowpid"],
-                           env=x_env(), capture_output=True, text=True, timeout=5)
-        return int((r.stdout or "").strip())
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return 0
 
 
-def _focus_comm():
-    """焦点窗口所属进程的进程名。"""
-    pid = _focus_pid()
-    if not pid:
-        return ""
-    try:
-        with open(f"/proc/{pid}/comm") as f:
-            return f.read().strip().lower()
-    except OSError:
-        return ""
 
 
-def _focus_key():
-    """焦点窗口的稳定标识: 优先类名, 拿不到就退回进程名。
-
-    **关键**: WorkBuddy / 一部分 Electron 应用压根没设 WM_CLASS,
-    `getwindowclassname` 返回空字符串 —— 只用类名的话"按窗口记忆投递方式"
-    对它们完全失效。所以必须能退回进程名。
-    """
-    return _focus_class() or _focus_comm()
 
 
-def _focus_is_terminal():
-    """当前焦点窗口是不是终端。终端不响应 Ctrl+V, 得换粘贴键。
-
-    先按标识(类名/进程名)判; 判不出来(有些终端打包后类名很怪)再看窗口标题兜底。
-    """
-    cls = _focus_key()
-    if cls and any(h in cls for h in TERMINAL_HINTS):
-        return True
-    try:
-        r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
-                           env=x_env(), capture_output=True, text=True, timeout=5)
-        name = (r.stdout or "").strip().lower()
-    except (OSError, subprocess.SubprocessError):
-        name = ""
-    return bool(name) and any(h in name for h in TERMINAL_NAME_HINTS)
 
 
 # 连续输入期间的原剪贴板暂存。
 # 注意只记**这一整段输入的开头**那一次: 如果每批都记, 那"原内容"就是上一批刚粘进去
 # 的文本, 还原它会把上一批又塞回剪贴板 —— 应用若延迟读选区, 就会再粘出一份,
 # 表现正是"英文偶有重复"。
-_clip_rlock = threading.Lock()
-_clip_restore_timer = None
-_clip_original = None
-_clip_generation = 0
-_clip_session_active = False
 
 
-def _restore_clip_job(generation=None):
-    global _clip_restore_timer, _clip_original, _clip_session_active
-    with _clip_rlock:
-        if generation is not None and generation != _clip_generation:
-            return True, "已跳过过期的剪贴板还原"
-        orig, _clip_original, _clip_restore_timer = _clip_original, None, None
-        _clip_session_active = False
-    if orig is None:
-        return True, "无需还原"
-    return clip_set(orig)
 
 
-def _cancel_clip_restore():
-    global _clip_restore_timer, _clip_original, _clip_generation, _clip_session_active
-    with _clip_rlock:
-        _clip_generation += 1
-        if _clip_restore_timer is not None:
-            _clip_restore_timer.cancel()
-        _clip_restore_timer, _clip_original, _clip_session_active = None, None, False
 
 
-def _set_clip_persistent(text):
-    _cancel_clip_restore()
-    return clip_set(text)
 
 
-def _paste_persistent(text, combo):
-    _cancel_clip_restore()
-    return _paste_job(text, combo)
 
 
-def _combo_raw(combo):
-    """按给定的组合键粘贴。combo 形如 "ctrl+v" / "ctrl+shift+v" / "shift+Insert"。"""
-    try:
-        p = subprocess.run(["xdotool", "key", "--clearmodifiers", combo],
-                           env=x_env(), capture_output=True, timeout=20)
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, str(e)
-    return p.returncode == 0, (f"已发送 {combo}" if p.returncode == 0
-                               else p.stderr.decode("utf-8", "replace")[:200])
 
 
-def _paste_job(text, combo="ctrl+v"):
-    """设剪贴板 + 粘贴组合键, 必须作为**一个**队列任务执行。
-
-    分成两个任务的话, 排在后面的"还原剪贴板"任务可能插在两者之间 —— 于是组合键
-    按下去时选区已经被换回旧内容, 粘出来的就是上一批的字(重复)。
-    """
-    ok, msg = clip_set(text)
-    if not ok:
-        return InputResult(False, f"剪贴板写入失败: {msg}", retry_safe=True)
-    if combo != "shift+Insert":
-        return InputResult(*_combo_raw(combo))
-    # xterm 的 Shift+Insert 读 PRIMARY，不读 CLIPBOARD。保留原 PRIMARY，
-    # 临时同步过去完成粘贴后再还原，避免覆盖用户当前选中的文本。
-    original = clip_get(selection="primary")
-    ok, msg = clip_set(text, selection="primary")
-    if not ok:
-        return InputResult(False, f"PRIMARY 写入失败: {msg}", retry_safe=True)
-    try:
-        return InputResult(*_combo_raw(combo))
-    finally:
-        if original is not None:
-            clip_set(original, selection="primary")
 
 
-def _paste_raw(text, combo="ctrl+v"):
-    """剪贴板 + 粘贴键。会把用户原有剪贴板暂存起来, 空闲一会儿再还原。
-
-    这是往 Chromium/Electron/GTK 应用里送文本**最可靠**的方式: 完全不碰键映射,
-    也就绕开了"应用 keymap 缓存没更新 -> 同一个字反复出现"那个坑。
-    """
-    global _clip_original, _clip_restore_timer, _clip_generation, _clip_session_active
-    with _clip_rlock:
-        _clip_generation += 1
-        generation = _clip_generation
-        if not _clip_session_active:      # 一段连续输入的开头才记录原内容
-            _clip_session_active = True
-            _clip_original = clip_get(timeout=0.5)
-        if _clip_restore_timer is not None:
-            _clip_restore_timer.cancel()     # 取消上一个待还原, 下面重新排
-    res = _xin_submit(lambda: _paste_job(text, combo), budget=20.0)
-
-    with _clip_rlock:
-        if generation != _clip_generation:
-            return res
-        if _clip_restore_timer is not None:
-            _clip_restore_timer.cancel()
-        # 空闲 1.5 秒才还原: 连续打字时不断被推迟, 所以绝不会插进两次粘贴之间
-        _clip_restore_timer = threading.Timer(
-            1.5, lambda: _xin_submit(lambda: _restore_clip_job(generation), budget=10.0))
-        _clip_restore_timer.daemon = True
-        _clip_restore_timer.start()
-    return res
 
 
-def _resolve_mode(mode):
-    """把 'auto' 解析成具体方式。
-
-    优先级: 当前窗口手动选过的 > 全局设置 > 终端识别 > 默认粘贴。
-
-    **按窗口的记忆必须排在全局设置前面**。曾经反过来了, 结果全局设成 term 之后
-    modeByClass 永远轮不上 —— 所有窗口(含浏览器/编辑器)都被拿去按 Ctrl+Shift+V,
-    而这些应用根本不认这个键。越具体的设置越该优先。
-    """
-    saved = (load_config().get("modeByClass") or {}).get(_focus_key())
-    if saved in ("type", "paste", "term"):
-        return saved
-    if mode in ("type", "paste", "term"):
-        return mode
-    return "term" if _focus_is_terminal() else "paste"
 
 
-def _paste_combo(mode):
-    """按当前窗口选择粘贴键；老 xterm 使用 Shift+Insert。"""
-    if mode != "term":
-        return "ctrl+v"
-    cls = _focus_key()
-    return "shift+Insert" if "xterm" in cls and "gnome" not in cls \
-        else "ctrl+shift+v"
 
 
 def _remember_mode_for_class(mode):
@@ -1383,174 +478,12 @@ def send_paste_key(combo):
 
 # ---------------------------------------------------------------- WebSocket
 
-class WSClosed(Exception):
-    pass
+from wsproto import WSClosed as WSClosed  # noqa: E402  (拆分自本文件, 见 wsproto.py)
 
 
-def _ws_unmask(data, mask):
-    """RFC6455 掩码解码: 短包直接解, 长包走 C 层大整数 XOR (零第三方依赖, 快 30~100 倍)。"""
-    n = len(data)
-    if not n:
-        return b""
-    if n <= 32:
-        return bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-    rep = (mask * ((n + 3) // 4))[:n]
-    return (int.from_bytes(data, "big") ^ int.from_bytes(rep, "big")).to_bytes(n, "big")
 
 
-class WSConn:
-    """最小 RFC6455 服务端实现(阻塞式, 每连接独立线程使用)。"""
-
-    def __init__(self, sock):
-        self.sock = sock
-        self._wlock = threading.Lock()
-        self._rbuf = bytearray()
-        self._rpos = 0
-        self.alive = True
-        # 最后一次收到 pong 的时间。用来判断"对端是不是真的还活着" ——
-        # 只发 ping 不看 pong 是没用的: 手机锁屏/切网后连接会变成半死状态,
-        # 数据发得出去(TCP 缓冲收着), 但对端早就不处理了。
-        self.last_pong = time.time()
-        self.ping_rtt_ms = None
-        self._pending_pings = {}
-        self._ping_lock = threading.Lock()
-        self.send_started = None
-        self.last_send_ms = 0.0
-        self.last_send_at = 0.0
-
-    # ---- 发送
-    def send_frame(self, opcode, payload=b""):
-        header = bytearray([0x80 | opcode])
-        n = len(payload)
-        if n < 126:
-            header.append(n)
-        elif n < 65536:
-            header.append(126)
-            header += struct.pack(">H", n)
-        else:
-            header.append(127)
-            header += struct.pack(">Q", n)
-        with self._wlock:
-            # 大帧(如 VNC 画面 8KB~256KB)用 sendmsg 分散写, 避免整块拷贝 payload
-            if n >= 1024 and hasattr(self.sock, "sendmsg"):
-                bufs = [memoryview(header), memoryview(payload)]
-                while bufs:
-                    sent = self.sock.sendmsg(bufs)
-                    if sent <= 0:
-                        raise WSClosed()
-                    while bufs and sent >= len(bufs[0]):
-                        sent -= len(bufs[0])
-                        bufs.pop(0)
-                    if bufs and sent:
-                        bufs[0] = bufs[0][sent:]
-            else:
-                self.sock.sendall(bytes(header) + payload)
-
-    def send_text(self, s):
-        self.send_frame(0x1, s.encode())
-
-    def send_binary(self, b):
-        self.send_frame(0x2, b)
-
-    def ping(self):
-        try:
-            # 包括等待发送锁的耗时，反映画面通道实际拥堵。
-            started = time.monotonic()
-            payload = b"hb" + struct.pack(">d", started)
-            with self._ping_lock:
-                self._pending_pings[payload] = started
-                if len(self._pending_pings) > 8:
-                    del self._pending_pings[next(iter(self._pending_pings))]
-            self.send_frame(0x9, payload)
-        except OSError:
-            self.alive = False
-
-    # ---- 接收(带读缓冲: 小控制帧 1 次 recv 读完头+掩码+负载, 减少系统调用)
-    def _read_exact(self, n):
-        if n <= 0:
-            return b""
-        avail = len(self._rbuf) - self._rpos
-        if avail < n:
-            if self._rpos:
-                del self._rbuf[:self._rpos]
-                self._rpos = 0
-            while len(self._rbuf) < n:
-                need = n - len(self._rbuf)
-                chunk = self.sock.recv(65536 if need < 65536 else need)
-                if not chunk:
-                    raise WSClosed()
-                self._rbuf.extend(chunk)
-        end = self._rpos + n
-        out = bytes(self._rbuf[self._rpos:end])
-        if end == len(self._rbuf):
-            self._rbuf.clear()
-            self._rpos = 0
-        else:
-            self._rpos = end
-            if self._rpos >= 65536:
-                del self._rbuf[:self._rpos]
-                self._rpos = 0
-        return out
-
-    def recv_frame(self):
-        hdr = self._read_exact(2)
-        fin = hdr[0] & 0x80
-        opcode = hdr[0] & 0x0F
-        masked = hdr[1] & 0x80
-        n = hdr[1] & 0x7F
-        if n == 126:
-            n = struct.unpack(">H", self._read_exact(2))[0]
-        elif n == 127:
-            n = struct.unpack(">Q", self._read_exact(8))[0]
-        if n > 32 * 1024 * 1024:
-            raise WSClosed()
-        mask = self._read_exact(4) if masked else None
-        data = self._read_exact(n) if n else b""
-        if mask:
-            data = _ws_unmask(data, mask)
-        return opcode, data, bool(fin)
-
-    def recv_message(self):
-        """返回 (opcode, payload); 自动处理 ping/pong/close 与分片。"""
-        buf = b""
-        msg_op = None
-        while True:
-            opcode, data, fin = self.recv_frame()
-            if opcode == 0x8:
-                raise WSClosed()
-            if opcode == 0x9:
-                self.send_frame(0xA, data)
-                continue
-            if opcode == 0xA:
-                self.last_pong = time.time()
-                with self._ping_lock:
-                    started = self._pending_pings.pop(data, None)
-                if started is not None:
-                    self.ping_rtt_ms = (time.monotonic() - started) * 1000
-                continue
-            if opcode in (0x1, 0x2):
-                if msg_op is not None:
-                    raise WSClosed()      # 分片中突然出现新数据帧
-                msg_op, buf = opcode, data
-            elif opcode == 0x0:
-                if msg_op is None:
-                    raise WSClosed()
-                buf += data
-            else:
-                raise WSClosed()
-            if fin and msg_op is not None:
-                return msg_op, buf
-
-    def close(self):
-        self.alive = False
-        try:
-            self.send_frame(0x8, b"")
-        except OSError:
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+from wsproto import WSConn as WSConn  # noqa: E402  (拆分自本文件, 见 wsproto.py)
 
 
 # ---------------------------------------------------------------- 状态采集
@@ -1559,162 +492,18 @@ class WSConn:
 # WM_CLASS 长这样: "Navigator.firefox_firefox" / "code.code" / "chatgpt"。
 # 拿它去 .desktop 里找 Name= / Icon=, 面板上就能显示"Firefox Web Browser"+图标,
 # 而不是一串 0x02200017(用户反馈那样看不出是啥)。
-_APP_DIRS = ("/usr/share/applications", "/usr/local/share/applications",
-             "/var/lib/snapd/desktop/applications",
-             os.path.expanduser("~/.local/share/applications"))
-_ICON_ROOTS = ("/usr/share/icons", "/usr/local/share/icons",
-               os.path.expanduser("~/.local/share/icons"),
-               "/var/lib/snapd/desktop/icons", "/usr/share/pixmaps")
-_app_cache = {"t": 0.0, "idx": {}}
-_icon_cache = {}
 
 
-def _desktop_entries():
-    for d in _APP_DIRS:
-        try:
-            names = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for fn in names:
-            if not fn.endswith(".desktop"):
-                continue
-            try:
-                with open(os.path.join(d, fn), encoding="utf-8",
-                          errors="replace") as f:
-                    txt = f.read()
-            except OSError:
-                continue
-            if "[Desktop Entry]" not in txt:
-                continue
-
-            def get(k, txt=txt):
-                mm = re.search(r"^%s=(.*)$" % k, txt, re.M)
-                return mm.group(1).strip() if mm else ""
-
-            ex = (get("Exec").split() or [""])[0]
-            yield {"file": fn[:-8], "name": get("Name"), "icon": get("Icon"),
-                   "swc": get("StartupWMClass"), "exec": os.path.basename(ex)}
 
 
-def app_index():
-    """{小写键: .desktop 信息}。**分两遍**建: 先 StartupWMClass/文件名(准),
-    再 Exec 名(次准) —— 否则 code-url-handler.desktop(Exec 也叫 code)会把
-    正牌的 code.desktop 挤掉(实测踩到)。"""
-    now = time.time()
-    if _app_cache["idx"] and now - _app_cache["t"] < 600:
-        return _app_cache["idx"]
-    idx, ents = {}, list(_desktop_entries())
-    for pri in (0, 1):
-        for e in ents:
-            keys = (e["swc"], e["file"]) if pri == 0 else (e["exec"],)
-            for k in keys:
-                if k:
-                    idx.setdefault(k.lower(), e)
-    _app_cache.update(t=now, idx=idx)
-    return idx
 
 
-def match_app(cls):
-    """WM_CLASS -> .desktop 条目; 找不到返回 None(前端退回首字母角标)。"""
-    if not cls:
-        return None
-    idx = app_index()
-    if cls.lower() in idx:
-        return idx[cls.lower()]
-    parts = [x for x in re.split(r"[.\-_]", cls) if len(x) >= 3]
-    for x in sorted(set(parts), key=len, reverse=True):
-        if x.lower() in idx:
-            return idx[x.lower()]
-    # 模糊匹配**只允许后缀**(flclash 撞 clash)。以前也允许前缀, 结果 "system"
-    # 撞上了 system-config-printer, 把 Android 模拟器认成了"打印机"。
-    for x in sorted(set(parts), key=len, reverse=True):
-        xl = x.lower()
-        for k, e in idx.items():
-            if 4 <= len(k) <= 24 and k != xl and k.endswith(xl):
-                return e
-    return None
 
 
-_ICON_CACHE_DIR = os.path.join(DATA_DIR, "iconcache")
 
 
-def icon_scaled(path, px=64):
-    """图标太大就先缩到 px 见方再发。
-
-    /usr/share/pixmaps 里有些是 512x512 的原图(chatgpt.png 实测 **499KB**,
-    vscode.png 216KB), 而列表里只显示 ~20px —— 原样发出去手机上白等好几秒。
-    缩完一般几 KB。用**现成的 ffmpeg**(和采集那条路同一个二进制), 结果缓存在
-    data/iconcache; 小图和矢量图直接原样返回。
-    """
-    try:
-        if os.path.getsize(path) <= 24 * 1024:
-            return path
-    except OSError:
-        return path
-    if os.path.splitext(path)[1].lower() == ".svg":
-        return path
-    try:
-        key = "%s-%d-%d.png" % (os.path.basename(path), px, int(os.path.getmtime(path)))
-    except OSError:
-        return path
-    out = os.path.join(_ICON_CACHE_DIR, key)
-    if os.path.exists(out):
-        return out
-    try:
-        os.makedirs(_ICON_CACHE_DIR, exist_ok=True)
-        # 临时文件**必须带 .png**: ffmpeg 靠扩展名猜输出格式, 叫 .tmp 它会
-        # 直接报"Unable to find a suitable output format"然后失败(踩过)。
-        tmp = out + ".part.png"
-        r = subprocess.run(
-            [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", path,
-             "-vf", "scale=%d:%d:force_original_aspect_ratio=decrease" % (px, px),
-             "-frames:v", "1", tmp],
-            capture_output=True, timeout=15)
-        if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
-            os.replace(tmp, out)
-            return out
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return path
 
 
-def find_icon(name):
-    """把 .desktop 的 Icon= 解析成真实文件路径; 找不到返回 None。"""
-    if not name:
-        return None
-    if name in _icon_cache:
-        return _icon_cache[name]
-    path = None
-    if name.startswith("/"):
-        path = name if os.path.exists(name) else None
-    else:
-        for root in _ICON_ROOTS:
-            if not os.path.isdir(root):
-                continue
-            if root.endswith("pixmaps"):
-                for ext in (".png", ".svg", ".xpm"):
-                    f = os.path.join(root, name + ext)
-                    if os.path.exists(f):
-                        path = f
-                        break
-                continue
-            for theme in ("hicolor", "Yaru", "Adwaita", "Yaru-dark", ""):
-                for size in ("128x128", "96x96", "64x64", "48x48", "scalable",
-                             "256x256"):
-                    for ext in (".png", ".svg"):
-                        f = (os.path.join(root, theme, size, "apps", name + ext)
-                             if theme else os.path.join(root, size, "apps", name + ext))
-                        if os.path.exists(f):
-                            path = f
-                            break
-                    if path:
-                        break
-                if path:
-                    break
-            if path:
-                break
-    _icon_cache[name] = path
-    return path
 
 
 # ---- 空闲时长: 最后一次键盘/鼠标输入到现在 ----------------------------------
@@ -1726,1006 +515,26 @@ def find_icon(name):
 #
 # 它数的是**真实输入事件**(键盘/鼠标移动/按键/滚轮), 所以后台跑 AI 任务、放视频、
 # 程序自己弹窗换前台都**不会**重置它 —— 正是用户要的口径。
-_xss = {"lib": None, "dpy": None, "disp": None, "root": 0, "info": None}
-_xss_lock = threading.Lock()
 
 
-def x_idle_ms():
-    """返回 X 的空闲毫秒数; 拿不到返回 None。"""
-    disp = (session_env() or {}).get("DISPLAY") or os.environ.get("DISPLAY") or ":0"
-    with _xss_lock:
-        try:
-            if _xss["lib"] is None:
-                x11 = ctypes.CDLL("libX11.so.6")
-                x11.XOpenDisplay.restype = ctypes.c_void_p
-                x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-                x11.XDefaultRootWindow.restype = ctypes.c_ulong
-                x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-                xss = ctypes.CDLL("libXss.so.1")
-
-                class _Info(ctypes.Structure):
-                    _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int),
-                                ("kind", ctypes.c_int), ("since", ctypes.c_ulong),
-                                ("idle", ctypes.c_ulong), ("event_mask", ctypes.c_ulong)]
-                xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(_Info)
-                xss.XScreenSaverQueryInfo.restype = ctypes.c_int
-                xss.XScreenSaverQueryInfo.argtypes = [
-                    ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_Info)]
-                _xss["lib"] = (x11, xss, _Info)
-            x11, xss, _Info = _xss["lib"]
-            if _xss["dpy"] is None or _xss["disp"] != disp:
-                d = x11.XOpenDisplay(disp.encode())
-                if not d:
-                    return None
-                _xss["dpy"] = d
-                _xss["disp"] = disp
-                _xss["root"] = x11.XDefaultRootWindow(ctypes.c_void_p(d))
-                _xss["info"] = xss.XScreenSaverAllocInfo()
-            rc = xss.XScreenSaverQueryInfo(ctypes.c_void_p(_xss["dpy"]),
-                                           ctypes.c_ulong(_xss["root"]), _xss["info"])
-            if rc != 1:
-                return None
-            return int(_xss["info"].contents.idle)
-        except (OSError, AttributeError, ValueError):
-            return None
 
 
-class Collector:
-    # tailscale 健康检查里的话(`tailscale status` 末尾那段 # 开头的)。
-    # 给个默认空列表, 免得第一次快照时属性还不存在。
-    _ts_health = []
-
-    def __init__(self):
-        self._cpu_prev = None          # (ts, {core: ticks})
-        self._cpu_last = {"total": 0.0, "cores": []}
-        self._net_prev = {}            # if -> (ts, rx, tx)
-        self._proc_prev = None         # (ts, {pid: ticks})
-        self._proc_last = ([], [])
-        self._proc_lock = threading.Lock()
-        self._cpu_hot = 0              # CPU 连续超标次数(告警要"持续"才算, 见 alerts)
-        self.hostname = socket.gethostname()
-        # 慢字段(wmctrl / tailscale 都要起子进程)做 TTL 缓存: 状态面板每 1s 推一次,
-        # 不加缓存就等于每 2s 起两个进程, 和远程桌面的更新循环抢 CPU。
-        self._cache = {}
-        self._cache_lock = threading.Lock()
-
-    def _cached(self, key, ttl, fn):
-        now = time.time()
-        with self._cache_lock:
-            hit = self._cache.get(key)
-            if hit and hit[0] > now:
-                return hit[1]
-        val = fn()
-        with self._cache_lock:
-            self._cache[key] = (now + ttl, val)
-        return val
-
-    # -- CPU
-    def _cpu_sample(self):
-        s = {}
-        try:
-            with open("/proc/stat") as f:
-                for ln in f:
-                    if not ln.startswith("cpu"):
-                        continue
-                    parts = ln.split()
-                    vals = [int(x) for x in parts[1:9]]
-                    # (总 tick, 空闲 tick=idle+iowait); 空闲也计入总增量,
-                    # 占用率必须按 1 - Δidle/Δtotal 计算
-                    s[parts[0]] = (sum(vals), vals[3] + (vals[4] if len(vals) > 4 else 0))
-        except (OSError, ValueError, IndexError):
-            pass
-        return time.time(), s
-
-    def cpu(self):
-        now, cur = self._cpu_sample()
-        if self._cpu_prev is None:
-            self._cpu_prev = (now, cur)
-            return self._cpu_last
-        pts, prev = self._cpu_prev
-        dt = now - pts
-        if dt < 0.5:                    # 采样间隔太短(如预热后首帧)会虚高, 用上次结果
-            return self._cpu_last
-        self._cpu_prev = (now, cur)
-
-        def busy(name):
-            if name not in cur or name not in prev:
-                return None
-            dtotal = cur[name][0] - prev[name][0]
-            didle = cur[name][1] - prev[name][1]
-            if dtotal <= 0:
-                return 0.0
-            return min(100.0, max(0.0, 100.0 * (1.0 - didle / dtotal)))
-
-        cores = []
-        i = 0
-        while f"cpu{i}" in cur:
-            v = busy(f"cpu{i}")
-            if v is not None:
-                cores.append(round(v, 1))
-            i += 1
-        total = busy("cpu")
-        self._cpu_last = {"total": round(total, 1) if total is not None else 0.0,
-                          "cores": cores}
-        return self._cpu_last
-
-    # -- 内存
-    def mem(self):
-        info = {}
-        try:
-            with open("/proc/meminfo") as f:
-                for ln in f:
-                    k, _, v = ln.partition(":")
-                    info[k] = int(v.split()[0]) * 1024
-        except (OSError, ValueError, IndexError):
-            return {}
-        return {
-            "total": info.get("MemTotal", 0),
-            "avail": info.get("MemAvailable", 0),
-            "swap_total": info.get("SwapTotal", 0),
-            "swap_free": info.get("SwapFree", 0),
-        }
-
-    def load_uptime(self):
-        try:
-            with open("/proc/loadavg") as f:
-                load = f.read().split()[:3]
-            with open("/proc/uptime") as f:
-                up = float(f.read().split()[0])
-            return {"load": [float(x) for x in load], "uptime": up}
-        except (OSError, ValueError, IndexError):
-            return {"load": [], "uptime": 0}
-
-    # -- 网络
-    def net(self):
-        cur = {}
-        try:
-            with open("/proc/net/dev") as f:
-                for ln in f.readlines()[2:]:
-                    if ":" not in ln:
-                        continue
-                    ifname, data = ln.split(":", 1)
-                    ifname = ifname.strip()
-                    fld = data.split()
-                    cur[ifname] = (int(fld[0]), int(fld[8]))
-        except (OSError, ValueError, IndexError):
-            return []
-        now = time.time()
-        out = []
-        for ifname, (rx, tx) in cur.items():
-            if ifname == "lo":
-                continue
-            prev = self._net_prev.get(ifname)
-            self._net_prev[ifname] = (now, rx, tx)
-            rxr = txr = 0
-            if prev and now > prev[0]:
-                dt = now - prev[0]
-                rxr = max(rx - prev[1], 0) / dt
-                txr = max(tx - prev[2], 0) / dt
-            out.append({"if": ifname, "rx": round(rxr), "tx": round(txr),
-                        "rx_total": rx, "tx_total": tx})
-        # 清理已消失的网卡
-        for gone in [k for k in self._net_prev if k not in cur]:
-            del self._net_prev[gone]
-        out.sort(key=lambda x: x["rx"] + x["tx"], reverse=True)
-        return out
-
-    # -- 温度
-    def temps(self):
-        out = []
-        for hm in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
-            try:
-                with open(os.path.join(hm, "name")) as f:
-                    name = f.read().strip()
-            except OSError:
-                continue
-            for tin in sorted(glob.glob(os.path.join(hm, "temp*_input"))):
-                idx = re.search(r"temp(\d+)_input", tin).group(1)
-                try:
-                    with open(tin) as f:
-                        val = int(f.read().strip()) / 1000.0
-                except (OSError, ValueError):
-                    continue
-                label = f"temp{idx}"
-                lab_file = os.path.join(hm, f"temp{idx}_label")
-                if os.path.exists(lab_file):
-                    try:
-                        with open(lab_file) as f:
-                            label = f.read().strip()
-                    except OSError:
-                        pass
-                out.append([f"{name}/{label}", round(val, 1)])
-        return out
-
-    # -- 电池
-    def battery(self):
-        out = None
-        # 顺便把"电源插没插"读出来。**必须一起看** —— 内核只报电池自己的状态,
-        # 而笔记本在满电附近充电电路会来回切(充满→停充→微放→再充), status 就在
-        # Full / Not charging / Discharging 之间跳; 光看它会出现"插着电却显示
-        # Discharging"这种吓人的画面(用户反馈"来回切")。
-        ac = None
-        for ps in glob.glob("/sys/class/power_supply/*"):
-            try:
-                if open(os.path.join(ps, "type")).read().strip() == "Mains":
-                    ac = open(os.path.join(ps, "online")).read().strip() == "1"
-                    break
-            except (OSError, ValueError):
-                continue
-        for ps in glob.glob("/sys/class/power_supply/*"):
-            try:
-                with open(os.path.join(ps, "type")) as f:
-                    t = f.read().strip()
-                if t == "Battery":
-                    cap = int(open(os.path.join(ps, "capacity")).read().strip())
-                    st = open(os.path.join(ps, "status")).read().strip()
-                    watts = None
-                    pn = os.path.join(ps, "power_now")
-                    if os.path.exists(pn):
-                        watts = int(open(pn).read().strip()) / 1e6
-                    else:
-                        cn, vn = os.path.join(ps, "current_now"), os.path.join(ps, "voltage_now")
-                        if os.path.exists(cn) and os.path.exists(vn):
-                            watts = (int(open(cn).read().strip()) *
-                                     int(open(vn).read().strip())) / 1e12
-                    out = {"cap": cap, "status": st, "watts": watts, "ac": ac}
-            except (OSError, ValueError):
-                continue
-        return out
-
-    # -- 磁盘
-    def disks(self):
-        out, seen_dev, seen_mp = [], set(), set()
-        try:
-            with open("/proc/self/mounts") as f:
-                for ln in f:
-                    dev, mp, fstype = ln.split()[:3]
-                    if not dev.startswith("/dev/") or fstype == "swap":
-                        continue
-                    if fstype not in ("ext2", "ext3", "ext4", "btrfs", "xfs",
-                                      "f2fs", "vfat", "exfat", "ntfs", "fuseblk"):
-                        continue
-                    # 按**设备**去重, 不能只按挂载点: 同一个分区经常被 bind mount
-                    # 到多个路径(同一块磁盘可能挂到 /、/usr、/etc、/home/<用户>/... 多个挂载点
-                    # /dev/nvme0n1p9), 不去重磁盘卡片会被同一块盘刷屏,
-                    # 告警也会把同一条重复报十几遍。
-                    if dev in seen_dev or mp in seen_mp:
-                        continue
-                    seen_dev.add(dev)
-                    seen_mp.add(mp)
-                    try:
-                        st = os.statvfs(mp)
-                        out.append({"mp": mp, "total": st.f_frsize * st.f_blocks,
-                                    "free": st.f_frsize * st.f_bavail})
-                    except OSError:
-                        continue
-        except OSError:
-            pass
-        out.sort(key=lambda d: 0 if d["mp"] == "/" else 1)
-        return out
-
-    # -- GPU(i915 核显频率)
-    def gpu(self):
-        for card in sorted(glob.glob("/sys/class/drm/card[0-9]")):
-            try:
-                with open(os.path.join(card, "device", "vendor")) as f:
-                    if f.read().strip() != "0x8086":
-                        continue
-                cur = mx = None
-                f1 = os.path.join(card, "gt_cur_freq_mhz")
-                f2 = os.path.join(card, "gt_max_freq_mhz")
-                if os.path.exists(f1):
-                    cur = int(open(f1).read().strip())
-                if os.path.exists(f2):
-                    mx = int(open(f2).read().strip())
-                if cur is not None:
-                    return {"cur": cur, "max": mx}
-            except (OSError, ValueError):
-                continue
-        return None
-
-    # -- 进程
-    def _sample_procs(self):
-        now = time.time()
-        out = {}
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
-                continue
-            try:
-                with open(f"/proc/{pid}/stat", "rb") as f:
-                    raw = f.read()
-            except OSError:
-                continue
-            rp = raw.rfind(b")")
-            comm = raw[raw.find(b"(") + 1:rp].decode("utf-8", "replace")
-            fld = raw[rp + 2:].split()
-            try:
-                state = fld[0].decode()
-                ppid = int(fld[1])
-                ticks = int(fld[11]) + int(fld[12])
-                threads = int(fld[17])
-            except (IndexError, ValueError):
-                continue
-            rss = 0
-            try:
-                with open(f"/proc/{pid}/statm") as f:
-                    rss = int(f.read().split()[1]) * PAGE_SIZE
-            except (OSError, ValueError, IndexError):
-                pass
-            out[int(pid)] = (comm, state, ppid, ticks, rss, threads)
-        return now, out
-
-    def procs(self):
-        with self._proc_lock:
-            now, cur = self._sample_procs()
-            if self._proc_prev is None:
-                self._proc_prev = (now, cur)
-                return [], []
-            pts, prev = self._proc_prev
-            dt = now - pts
-            if dt < 0.5:               # 预热后立即采样会虚高, 沿用上次
-                return self._proc_last
-            self._proc_prev = (now, cur)
-            rows = []
-            for pid, (comm, state, ppid, ticks, rss, threads) in cur.items():
-                p = prev.get(pid)
-                cpu = (ticks - p[3]) / dt / CLK_TCK * 100 if p else 0.0
-                if p and ticks < p[3]:
-                    cpu = 0.0
-                rows.append({"pid": pid, "name": comm, "cpu": round(cpu, 1),
-                             "mem": rss, "state": state, "ppid": ppid,
-                             "threads": threads})
-            top_cpu = sorted(rows, key=lambda r: r["cpu"], reverse=True)[:12]
-            top_mem = sorted(rows, key=lambda r: r["mem"], reverse=True)[:12]
-            self._proc_last = (top_cpu, top_mem)
-            return top_cpu, top_mem
-
-    # -- 窗口(慢: 起 wmctrl 子进程, 缓存 6s)
-    def windows(self):
-        return self._cached("windows", 6.0, self._windows_now)
-
-    def _windows_now(self):
-        env = session_env()
-        if not env or not shutil.which("wmctrl"):
-            return []
-        try:
-            # 用 -lx 带上 WM_CLASS: 光靠标题分不出"GNOME Shell 自己的隐形窗口"。
-            r = subprocess.run(["wmctrl", "-lx"], env={**os.environ, **env},
-                               capture_output=True, text=True, timeout=4)
-            out = []
-            for ln in r.stdout.splitlines():
-                parts = ln.split(None, 4)          # ID 桌面 WM_CLASS 主机 标题
-                if len(parts) < 5:
-                    continue
-                wid, desk, cls, _host, title = parts
-                # 滤掉 GNOME Shell / 扩展的内部窗口: WM_CLASS 是 gjs.Gjs,
-                # 或者标题是 GTK 的占位串(@!<x>,<y>;<随机>) —— 它们不可见,
-                # 列在面板里就是纯噪音(用户反馈过 "0x04200003 @!0,0;BDHF 是什么")。
-                if cls == "gjs.Gjs" or re.match(r"^@!\d+,\d+;", title):
-                    continue
-                e = match_app(cls)
-                out.append({"id": wid, "title": title, "cls": cls,
-                            # 应用名(找不到就给个干净的兜底: 取 WM_CLASS 后半段)
-                            "app": (e["name"] if e and e["name"]
-                                    else cls.split(".")[-1] or cls),
-                            "icon": (e["icon"] if e else "")})
-            return out
-        except (OSError, subprocess.SubprocessError):
-            return []
-
-    # -- CPU 型号 / 大小核拓扑 / 频率
-    def _cpu_info_static(self):
-        """CPU 的"身份": 型号、线程数、P/E 核划分。这些不变, 缓存 1 小时。"""
-        model = ""
-        try:
-            with open("/proc/cpuinfo") as f:
-                for ln in f:
-                    if ln.startswith("model name"):
-                        model = ln.split(":", 1)[1].strip()
-                        break
-        except OSError:
-            pass
-
-        def count(path):
-            # /sys/devices/cpu_core|cpu_atom 是内核给混合架构(Intel 12 代以后)
-            # 暴露的分组, 形如 "0-7" / "8-17"。比去猜频率上限靠谱。
-            try:
-                with open(path) as f:
-                    txt = f.read().strip()
-            except OSError:
-                return 0
-            n = 0
-            for part in txt.split(","):
-                part = part.strip()
-                if not part:
-                    continue
-                if "-" in part:
-                    a, _, b = part.partition("-")
-                    try:
-                        n += int(b) - int(a) + 1
-                    except ValueError:
-                        pass
-                else:
-                    n += 1
-            return n
-
-        threads = 0
-        try:
-            threads = sum(1 for ln in open("/proc/cpuinfo") if ln.startswith("processor"))
-        except OSError:
-            pass
-        mhz_max = 0
-        for c in ("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
-                  "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"):
-            try:
-                mhz_max = max(mhz_max, int(open(c).read().strip()) // 1000)
-            except (OSError, ValueError):
-                pass
-        return {"model": model, "threads": threads,
-                "p": count("/sys/devices/cpu_core/cpus"),
-                "e": count("/sys/devices/cpu_atom/cpus"),
-                "mhz_max": mhz_max}
-
-    def cpu_info(self):
-        """型号/拓扑(缓存) + **当前频率**(每核瞬时值, 不缓存)。"""
-        info = dict(self._cached("cpuinfo", 3600.0, self._cpu_info_static))
-        try:
-            with open("/proc/cpuinfo") as f:
-                vals = [float(x) for x in re.findall(r"cpu MHz\s*:\s*([0-9.]+)", f.read())]
-        except (OSError, ValueError):
-            vals = []
-        if vals:
-            info["mhz"] = int(sum(vals) / len(vals))
-            info["mhz_lo"] = int(min(vals))
-            info["mhz_hi"] = int(max(vals))
-        return info
-
-    # -- 前台窗口 / 空闲时长 / 鼠标位置(面板 1s 推一次, 全缓存 2s)
-    def _activity_now(self):
-        """"现在在用哪个应用" + "上次有人操作是什么时候"。
-
-        - **前台窗口**: xdotool getactivewindow + wmctrl -lx 拿标题/类, 再映射成
-          应用名 + 图标(和窗口列表同一套)。
-        - **空闲时长**: 用 **GNOME 的 IdleMonitor**, 它数的是"最后一次键鼠输入到现在"。
-          所以后台挂着跑代码、放视频都不会被误判成"有人在动"(用户特别提到这点)——
-          那些不会产生输入事件。拿不到就退回 None(前端显示 --)。
-        - **鼠标位置**: xdotool getmouselocation。除了原始屏幕坐标, 还多给一份
-          0~1 的比例 —— 远程桌面那边靠它把指针定位到真实位置(帧缓冲是缩放过的,
-          客户端只要 frac * 帧缓冲宽 就能换算, 不用知道 x11vnc 用的什么缩放)。
-        """
-        env = session_env()
-        if not env:
-            return {}
-        full = {**os.environ, **env}
-        out = {}
-
-        def run(cmd, t=4):
-            try:
-                return subprocess.run(cmd, env=full, capture_output=True,
-                                      text=True, timeout=t).stdout
-            except (OSError, subprocess.SubprocessError):
-                return ""
-
-        # 空闲时长(= 最后一次键鼠输入到现在)
-        idle = x_idle_ms()
-        if idle is None:
-            # 退路: GNOME 的 IdleMonitor。**这台机器上它是坏的**(恒为 64ms,
-            # 而 xinput 显示根本没有输入事件), 所以只当兜底。
-            txt = run(["gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor",
-                       "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
-                       "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"])
-            mm = re.search(r"(\d+)", txt)
-            if mm:
-                idle = int(mm.group(1))
-        if idle is not None:
-            out["idle_ms"] = idle
-
-        # 鼠标位置
-        txt = run(["xdotool", "getmouselocation"])
-        mm = re.search(r"x:(\d+)\s+y:(\d+)", txt)
-        if mm:
-            mx, my = int(mm.group(1)), int(mm.group(2))
-            out["mouse"] = {"x": mx, "y": my}
-            try:
-                w, h = screen_size()
-                if w and h:
-                    out["mouse"]["fx"] = round(mx / float(w), 5)
-                    out["mouse"]["fy"] = round(my / float(h), 5)
-            except Exception:
-                pass
-
-        # 前台窗口
-        wid = run(["xdotool", "getactivewindow"]).strip()
-        if wid:
-            try:
-                wid = "0x%08x" % int(wid)
-            except ValueError:
-                wid = ""
-        for w in (self.windows() or []):
-            if wid and w.get("id", "").lower() == wid.lower():
-                out["active"] = {"id": w["id"], "title": w.get("title", ""),
-                                 "cls": w.get("cls", ""), "app": w.get("app", ""),
-                                 "icon": w.get("icon", "")}
-                break
-        else:
-            # wmctrl 列表里没有(比如刚切过去) -> 至少把 id 报出来
-            if wid:
-                out["active"] = {"id": wid, "title": "", "cls": "", "app": "", "icon": ""}
-        return out
-
-    def activity(self):
-        return self._cached("activity", 2.0, self._activity_now)
-
-    # -- Tailscale 设备(慢: 起 tailscale 子进程, 缓存 15s)
-    def tailscale(self):
-        return self._cached("peers", 15.0, self._tailscale_now)
-
-    def _tailscale_now(self):
-        if not shutil.which("tailscale"):
-            return []
-        try:
-            r = subprocess.run(["tailscale", "status"], capture_output=True,
-                               text=True, timeout=5)
-            out = []
-            health = []
-            for ln in r.stdout.splitlines():
-                # `tailscale status` 的末尾会附一段健康检查:
-                #     # Health check:
-                #     #     - Tailscale SSH enabled, but access controls don't ...
-                # 以前没管它 —— 那行按空白切完是 ['#','-','Tailscale','SSH',...],
-                # 于是被当成一台设备显示了出来: 主机名 "-"、系统 "SSH"、IP "#"。
-                # 用户看到的就是列表最下面那个莫名其妙的「- … # · SSH」。
-                s = ln.strip()
-                if s.startswith("#"):
-                    t = s.lstrip("#").strip()
-                    t = re.sub(r"^[-*\u2022]\s+", "", t)   # 去掉前面的列表符号
-                    if t and not t.lower().startswith("health check"):
-                        health.append(t)      # 这段其实有用, 别丢(自检里会报)
-                    continue
-                fld = ln.split()
-                if len(fld) < 5:
-                    continue
-                ip, host, _user, osname = fld[0], fld[1], fld[2], fld[3]
-                # 第一列必须是 IP —— 多一道保险, 免得将来 tailscale 再往 stdout
-                # 里塞别的段落, 又被当成设备。
-                if not _IPV4_RE.match(ip) and ":" not in ip:
-                    continue
-                status = " ".join(fld[4:])
-                offline = "offline" in status or "logged out" in status
-                out.append({"ip": ip, "host": host, "os": osname,
-                            "online": not offline, "self": "self" in status})
-            self._ts_health = health
-            return out
-        except (OSError, subprocess.SubprocessError):
-            return []
-
-    # ---- 异常告警 ----
-    # 阈值判断集中在服务端, 前端只负责显示 —— 免得两边各写一套、改一处忘一处。
-    # 关键在"持续": CPU 瞬时冲到 90% 很正常(编译/转码/解压), 连续几次超标才算
-    # 真有事; 内存/磁盘/温度变化慢, 可以直接判。
-    ALERT_SUSTAIN = 3                  # 连续 3 次快照(2s 一次 => 约 6 秒)
-
-    def _port_alive(self, port):
-        def probe():
-            s = socket.socket()
-            s.settimeout(0.6)
-            try:
-                s.connect(("127.0.0.1", port))
-                return True
-            except OSError:
-                return False
-            finally:
-                s.close()
-        # 10s 缓存: 状态面板 1s 推一次, 不加缓存等于每 2s 连一次端口
-        return self._cached(f"port{port}", 10, probe)
-
-    def alerts(self, snap):
-        out = []
-
-        def add(level, key, msg):
-            out.append({"level": level, "key": key, "msg": msg})
-
-        cpu = (snap.get("cpu") or {}).get("total") or 0
-        mem = snap.get("mem") or {}
-        disks = snap.get("disks") or []
-        temps = [t for t in (snap.get("temps") or []) if t[1] and 0 < t[1] < 150]
-        cores = len((snap.get("cpu") or {}).get("cores") or []) or 1
-
-        # CPU: 必须持续超标
-        self._cpu_hot = self._cpu_hot + 1 if cpu > 85 else 0
-        if self._cpu_hot >= self.ALERT_SUSTAIN:
-            add("crit" if cpu > 95 else "warn", "cpu",
-                f"CPU 持续 {cpu:.0f}%（已约 {self._cpu_hot * 2} 秒）")
-
-        # 内存 / 交换
-        if mem.get("total"):
-            p = 100.0 * (mem["total"] - mem["avail"]) / mem["total"]
-            if p > 93:
-                add("crit", "mem", f"内存 {p:.0f}%（快耗尽，可能开始杀进程）")
-            elif p > 85:
-                add("warn", "mem", f"内存 {p:.0f}%（偏高）")
-            sw = mem.get("swap_total") or 0
-            if sw and mem.get("swap_free") is not None:
-                sp = 100.0 * (sw - mem["swap_free"]) / sw
-                if sp > 60:
-                    add("warn", "swap", f"交换分区已用 {sp:.0f}%（内存不够用了）")
-
-        # 温度: 只看最高的那个有效读数
-        if temps:
-            name, val = max(temps, key=lambda t: t[1])
-            if val > 92:
-                add("crit", "temp", f"{name} {val:.0f}°C（过热，会被降频）")
-            elif val > 80:
-                add("warn", "temp", f"{name} {val:.0f}°C（偏高）")
-
-        # 磁盘
-        for d in disks:
-            if not d.get("total"):
-                continue
-            p = 100.0 * (d["total"] - d["free"]) / d["total"]
-            if p > 93:
-                add("crit", "disk", f"磁盘 {d['mp']} 已用 {p:.0f}%（快满）")
-            elif p > 85:
-                add("warn", "disk", f"磁盘 {d['mp']} 已用 {p:.0f}%")
-
-        # 电池(只在放电时才有意义)
-        bat = snap.get("battery")
-        if bat and bat.get("status") == "Discharging":
-            cap = bat.get("cap") or 100
-            if cap < 10:
-                add("crit", "bat", f"电池仅 {cap}%（马上关机，远程会断）")
-            elif cap < 20:
-                add("warn", "bat", f"电池 {cap}%（记得接电源）")
-
-        # 负载: 要跟核数比, 绝对值没意义
-        try:
-            l1 = float((snap.get("load") or ["0"])[0])
-        except (TypeError, ValueError):
-            l1 = 0.0
-        if l1 > cores * 3:
-            add("crit", "load", f"系统负载 {l1:.1f}（{cores} 核，严重过载）")
-        elif l1 > cores * 1.5:
-            add("warn", "load", f"系统负载 {l1:.1f}（{cores} 核，偏高）")
-
-        # 远程桌面连接数: x11vnc 是 -shared, 客户端越多共享更新循环越慢
-        n = snap.get("vnc_clients")
-        if isinstance(n, int):
-            if n > 4:
-                add("crit", "vnc", f"远程桌面有 {n} 个连接（遗留客户端在拖慢画面）")
-            elif n > 2:
-                add("warn", "vnc", f"远程桌面有 {n} 个连接（正常 1 个）")
-
-        # 外部服务: x11vnc 挂了就没有画面了, 必须报; 别的看本地扩展里配了什么
-        for name, port in [("x11vnc", VNC_PORT)] + (
-                list(LOCAL_EXTRAS.extra_ports()) if LOCAL_EXTRAS else []):
-            if not self._port_alive(port):
-                add("crit", "svc", f"{name} 未响应（{port} 端口不通）")
-
-        # 严重的排前面
-        out.sort(key=lambda a: 0 if a["level"] == "crit" else 1)
-        return out
-
-    def wifi(self):
-        """当前连着的 Wi-Fi: SSID + 信号强度(不是无线连接就返回 None)。
-
-        信号从 /proc/net/wireless 读 —— 纯标准库, 不需要装 iw/nmcli;
-        SSID 内核不给, 只能问外面: 依次试 iwgetid / nmcli, 都没有就退化成
-        "接口名 + 信号"(至少还剩信号强弱这一半信息)。
-        """
-        iface, link, level = None, None, None
-        try:
-            with open("/proc/net/wireless") as f:
-                for ln in f.readlines()[2:]:              # 前两行是表头
-                    if ":" not in ln:
-                        continue
-                    name, rest = ln.split(":", 1)
-                    fld = rest.split()
-                    if len(fld) >= 3:
-                        iface = name.strip()
-                        link = float(fld[1].rstrip("."))  # 习惯刻度 0~70
-                        level = float(fld[2].rstrip("."))  # dBm
-                        break
-        except (OSError, ValueError, IndexError):
-            pass
-        if not iface:
-            return None
-
-        ssid = ""
-        for cmd in (["iwgetid", "-r", iface],
-                    ["nmcli", "-t", "-f", "GENERAL.CONNECTION", "dev", "show", iface]):
-            try:
-                r = subprocess.run(cmd, env=x_env(), capture_output=True,
-                                   text=True, timeout=4)
-                out = (r.stdout or "").strip().splitlines()
-                if out:
-                    v = out[0].split(":", 1)[-1].strip()
-                    if v and v != "--":                   # nmcli 未连接时给 "--"
-                        ssid = v
-                        break
-            except (OSError, subprocess.SubprocessError):
-                continue
-
-        # 百分比: 优先按 dBm 换算(和系统托盘/手机那套一致), 没有 dBm 就用 link/70
-        pct = None
-        if isinstance(level, float) and -120 < level <= 0:
-            pct = int(max(0, min(100, 2 * (level + 100))))
-        elif isinstance(link, float):
-            pct = int(max(0, min(100, link / 70.0 * 100)))
-        return {"iface": iface, "ssid": ssid, "pct": pct,
-                "link": link, "level": level}
-
-    def snapshot(self):
-        top_cpu, top_mem = self.procs()
-        lu = self.load_uptime()
-        snap = {
-            "time": time.strftime("%H:%M:%S"),
-            "host": self.hostname,
-            "uptime": lu["uptime"],
-            "load": lu["load"],
-            "cpu": self.cpu(),
-            "mem": self.mem(),
-            "temps": self.temps(),
-            "battery": self.battery(),
-            "net": self.net(),
-            # SSID 要起子进程问 iwgetid/nmcli, 慢字段 —— 5s 一次就够(面板 1s 推一次)
-            "wifi": self._cached("wifi", 5, self.wifi),
-            "disks": self.disks(),
-            "gpu": self.gpu(),
-            "top_cpu": top_cpu,
-            "top_mem": top_mem,
-            "windows": self.windows(),
-            "peers": self.tailscale(),
-            "cpu_info": self.cpu_info(),
-            "activity": self.activity(),
-        }
-        # 桌面连接数: 每 5s 才数一次(面板 1s 推一次, 没必要那么勤)
-        snap["vnc_clients"] = self._cached("vncc", 5, vnc_client_count)
-        snap["ts_health"] = list(self._ts_health or [])
-        snap["alerts"] = self.alerts(snap)
-        return snap
-
-    def snapshot_json(self, ttl=0.8):
-        """带短 TTL 共享缓存的 JSON 快照: 多端同时开首页时只采一次、序列化一次。"""
-        lock = getattr(self, "_snap_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._snap_lock = lock
-            self._snap_at = 0.0
-            self._snap_json = ""
-        now = time.monotonic()
-        with lock:
-            if self._snap_json and (now - self._snap_at) < ttl:
-                return self._snap_json
-            payload = json.dumps(self.snapshot(), ensure_ascii=False)
-            self._snap_at = time.monotonic()
-            self._snap_json = payload
-            return payload
 
 
-try:
-    silent_sink_release()      # 启动清理: 以前版本可能留下 meow_silent, 别再影响系统
-except Exception:
-    pass
+
 COLLECTOR = Collector()
 COLLECTOR.cpu()          # 预热采样, 让首屏就有 CPU 数据
 COLLECTOR.procs()
 
 # ---------------------------------------------------------------- 终端(pty)
 
-_term_lock = threading.Lock()
-_term_count = 0
+from term import ws_term_bridge as ws_term_bridge  # noqa: E402  (拆分自本文件, 见 term.py)
 
 
-def _term_env():
-    """终端子进程的环境 —— **全部按当前机器推导, 不写死**。
-
-    之前把 HOME/USER/PATH 硬编码成具体路径, 换台机器(或换个用户名)终端就会
-    跑在错误的家目录和身份下。这里用 pwd 模块 + os 实际取值拼出来。
-    """
-    import pwd
-    # $HOME 优先 —— 服务运行环境自己声明的家目录才是它该用的。
-    # 但要校验属主: sudo/容器里 uid 和 $HOME 可能是两拨人的, 直接信 $HOME
-    # 会让终端跑在别人的目录下。属主对不上就退回按 uid 查 passwd。
-    home = user = None
-    env_home = os.environ.get("HOME")
-    if env_home and os.path.isdir(env_home):
-        try:
-            if os.stat(env_home).st_uid == os.getuid():
-                home = env_home
-        except OSError:
-            pass
-    try:
-        pw = pwd.getpwuid(os.getuid())
-        user = pw.pw_name
-        if home is None:
-            home = pw.pw_dir or os.path.expanduser("~")
-    except (KeyError, ImportError):
-        user = user or (os.environ.get("USER") or "user")
-        if home is None:
-            home = os.path.expanduser("~")
-    home_bin = os.path.join(home, ".local/bin")
-    local_bin = os.path.join(home, "bin")
-    path = os.pathsep.join([home_bin, local_bin, "/snap/bin",
-                            "/usr/local/sbin", "/usr/local/bin",
-                            "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
-    # 语言: 系统设了就跟着系统, 没设才退回 zh_CN.UTF-8(中文环境优先)
-    lang = (os.environ.get("LANG") or os.environ.get("LC_ALL") or "zh_CN.UTF-8")
-    return {
-        "PATH": path, "HOME": home, "USER": user, "LOGNAME": user,
-        "SHELL": os.environ.get("SHELL") or "/bin/bash",
-        "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": lang,
-        "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
-    }
 
 
-def ws_term_bridge(ws):
-    global _term_count
-    with _term_lock:
-        if _term_count >= MAX_TERMINALS:
-            ws.send_text(json.dumps({"t": "err", "d": "终端数量已达上限"}))
-            ws.close()
-            return
-        _term_count += 1
-    pid = fd = None
-    master = slave = None
-    p = pty_thread = None
-    try:
-        env = _term_env()
-        senv = session_env()
-        if senv:
-            env.update({k: v for k, v in senv.items()
-                        if k in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS")})
-
-        # 控制终端初始化放到独立解释器中，多线程服务不使用 preexec_fn。
-        try:
-            master, slave = os.openpty()
-        except OSError as e:
-            # 别静默吞掉: 容器/受限环境里没有 /dev/pts 会失败, 以前用户只会看到
-            # 一片空白的终端, 没有任何提示, 还以为是自己网络的问题。
-            audit("term", f"终端启动失败(无法分配 pty): {e}")
-            try:
-                ws.send_text(json.dumps(
-                    {"t": "err", "d": f"无法创建终端(pty): {e}"}))
-            except OSError:
-                pass
-            ws.close()
-            return
-
-        try:
-            p = subprocess.Popen(
-                [sys.executable, os.path.join(BASE_DIR, "pty_shell.py")], stdin=slave, stdout=slave,
-                stderr=slave, cwd=env["HOME"], env=env,
-                start_new_session=True, close_fds=True)
-        except OSError as e:
-            audit("term", f"终端启动失败(Popen): {e}")
-            try:
-                ws.send_text(json.dumps(
-                    {"t": "err", "d": f"无法启动终端: {e}"}))
-            except OSError:
-                pass
-            ws.close()
-            return
-        pid, fd = p.pid, master
-        master = None
-        os.close(slave)
-        slave = None
-
-        def pty_reader():
-            import select
-            try:
-                while ws.alive:
-                    ready, _, _ = select.select([fd], [], [], 1)
-                    if not ready:
-                        continue
-                    data = os.read(fd, 65536)
-                    if not data:
-                        break
-                    # 突发大输出合并(最多等 4ms 或凑满 64KB):
-                    # 单键回显无后续数据 -> 4ms 内无阻塞或立刻发; 刷屏日志减少 5~10x WS 帧开销
-                    if len(data) < 65536:
-                        chunks = [data]
-                        total = len(data)
-                        deadline = time.monotonic() + 0.004
-                        while total < 65536:
-                            rem = deadline - time.monotonic()
-                            if rem <= 0:
-                                break
-                            r2, _, _ = select.select([fd], [], [], rem)
-                            if not r2:
-                                break
-                            more = os.read(fd, 65536 - total)
-                            if not more:
-                                break
-                            chunks.append(more)
-                            total += len(more)
-                        if len(chunks) > 1:
-                            data = b"".join(chunks)
-                    ws.send_binary(data)
-            except OSError:
-                pass
-            finally:
-                ws.alive = False
-                try:
-                    ws.sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-
-        try:
-            if hasattr(socket, "TCP_NOTSENT_LOWAT"):
-                ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
-        except OSError:
-            pass
-
-        pty_thread = threading.Thread(target=pty_reader, daemon=True)
-        pty_thread.start()
-        threading.Thread(target=lambda: _hb(ws), daemon=True).start()
-
-        while ws.alive:
-            op, payload = ws.recv_message()
-            if op != 0x1:
-                continue
-            try:
-                msg = json.loads(payload.decode())
-            except (ValueError, UnicodeDecodeError):
-                continue
-            if not isinstance(msg, dict):
-                continue
-            t = msg.get("t")
-            if t == "i" and isinstance(msg.get("d"), str):
-                try:
-                    os.write(fd, msg["d"].encode())
-                except OSError:
-                    break
-            elif t == "r":
-                try:
-                    cols = max(2, min(int(msg.get("c", 80)), 500))
-                    rows = max(2, min(int(msg.get("r", 24)), 200))
-                    fcntl.ioctl(fd, 0x5414, struct.pack("HHHH", rows, cols, 0, 0))  # TIOCSWINSZ
-                    os.kill(pid, signal.SIGWINCH)
-                except (OSError, TypeError, ValueError, OverflowError):
-                    pass
-    except (WSClosed, OSError):
-        pass
-    finally:
-        for pty_fd in (master, slave):
-            if pty_fd is not None:
-                try:
-                    os.close(pty_fd)
-                except OSError:
-                    pass
-        ws.alive = False
-        try:
-            ws.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        if pid is not None:
-            try:
-                os.kill(pid, signal.SIGHUP)
-            except (ProcessLookupError, OSError):
-                pass
-        if pty_thread is not None:
-            pty_thread.join(timeout=2)
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if p is not None:
-            try:
-                p.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        ws.close()
-        with _term_lock:
-            _term_count -= 1
 
 
-def _hb(ws):
-    while ws.alive:
-        time.sleep(25)
-        if not ws.alive:
-            break
-        ws.ping()
 
 
 # ---------------------------------------------------------------- VNC 桥接
@@ -2733,508 +542,39 @@ def _hb(ws):
 # x11vnc 是 -shared 的: 每个桥接都是一个客户端, 客户端越多, 共享更新循环越慢,
 # 最后所有人都卡。僵尸客户端(手机锁屏/切网留下的)尤其致命。
 # 这里登记所有活着的桥接, 超过上限就把最早的踢掉 —— 保证最多只有这么多个。
-MAX_VNC_BRIDGES = 2
-VNC_PING_EVERY = 5
-_vnc_lock = threading.Lock()
-_vnc_bridges = []            # [[创建时间, teardown, 本地端口], ...] 按时间升序
-_vnc_network = {}            # viewer id -> WSConn；桥接退出时移除
+from vncproxy import _vnc_lock as _vnc_lock, _vnc_bridges as _vnc_bridges, _vnc_network as _vnc_network, ws_vnc_time as ws_vnc_time, vnc_network_stats as vnc_network_stats, ws_vnc_bridge as ws_vnc_bridge, vnc_client_count as vnc_client_count, _vnc_janitor as _vnc_janitor, vnc_module_preloads as vnc_module_preloads  # noqa: E402  (拆分自本文件, 见 vncproxy.py)
 # viewer id -> [WSConn]：**只报画面时间戳**的旁路通道(见 ws_vnc_time)。
 # 为什么不复用 /ws/vnc: 那条是**纯 RFB 字节流** ——
 #   · 往里插文本帧会把 noVNC 的协议顶乱, 只能靠"监听器注册顺序"去拦, 很脆;
 #   · 裸 RFB 的测试客户端(见 tests/vnc_stability_check.py)一看到 {"t":"f"}
 #     就直接报"不是 RFB 版本"(实测把 path_check 打挂了)。
 # 单独一条通道就谁也不影响。
-_vnc_time = {}
-_vnc_time_lock = threading.Lock()
 
 
-def vnc_time_publish(viewer, ms):
-    """把"这块画面是什么时候收到的"异步通知给该 viewer 的旁路订阅者。
-
-    只更新最新时间戳并唤醒旁路发送线程, 绝不在 VNC 图传热路径上做网络 I/O ——
-    避免旁路拥堵反过来拖慢主画面帧发送。
-    """
-    if not viewer:
-        return
-    with _vnc_time_lock:
-        subs = _vnc_time.get(viewer)
-        if not subs:
-            return
-        for sub in subs:
-            sub["ms"] = ms
-            sub["seq"] += 1
-            sub["ev"].set()
 
 
-def ws_vnc_time(ws, viewer):
-    """远程桌面的画面时间戳旁路: 异步合并推送最新帧时刻, 绝不阻塞图传主通道。"""
-    sub = {"ws": ws, "ms": 0, "seq": 0, "ev": threading.Event(), "closed": False}
-    try:
-        ws.sock.settimeout(15)
-    except OSError:
-        pass
-    with _vnc_time_lock:
-        _vnc_time.setdefault(viewer, []).append(sub)
-
-    def _sender():
-        sent_seq = 0
-        last_sent_at = 0.0
-        while not sub["closed"]:
-            sub["ev"].wait(timeout=1.0)
-            if sub["closed"]:
-                break
-            sub["ev"].clear()
-            # 最高 20Hz(50ms 间隔)合并推送最新时间戳, 减少弱网小包风暴
-            gap = 0.05 - (time.monotonic() - last_sent_at)
-            if gap > 0:
-                if sub["closed"]:
-                    break
-                time.sleep(gap)
-            with _vnc_time_lock:
-                seq = sub["seq"]
-                ms = sub["ms"]
-            if seq == sent_seq or not ms:
-                continue
-            try:
-                ws.send_text(f'{{"t":"f","s":{ms}}}')
-                sent_seq = seq
-                last_sent_at = time.monotonic()
-            except Exception:
-                sub["closed"] = True
-                try:
-                    ws.sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                break
-
-    sender = threading.Thread(target=_sender, name="vnc-time-send", daemon=True)
-    sender.start()
-    try:
-        while not sub["closed"]:
-            try:
-                ws.recv_message()          # 客户端不发东西; 靠它发现断开 + 回 pong
-            except socket.timeout:
-                continue                   # 只是暂时没数据, 不是断开
-            except Exception:
-                break
-    finally:
-        sub["closed"] = True
-        sub["ev"].set()
-        with _vnc_time_lock:
-            subs = _vnc_time.get(viewer)
-            if subs and sub in subs:
-                subs.remove(sub)
-            if subs is not None and not subs:
-                _vnc_time.pop(viewer, None)
-        sender.join(timeout=2)
-_TAILSCALE_PATH_TTL = 30.0
-_tailscale_path_lock = threading.Lock()
-_tailscale_path_cache = {"at": 0.0, "value": None, "refreshing": False}
 
 
-def _refresh_tailscale_path():
-    """后台读取 tailnet 路径；网络指标请求不等待此子进程。"""
-    try:
-        result = subprocess.run(["tailscale", "status", "--json"],
-                                capture_output=True, text=True, timeout=2)
-        try:
-            status = json.loads(result.stdout) if result.returncode == 0 else {}
-        except (TypeError, ValueError):
-            status = {}
-        peers = status.get("Peer") if isinstance(status, dict) else None
-        if not isinstance(peers, dict):
-            summary = {"state": "unknown", "peers": []}
-        else:
-            active = []
-            for peer in peers.values():
-                if not isinstance(peer, dict) or not peer.get("Active"):
-                    continue
-                relay = str(peer.get("Relay") or "").strip()
-                cur_addr = str(peer.get("CurAddr") or "").strip()
-                # CurAddr means a direct endpoint is currently selected. Relay can
-                # still name the peer's preferred DERP region, so check it second.
-                route = ("direct" if cur_addr else
-                         f"DERP relay ({relay})" if relay else
-                         "active; route unavailable")
-                active.append({
-                    "device": str(peer.get("HostName") or "unknown device"),
-                    "os": str(peer.get("OS") or "unknown"),
-                    "path": route,
-                })
-            summary = {"state": "ok" if active else "no_active_peer",
-                       "peers": active}
-    except (OSError, subprocess.SubprocessError):
-        summary = {"state": "unknown", "peers": []}
-    summary["scope"] = "tailnet active peers; not a confirmed route for this viewer"
-    with _tailscale_path_lock:
-        _tailscale_path_cache.update(at=time.monotonic(), value=summary,
-                                     refreshing=False)
 
 
-def _tailscale_path_summary():
-    """Return cached path immediately and schedule at most one stale refresh."""
-    with _tailscale_path_lock:
-        now = time.monotonic()
-        cached = _tailscale_path_cache["value"]
-        fresh = (cached is not None and
-                 now - _tailscale_path_cache["at"] < _TAILSCALE_PATH_TTL)
-        if not fresh and not _tailscale_path_cache["refreshing"]:
-            _tailscale_path_cache["refreshing"] = True
-            worker = threading.Thread(target=_refresh_tailscale_path,
-                                      name="tailscale-path-refresh", daemon=True)
-            try:
-                worker.start()
-            except RuntimeError:
-                _tailscale_path_cache["refreshing"] = False
-        if cached is not None:
-            return cached
-        return {"state": "unknown", "peers": [],
-                "scope": "tailnet active peers; not a confirmed route for this viewer"}
 
 
-def vnc_network_stats(viewer):
-    path_summary = _tailscale_path_summary()
-    with _vnc_lock:
-        ws = _vnc_network.get(viewer)
-        if ws is None:
-            return {"active": False, "tailnetPath": path_summary}
-        now = time.monotonic()
-        started = ws.send_started
-        pending_ms = (now - started) * 1000 if started is not None else 0
-        recent_ms = ws.last_send_ms if now - ws.last_send_at < 10 else 0
-        return {"active": ws.alive, "rttMs": ws.ping_rtt_ms,
-                "sendMs": max(pending_ms, recent_ms),
-                "pongAgeMs": (time.time() - ws.last_pong) * 1000,
-                "tailnetPath": path_summary}
 
 
-def _vnc_register(teardown, port=None):
-    """登记一个新桥接; 超了就把最早的踢掉, 返回被踢掉的数量。
-
-    port = 我们连 x11vnc 时用的**本地端口**。记着它, 巡检时才能区分
-    "这个连接是我们自己的桥接" 和 "这个连接是别人/历史遗留的"。
-    """
-    kicked = 0
-    with _vnc_lock:
-        _vnc_bridges.append([time.time(), teardown, port])
-        while len(_vnc_bridges) > MAX_VNC_BRIDGES:
-            old = _vnc_bridges.pop(0)
-            try:
-                old[1]()
-                kicked += 1
-            except (OSError, ValueError):
-                pass
-    if kicked:
-        audit("vnc", f"桥接数超上限({MAX_VNC_BRIDGES}), 已踢掉 {kicked} 个最旧的")
-    return kicked
 
 
-def _vnc_unregister(teardown):
-    with _vnc_lock:
-        for i, item in enumerate(_vnc_bridges):
-            if item[1] is teardown:
-                _vnc_bridges.pop(i)
-                break
 
 
-def ws_vnc_bridge(ws, viewer=""):
-    """浏览器 noVNC <-> 127.0.0.1:VNC_PORT x11vnc 双向搬运。
-
-    2026-09-14 加固(针对"用一会儿就卡/要刷新"):
-      - 去掉 vnc.settimeout(600): 画面静止时 x11vnc 可以几分钟不发一个字节,
-        原来的 600s 读超时会把正常连接判死。
-      - 浏览器侧加 90s 读写超时 + 每 20s 一个 WebSocket ping: 手机锁屏/切网后
-        常常留下半死连接, 而 x11vnc 在 -shared 下这种僵尸客户端会拖慢所有客户端
-        的共享更新循环。超时或心跳失败立刻拆链, 交给前端自动重连。
-      - ping 同时保住 Tailscale/WireGuard 的 NAT 映射, 减少"过一会儿就连不上"。
-    """
-    try:
-        vnc = socket.create_connection(("127.0.0.1", VNC_PORT), timeout=5)
-    except OSError as e:
-        audit("vnc", f"x11vnc 连接失败: {e}")
-        try:
-            ws.send_text(json.dumps({"t": "err", "d": f"无法连接远程桌面服务: {e}"}))
-        except OSError:
-            pass
-        ws.close()
-        return
-    # 超时 10s(**不是 None**): 见 v2w 和收尾处的注释 —— 线程还堵在 vnc 的
-    # recv/sendall 里时去 close(fd), 内核会替那个正在进行的系统调用继续持有
-    # socket: fd 没了、TCP 还是 ESTAB, x11vnc 那边就永远多一个客户端。
-    # 给个上限, 线程就一定退得出来, 关 fd 才是安全的。
-    vnc.settimeout(10)
-    try:
-        vnc_port = vnc.getsockname()[1]   # 我们这条连接的本地端口, 巡检时要认领
-    except OSError:
-        vnc_port = None
-    try:
-        vnc.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError:
-        pass
-    try:
-        # 读超时从 90s 收到 45s: 半死连接(手机锁屏/切网)越快清掉越好 ——
-        # 它们挂在 x11vnc 上会拖慢**所有**客户端的共享更新循环。
-        # 正常连接不会触发它: 心跳每 20s 一个 ping, 浏览器会自动回 pong。
-        ws.sock.settimeout(45)
-    except OSError:
-        pass
-    stop = threading.Event()
-
-    def teardown():
-        stop.set()
-        try:
-            ws.alive = False
-            ws.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            vnc.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-    _vnc_register(teardown, vnc_port)
-    if viewer:
-        with _vnc_lock:
-            _vnc_network[viewer] = ws
-
-    def v2w():
-        import select as _select
-        try:
-            while not stop.is_set():
-                # 先 select 等数据(1s 超时)再 recv, 别直接 recv 永久阻塞:
-                # 这样 stop 一置位本线程最多 1 秒就退出, 收尾处才敢等它 join 完
-                # 再关 fd。直接 recv 的话, 关 fd 时它可能还堵在系统调用里。
-                try:
-                    rd, _, _ = _select.select([vnc], [], [], 1.0)
-                except (OSError, ValueError):
-                    break
-                if not rd:
-                    continue
-                try:
-                    data = vnc.recv(65536)
-                except socket.timeout:
-                    continue          # select 说可读但抢输了, 下一轮再来
-                if not data:
-                    break
-                # 这块画面的"采集时刻" = x11vnc 刚把字节交给我们的这一刻。
-                # 下面那圈合并和 send_binary 都算发送侧的开销, 不该算进画面延时。
-                recv_at = int(time.time() * 1000)
-                # 把**已经到达**的数据一起收走, 合成一个 WebSocket 帧再发。
-                # x11vnc 一次更新常拆成好几个 8KB 小包, 不合的话手机每秒要处理
-                # 几百个 WS 消息 —— 纯属白烧手机 CPU, 还更容易被浏览器的调度抖动
-                # 拖慢。这里只收"已就绪"的数据(select 超时 0, 不等待),
-                # 所以**不增加延迟**, 只是把零碎的小帧并成大帧。
-                total = len(data)
-                if total < 262144:
-                    chunks = [data]
-                    while total < 262144:
-                        try:
-                            rd, _, _ = _select.select([vnc], [], [], 0)
-                        except (OSError, ValueError):
-                            break
-                        if not rd:
-                            break
-                        try:
-                            more = vnc.recv(65536)
-                        except OSError:
-                            break
-                        if not more:
-                            break
-                        chunks.append(more)
-                        total += len(more)
-                    if len(chunks) > 1:
-                        data = b"".join(chunks)
-                ws.send_started = time.monotonic()
-                try:
-                    # 先发主画面帧, 再异步通知旁路时间戳(见 ws_vnc_time),
-                    # 确保遥测绝不会阻塞或延迟视频帧发送。
-                    ws.send_binary(data)
-                    ws.last_send_ms = (time.monotonic() - ws.send_started) * 1000
-                    ws.last_send_at = time.monotonic()
-                    vnc_time_publish(viewer, recv_at)
-                finally:
-                    ws.send_started = None
-        except (OSError, WSClosed):
-            pass
-        finally:
-            teardown()
-
-    def w2v():
-        try:
-            while not stop.is_set():
-                op, payload = ws.recv_message()
-                if payload:
-                    vnc.sendall(payload)
-        except (OSError, WSClosed):
-            pass
-        finally:
-            teardown()
-
-    def heartbeat():
-        # 每 5 秒检查一次, 但只在需要时才发 ping:
-        #  - 长时间没发过 ping → 发一个(顺便保住 Tailscale/WireGuard 的 NAT 映射)
-        #  - **超过 25 秒没收到 pong → 判定对端已死, 立刻拆链**
-        # 为什么要看 pong: 手机锁屏/切网后连接会变成半死状态 —— 数据还发得出去
-        # (只是堆在 TCP 缓冲里), 但对端早就不处理了。原来只发 ping 不看 pong,
-        # 这种连接要等 90 秒读超时才消失; 而 x11vnc 是 -shared, 僵尸客户端会拖慢
-        # **所有**客户端的共享更新循环。现在 25 秒就清掉。
-        last_ping = time.time()
-        while not stop.is_set():
-            if stop.wait(5):
-                return
-            if not ws.alive:
-                break
-            if time.time() - ws.last_pong > 40:
-                break
-            if time.time() - last_ping >= VNC_PING_EVERY:
-                ws.ping()
-                last_ping = time.time()
-                if not ws.alive:
-                    break
-        teardown()
-
-    threads = []
-    for fn in (v2w, w2v, heartbeat):
-        t = threading.Thread(target=fn, daemon=True)
-        t.start()
-        threads.append(t)
-    stop.wait()
-    # ★ 关 fd 之前**必须等搬运线程真的退出**(2026-09-16 修):
-    # 线程还堵在 vnc.recv()/sendall() 里时调 vnc.close(), 内核会替那个正在
-    # 进行的系统调用继续持有 socket —— fd 没了, TCP 却还是 ESTAB。表现就是
-    # x11vnc 上挂着一个"没人认领"的客户端(`ss -tnp` 看不到属主 fd, 但
-    # `ss -e` 的 cgroup 是我们的), 而我们的登记表是空的。
-    # `-shared` 模式下客户端越多共享更新循环越慢 → **所有人一起卡**, 就是
-    # "越用越卡"的根源。实测每 2~3 次连接就漏一个, 一晚上能攒到 7 个。
-    for t in threads:
-        t.join(timeout=3)
-    stuck = [t.name for t in threads if t.is_alive()]
-    if stuck:
-        audit("vnc", f"桥接线程未及时退出: {','.join(stuck)} (可能有连接残留)")
-    _vnc_unregister(teardown)           # 主动退出也要撤下登记, 别占着名额
-    if viewer:
-        with _vnc_lock:
-            if _vnc_network.get(viewer) is ws:
-                del _vnc_network[viewer]
-    try:
-        vnc.close()
-    except OSError:
-        pass
-    ws.close()
 
 
 # ---------------------------------------------------------------- 连接维护
 
-def vnc_client_sockets():
-    """x11vnc 上当前挂着的客户端连接: [{"port": 本地端口, "owner": 属主}]。
-
-    数的是 **peer 为 :5900 的那一端**(= 连向 x11vnc 的客户端 socket, 也就是我们
-    的桥接)。顺带把属主(`ss -tnp` 的 `users:(("python3",pid=…))`)一起带回来,
-    是为了**能自证**: 多出来的连接究竟是谁的 —— 我们自己的旧进程? 测试脚本?
-    还是别的什么东西。查不到属主就是空串(通常是别的用户的进程)。
-
-    x11vnc 是 `-shared`: **客户端越多, 共享更新循环越慢**, 所有客户端的画面
-    一起被拖慢 —— 表现就是"延迟正常但画面一直重连"。正常应该只有你自己 1 个。
-    """
-    try:
-        out = subprocess.run(["ss", "-tnp"], capture_output=True, text=True,
-                             timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if not out.strip():
-        return None
-    seen, found = set(), []
-    for ln in out.splitlines():
-        f = ln.split()
-        # State Recv-Q Send-Q Local Peer [users:(...)]
-        if len(f) < 5 or f[0] != "ESTAB":
-            continue
-        if not f[4].endswith(f":{VNC_PORT}"):      # 只认"客户端 -> x11vnc"方向
-            continue
-        port = f[3].rsplit(":", 1)[-1]
-        if port == str(VNC_PORT) or port in seen:  # 回环自连 / 重复行
-            continue
-        seen.add(port)
-        owner = ""
-        for tok in f[5:]:
-            if tok.startswith("users:"):
-                owner = tok
-                break
-        found.append({"port": port, "owner": owner})
-    return found
 
 
-def vnc_foreign_sockets(socks):
-    """从 vnc_client_sockets() 的结果里挑出**不属于任何已登记桥接**的连接。
-
-    这就是"遗留连接"的判据: 端口对不上, 说明它不是我们当前这个进程开的 ——
-    可能是我们上一代进程/别的实例/测试脚本留下的。单独抽成函数是为了能被
-    测试直接调用(巡检那是个 while True 的循环, 没法从外面验)。
-    """
-    if not socks:
-        return []
-    with _vnc_lock:
-        ports = [it[2] for it in _vnc_bridges]
-    # 只要有一条桥接没记下端口(getsockname 失败), 就认不出哪些是自己的 ——
-    # 这时**宁可不下结论**: 巡检动手的代价是重启 x11vnc, 会掐掉你自己的会话,
-    # 误判比漏判贵得多。
-    if any(p is None for p in ports):
-        return []
-    ours = set(ports)
-    return [s for s in socks if s["port"] not in ours]
 
 
-def vnc_client_count():
-    """x11vnc 上当前挂着几个客户端（None = 查不到）。"""
-    s = vnc_client_sockets()
-    return None if s is None else len(s)
 
 
-def _vnc_janitor():
-    """巡检 x11vnc 上的**遗留客户端**, 攒到一定量就重启 x11vnc 清掉。
-
-    为什么必须有它: 手机锁屏 / 切网络 / 浏览器被系统杀掉时, 连接往往**不会正常
-    关闭** —— 这些半死连接会一直挂在 x11vnc 上(实测见过一次 8 个, 属主进程早就
-    没了但 socket 还在 ESTAB)。而 x11vnc 是 `-shared`: **客户端越多, 共享更新
-    循环越慢, 所有客户端的画面一起被拖慢**, 表现就是"延迟正常但画面很卡"。
-
-    判据: 正常情况下"我们登记的桥接数" ≥ "x11vnc 上的客户端数", 多出来的就是遗留。
-    **连续 3 次(约 60 秒)都对不上才动手** —— 页面刷新时新旧连接会短暂重叠,
-    一次性判断容易误伤。
-    """
-    stale = 0
-    last_fix = 0.0
-    while True:
-        time.sleep(20)
-        try:
-            socks = vnc_client_sockets()
-            if socks is None:
-                continue
-            with _vnc_lock:
-                b = len(_vnc_bridges)
-            n = len(socks)
-            # 端口不在我们登记里的 = 遗留连接。带上属主信息是为了能自证:
-            # 真出问题时日志里直接写着是谁(进程名+pid), 不用再猜。
-            foreign = vnc_foreign_sockets(socks)
-            over = n - max(1, b)          # 多出来的(不在我们登记里的)客户端数
-            if over > 0:
-                stale += 1
-            else:
-                stale = 0
-            # 多 1 个: 连续 3 次(60s)才动手; 多 2 个以上: 2 次(40s)就动手
-            need = 2 if over >= 2 else 3
-            if stale >= need and time.time() - last_fix > 600:
-                stale = 0
-                last_fix = time.time()
-                who = ", ".join(s["owner"] or ("本地端口 " + s["port"])
-                                for s in foreign)[:220]
-                audit("vnc", f"巡检: x11vnc 上有 {n} 个客户端但只登记了 {b} 个桥接"
-                             f"(多 {over} 个), 判定为遗留连接 -> 重启 x11vnc 清理"
-                             f"; 遗留属主: {who or '未知(可能属别的用户)'}")
-                subprocess.run(["systemctl", "--user", "restart", "meow-vnc"],
-                               env=x_env(), capture_output=True, timeout=25)
-        except Exception:
-            pass          # 巡检本身绝不能把服务搞挂
 
 
 def _restart_soon(delay=1.2):
@@ -3346,263 +686,39 @@ def ws_status_push(ws):
 #     (没人看就不该开着摄像头), 也省电省 CPU。
 #   - 推的是 JPEG 一帧一帧(binary WS), 前端直接当图片显示, 不做任何录像/落盘。
 
-CAM_DEFAULT_DEV = "/dev/video0"
-CAM_DEFAULT_SIZE = "640x480"
-CAM_DEFAULT_FPS = 12
-CAM_MAX_FPS = 60
+from media import CAM_DEFAULT_DEV as CAM_DEFAULT_DEV, CAM_DEFAULT_SIZE as CAM_DEFAULT_SIZE, CAM_DEFAULT_FPS as CAM_DEFAULT_FPS, CAM_MAX_FPS as CAM_MAX_FPS, CAM_PING_EVERY as CAM_PING_EVERY, CAM_VIEWER_TIMEOUT as CAM_VIEWER_TIMEOUT, CAM_IO_TIMEOUT as CAM_IO_TIMEOUT  # noqa: E402  (拆分自本文件, 见 media.py)
 # 摄像头驱动的**实际**输出速率(它会忽略 -framerate, 实测 27~28fps)。
 # 写进 ffmpeg 是为了让 -r 的丢帧换算有个对的基准。
-CAM_INPUT_FPS = 30
 # MJPEG 质量(ffmpeg 的 -q:v, 越小越好)。5 相对摄像头原生图 PSNR 44.9dB,
 # 肉眼分辨不出, 体积只有它的 1/3.6。
-CAM_QUALITY = 5
-_CAM_SIZES = ("320x240", "640x480", "1280x720", "1920x1080")
+from media import _CAM_SIZES as _CAM_SIZES, _page_seen as _page_seen  # noqa: E402  (拆分自本文件, 见 media.py)
 # 「还有人在看吗」的**唯一判据是前端 JS 主动发来的心跳**, 不是 WebSocket 的 pong:
 # 浏览器/系统的网络栈会自动回 pong, 哪怕页面早就切到后台、JS 已经被挂起。
 # 所以 JS 心跳一停(切后台/锁屏/离开), 就当没人看, 关掉摄像头。
 # 下面两个允许用环境变量压小 —— 好让 console/tests/cam_check.py 几秒内就能
 # 把"心跳停了会不会自己停采"验完(生产环境保持默认)。
-CAM_PING_EVERY = float(os.environ.get("MEOW_CAM_PING_EVERY") or 5)
-CAM_VIEWER_TIMEOUT = float(os.environ.get("MEOW_CAM_VIEWER_TIMEOUT") or 20)
-CAM_IO_TIMEOUT = max(10, CAM_VIEWER_TIMEOUT)  # IO 超时不早于观看心跳宽限
 
 
-V4L2_CAP_VIDEO_CAPTURE = 0x00000001
-V4L2_CAP_DEVICE_CAPS = 0x80000000
-_VIDIOC_QUERYCAP = 0x80685600          # _IOR('V', 0, struct v4l2_capability)
-_VIDIOC_S_CTRL = 0xC008561C            # _IOWR('V', 28, struct v4l2_control)
-
-V4L2_CID_EXPOSURE_AUTO = 0x009A0901
-V4L2_EXPOSURE_APERTURE_PRIORITY = 3    # uvcvideo 的"自动曝光"档(驱动默认值)
 
 
-def _cam_auto_exposure(dev):
-    """开采集前把曝光模式拨回自动。
 
-    2026-11-08 实机踩坑: 摄像头被别的程序切成 Manual Mode(1) 后, 曝光时间会
-    停在一个小值(实测 exposure_time_absolute=100, 即 10ms) —— 画面平均亮度只有
-    5/255, 几乎全黑, 和环境光没关系。UVC 控制量是**设备状态**, 不随进程退出
-    复位, 本服务会原样继承上一个使用者留下的烂设置。
-    ffmpeg 的 v4l2 输入没有曝光选项, 只能开设备用 VIDIOC_S_CTRL 设置。
-    没有该控件的设备(采集卡/虚拟设备)会 EINVAL, 忽略即可。
-    """
-    try:
-        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
-    except OSError:
-        return
-    try:
-        ctrl = bytearray(struct.pack("<Ii", V4L2_CID_EXPOSURE_AUTO,
-                                     V4L2_EXPOSURE_APERTURE_PRIORITY))
-        fcntl.ioctl(fd, _VIDIOC_S_CTRL, ctrl, True)
-    except OSError:
-        pass
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+from media import _cam_auto_exposure as _cam_auto_exposure, cam_devices as cam_devices, cam_label as cam_label, _cam_release_current as _cam_release_current, ws_cam_bridge as ws_cam_bridge, _cam_send_err as _cam_send_err, audio_sources as audio_sources, audio_unmute as audio_unmute, _default_sink_name as _default_sink_name, audio_pick_source_cached as audio_pick_source_cached, audio_pick_source as audio_pick_source, audio_list_mics_cached as audio_list_mics_cached, audio_list_mics as audio_list_mics, audio_out_mode as audio_out_mode, _restore_pre_silent_volume as _restore_pre_silent_volume, silent_sink_ensure as silent_sink_ensure, silent_sink_release as silent_sink_release, audio_hub_lag as audio_hub_lag, audio_chunk_capture_ms as audio_chunk_capture_ms, audio_since_set as audio_since_set, audio_since_get as audio_since_get, _hub_detach as _hub_detach, _hub_ensure as _hub_ensure, _audio_hint as _audio_hint, _audio_release_current as _audio_release_current, _cam_lock as _cam_lock, _cam_session as _cam_session, _audio_session as _audio_session, _mics_cache as _mics_cache  # noqa: E402  (拆分自本文件, 见 media.py)
 
 
-def _caps_is_capture(buf):
-    """从 VIDIOC_QUERYCAP 的返回里判断能不能采画面(独立出来方便单测)。
-
-    v4l2_capability: driver[16] card[32] bus_info[32] version[4] caps[4] device_caps[4]
-                     -> caps 在 84, device_caps 在 88
-    驱动若声明了 V4L2_CAP_DEVICE_CAPS, 要看 device_caps(整体 caps 是"整套设备"的)。
-    """
-    caps, dcaps = struct.unpack_from("<II", bytes(buf), 84)
-    used = dcaps if caps & V4L2_CAP_DEVICE_CAPS else caps
-    return bool(used & V4L2_CAP_VIDEO_CAPTURE)
 
 
-def _v4l2_is_capture(dev):
-    """这个 /dev/videoN 真的能采集画面吗?
-
-    笔记本内置摄像头常常注册**两个**节点: video0 是真采集, video1 往往只是
-    metadata(给 ISP/人脸算法用), 拿它去采会直接失败。问一句 QUERYCAP 就知道。
-    """
-    try:
-        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
-    except OSError:
-        return False
-    try:
-        buf = bytearray(104)
-        fcntl.ioctl(fd, _VIDIOC_QUERYCAP, buf, True)
-    except OSError:
-        return False
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    return _caps_is_capture(buf)
 
 
-def cam_devices(capture_only=True):
-    """列出本机视频设备节点。看不到不代表没有 —— 可能只是权限或命名空间。"""
-    try:
-        files = [p for p in glob.glob("/dev/video*") if re.search(r"\d+$", p)]
-    except OSError:
-        return []
-    def key(p):
-        m = re.search(r"(\d+)$", p)
-        return int(m.group(1)) if m else 0
-    files = sorted(files, key=key)
-    if not capture_only or not files:
-        return files
-    cams = [p for p in files if _v4l2_is_capture(p)]
-    # 一个都没判出来(老内核/没权限/容器)就别把能用的也弄没了 —— 宁可多列一个
-    return cams or files
 
 
-def cam_label(dev):
-    """给设备一个人类可读的名字, 比如 'FHD Camera · /dev/video0'。
-
-    从 sysfs 读, **不打开设备** —— 打开会让摄像头指示灯闪一下。
-    """
-    base = os.path.basename(dev)
-    name = ""
-    try:
-        with open(f"/sys/class/video4linux/{base}/name", errors="replace") as f:
-            name = f.read().strip()
-    except OSError:
-        pass
-    # 内核给的常是 "厂商: 产品"(如 "FHD Camera: FHD Camera"), 冒号前那段没信息量
-    if ": " in name:
-        name = name.split(": ")[-1].strip() or name
-    return f"{name} · {base}" if name else dev
 
 
-def _jpeg_frames(stream):
-    """从连续的 MJPEG 字节流里切出一张张完整 JPEG(FFD8…FFD9)。
-
-    ffmpeg -f mjpeg 输出的就是首尾相接的 JPEG, 没有长度前缀, 必须自己按标记分帧。
-    帧数据里不会出现裸的 FFD9(字节填充会插 00), 所以找第一个 FFD9 是安全的。
-
-    **必须用 read1() 而不是 read()** —— 和音频那条路同一个坑(见 _audio_start):
-    `read(n)` 会一直阻塞到**攒满 n 字节**才返回。这里要 64KB, 而软编出来的帧
-    只有 12KB(640x480), 等于硬等 5 帧凑齐才肯处理 —— 凭空给画面加了
-    5/12fps ≈ **400ms** 的延时, 而且帧率被压成"一批一批"地跳。
-    read1(n) 是"有多少给多少", 来一帧就切一帧。
-    """
-    buf = b""
-    while True:
-        chunk = stream.read1(65536)
-        if not chunk:
-            break
-        buf += chunk
-        while True:
-            i = buf.find(b"\xff\xd8")
-            if i < 0:
-                buf = b""
-                break
-            if i:
-                buf = buf[i:]
-            j = buf.find(b"\xff\xd9", 2)
-            if j < 0:
-                break
-            frame = buf[:j + 2]
-            buf = buf[j + 2:]
-            yield frame
 
 
-def _cam_attempts(dev, size, fps):
-    """采集参数: **解码 + 按用户选的 fps 重新编码**, 不再直出 copy。
-
-    2026-10-23 实测这台机器(华为 MateBook + SenseTek FHD Camera)之后改的:
-
-      - 这颗摄像头**根本不认 -framerate**: 要 5fps 照样吐 28fps; 而直出那条路
-        又用不了 -r(裸 mjpeg 封装里 ffmpeg 丢不掉包)。结果就是用户选
-        "320×240 省流量" 也照样烧 10Mbps —— 帧率选项等于形同虚设。
-      - 直出 MJPEG 每帧 44KB(640x480); 软编 -q:v 5 只要 12KB, 相对原图
-        PSNR 44.9dB(40dB 以上肉眼分辨不出), 流量是 **1/9**。
-      - CPU 代价可以忽略: 27.7% -> 32.2%(单核百分比)。直出那条路本来也要把
-        10Mbps 从 USB 搬进管道, 并不省。
-
-    第一组让摄像头直出 MJPEG 给 ffmpeg 解码(USB 上只走压缩流, 省 USB 带宽),
-    第二组兜底: 摄像头不支持 MJPEG 输出(只给 YUYV 之类)时让 ffmpeg 自己挑输入格式。
-    -framerate 给固定值是因为驱动会忽略它 —— 写实际速率(30)才和 -r 的换算对得上。
-    """
-    common = [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "v4l2"]
-    tail = ["-video_size", size, "-framerate", str(CAM_INPUT_FPS), "-i", dev,
-            "-c:v", "mjpeg", "-q:v", str(CAM_QUALITY),
-            "-r", str(fps), "-f", "mjpeg", "-"]
-    return [
-        [*common, "-input_format", "mjpeg", *tail],
-        [*common, *tail],
-    ]
 
 
-def _cam_start(dev, size, fps, first_timeout=4.0):
-    """起一个 ffmpeg 并等到拿到第一帧。返回 (proc, queue, err)。"""
-    q = queue.Queue(maxsize=64)          # 有上限: 客户端卡住时别让帧堆爆内存
-    last_err = ""
-    pdeath = getattr(STREAM_ENGINE, "_set_pdeathsig", None) if STREAM_ENGINE else None
-    for args in _cam_attempts(dev, size, fps):
-        try:
-            p = subprocess.Popen(args, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=x_env(),
-                                 preexec_fn=pdeath)
-        except OSError as e:
-            last_err = f"{e.__class__.__name__}: {e}"
-            continue
-
-        def reader(p=p, q=q):
-            try:
-                for f in _jpeg_frames(p.stdout):
-                    # ★ 时间戳打在**这里** —— 帧一从采集管道读出来就记。
-                    # 以前是等发送那一刻才 `time.time()`, 两者差的是"出帧到真正
-                    # 发出去"这段时间(排队 + WS 写阻塞), 机器一忙能有几十毫秒。
-                    # 那不是网络延时, 不该算进用户看到的"画面多久以前"。
-                    # 口径: 从这里开始计时, 即**采集侧**时刻(比传感器真正曝光晚
-                    # 一个"驱动+编码"的量, 实测 ~7ms)。
-                    q.put((int(time.time() * 1000), f))
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    q.put(None)
-                except Exception:
-                    pass
-
-        threading.Thread(target=reader, daemon=True).start()
-        try:
-            first = q.get(timeout=first_timeout)
-        except queue.Empty:
-            first = None
-        if first is not None:
-            # 后台持续排空 stderr, 避免长时采集写满 64KB 管道导致 ffmpeg 卡死
-            def _drain_stderr(pipe=p.stderr):
-                try:
-                    while pipe.read(4096):
-                        pass
-                except (OSError, ValueError):
-                    pass
-            threading.Thread(target=_drain_stderr, daemon=True).start()
-            q.put(first)                  # 放回去, 让推送循环统一发
-            return p, q, ""
-        # 这组参数没出帧 —— 收一下 ffmpeg 的报错再试下一组
-        try:
-            p.kill()
-        except OSError:
-            pass
-        try:
-            err = p.stderr.read()
-        except (OSError, ValueError):
-            err = b""
-        msg = err.decode("utf-8", "replace").strip().splitlines()
-        if msg:
-            # 累积而不是覆盖: busy 这类关键信息常常只出现在第一组尝试里
-            last_err = (last_err + " | " if last_err else "") + msg[-1][:200]
-        try:
-            p.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
-    return None, None, last_err or "摄像头没有输出画面"
 
 
-_cam_lock = threading.Lock()
-_cam_session = {"proc": None, "stop": None}      # 同一时刻只允许一个采集会话
 # "摄像头页还开着"的最近时刻。**两条心跳都写它**: 摄像头 WS 的 {"t":"hb"}
 # 和麦克风的 /api/audio/hb。
 #
@@ -3613,255 +729,16 @@ _cam_session = {"proc": None, "stop": None}      # 同一时刻只允许一个�
 # 2026-10-23: 摄像头和麦克风拆成两个独立开关之后, 收音不能再只绑摄像头 WS 的
 # 心跳 —— "只开麦克风不开摄像头"、"开着收音把摄像头关掉"这两种用法都会被
 # 误判成"人走了"而把收音掐掉。所以麦克风自己发一条心跳(见 /api/audio/hb)。
-_page_seen = {"t": 0.0}
 
 
-def _cam_release_current(timeout=3.0):
-    """让上一个会话收工, 并等它**真的**把设备放开。
-
-    摄像头是独占设备: 上一个 ffmpeg 还没退出就开新的, 必然 "Device or resource
-    busy"。刷新页面/重连/从后台切回来都会触发, 这是 busy 最常见的原因。
-    """
-    stop = _cam_session.get("stop")
-    proc = _cam_session.get("proc")
-    if stop is not None:
-        stop.set()
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        end = time.time() + timeout
-        while time.time() < end and proc.poll() is None:
-            time.sleep(0.05)
-        if proc.poll() is None:                  # 还不退就下狠手
-            try:
-                proc.kill()
-                proc.wait(timeout=1)
-            except (OSError, subprocess.SubprocessError):
-                pass
-        # 记一笔: 否则"开始采集"次数会多于"停止采集", 看着像泄漏
-        audit("cam", f"踢掉上一个采集会话 (pid={proc.pid})")
-    _cam_session["proc"] = None
-    _cam_session["stop"] = None
 
 
-def _cam_hint(err):
-    """把 ffmpeg 的英文报错翻成人能看懂的原因。"""
-    e = (err or "").lower()
-    if "busy" in e or "temporarily unavailable" in e:
-        return ("摄像头被占用 —— 可能是别的程序在用(视频会议/浏览器/拍照软件), "
-                "或上一次采集还没释放。关掉占用程序、稍等两秒再试")
-    if "permission denied" in e:
-        return "没有权限访问摄像头(执行 sudo usermod -aG video $USER 后重新登录)"
-    if "no such device" in e or "no such file" in e:
-        return "摄像头设备不存在(可能没接好或被拔掉了)"
-    if "not a video capture device" in e or "inappropriate ioctl" in e:
-        return "这个节点不是采集设备(内置摄像头常有个只给算法用的兄弟节点)"
-    return err or "未知错误"
 
 
-def _cam_stop(proc):
-    """确保 ffmpeg 真的死掉 —— 漏一个就会在后台一直占着摄像头。"""
-    if proc is None:
-        return
-    try:
-        proc.terminate()
-        proc.wait(timeout=2)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if proc.poll() is None:
-        try:
-            proc.kill()
-            proc.wait(timeout=2)
-        except (OSError, subprocess.SubprocessError):
-            pass
 
 
-def ws_cam_bridge(ws, dev=None, size=None, fps=None):
-    """摄像头 -> 浏览器。单向推 MJPEG 帧。"""
-    t0 = time.time()          # 记时长, 停止时写进日志
-    dev = dev or CAM_DEFAULT_DEV
-    size = size if size in _CAM_SIZES else CAM_DEFAULT_SIZE
-    try:
-        fps = max(1, min(int(fps or CAM_DEFAULT_FPS), CAM_MAX_FPS))
-    except (TypeError, ValueError):
-        fps = CAM_DEFAULT_FPS
-
-    if not shutil.which(FFMPEG):
-        _cam_send_err(ws, "未安装 ffmpeg, 无法采集摄像头")
-        return
-
-    if not os.path.exists(dev):
-        devs = cam_devices()
-        if not devs:
-            _cam_send_err(ws, "没有找到可用的摄像头设备")
-            return
-        dev = devs[0]                     # 指定的不存在就用第一个能采集的
-
-    stop = threading.Event()
-    with _cam_lock:
-        # 摄像头是独占的: 先让上一个会话彻底放开设备再开新的, 否则必然 busy。
-        # 刷新页面 / 自动重连 / 从后台切回来都会走到这里。
-        _cam_release_current()
-        # 曝光模式是设备状态, 会被上一个用摄像头的程序留下来 —— 手动 + 短曝光
-        # 就是一片黑。每次开采集都拨回自动。
-        _cam_auto_exposure(dev)
-        proc, frames, err = _cam_start(dev, size, fps)
-        if proc is None:
-            _cam_send_err(ws, "打开摄像头失败: " + _cam_hint(err))
-            return
-        _cam_session["proc"] = proc
-        _cam_session["stop"] = stop
-
-    audit("cam", f"摄像头开始采集 {dev} {size}@{fps}fps (pid={proc.pid})")
-    try:
-        ws.send_text(json.dumps({"t": "start", "dev": dev,
-                                 "size": size, "fps": fps}))
-    except OSError:
-        pass
-
-    def pump():
-        """把帧推给前端。
-
-        **宁可掉帧, 不可积压**: 每次发送前把队列里积压的旧帧全丢掉, 只发最新那一帧。
-        手机网络一慢, 旧帧会在队列和内核发送缓冲区里排长队 —— 画面越看越滞后,
-        而且**永远追不回来**(生产者一直比消费者快)。监控场景下"跳掉几帧"远比
-        "延迟一直涨"可接受。
-
-        帧率这里**不再自己掐**: 摄像头那侧已经用 `-r` 限过了(见 _cam_attempts)。
-        早先试过在这儿再按 1/fps 兜一道, 结果是**误杀** —— ffmpeg 丢帧后的输出
-        间隔是 72/108ms 跳着来的(输入 28fps 的 2 帧或 3 帧), 一刀切在 70.8ms
-        上就把 72ms 那些也扔了, 12fps 实测掉到 8.2fps。
-        """
-        try:
-            while not stop.is_set():
-                try:
-                    f = frames.get(timeout=1.0)
-                except queue.Empty:
-                    continue
-                if f is None:
-                    break
-                # 丢积压: 一路取到队列空, 手上只留最后一帧
-                while True:
-                    try:
-                        nxt = frames.get_nowait()
-                    except queue.Empty:
-                        break
-                    if nxt is None:
-                        f = None
-                        break
-                    f = nxt
-                if f is None:
-                    break
-                # 每帧先发一条极小的文本消息: "这一帧是什么时候**采出来**的"。
-                # 前端拿它算"屏幕上这张画面是多少秒以前的"(配合 /api/time 的
-                # 时钟对齐, 见 cam.js)。时间戳来自读管道那一刻, 不是这一刻 ——
-                # 排队/发送阻塞不该算成画面延时。
-                # 用独立的文本消息而不是往 JPEG 里塞头: 二进制格式一个字节都不用动,
-                # 不认识 {"t":"f"} 的老前端会直接忽略它, 行为完全不变。
-                ts, blob = f
-                ws.send_text(json.dumps({"t": "f", "s": ts}))
-                ws.send_binary(blob)
-        except (OSError, WSClosed, ValueError):
-            pass
-        finally:
-            stop.set()
-
-    # 前端最后一次心跳的时间 —— 判"还有没有人在看"就看它
-    last_viewer = time.time()
-    _page_seen["t"] = last_viewer         # 供 /api/audio 复用(见 _serve_audio)
-
-    def reader():
-        """按 WS 协议读客户端消息, 只关心一件事: 前端 JS 还在不在发心跳。
-
-        2026-09-22 修: 原来这里是 `ws.sock.recv()` 直接读原始字节, 后果有三 ——
-          (a) 浏览器回的 pong 被当成普通数据, WSConn.last_pong 永远停在连上那一刻,
-              于是"看 pong 判活"这套机制对摄像头完全失效;
-          (b) 浏览器发来的 close 帧同样被当成"有数据", 服务端既不回应也不停采集;
-          (c) 于是"按返回/切后台"之后, 只要 TCP 没有立刻 FIN(webview 在等服务端的
-              close 回应、手机锁屏/切网造成的半死连接, 这些都很常见), 采集就永远
-              不停, 摄像头指示灯一直亮 —— 和页面上"没人观看立即停止"的承诺不符。
-
-        现在按协议读: close 帧会抛 WSClosed -> 立刻停; 同时只把前端 JS 的
-        {"t":"hb"} 当作"有人在看"。切到后台时 JS 定时器被节流到几乎不跑, 心跳一停
-        就停采集 —— 哪怕浏览器还在自动回 pong。
-        """
-        nonlocal last_viewer
-        try:
-            while not stop.is_set():
-                op, data = ws.recv_message()
-                if op == 0x1:                       # 前端心跳 {"t":"hb"}
-                    try:
-                        if json.loads(data.decode("utf-8", "replace")).get("t") == "hb":
-                            last_viewer = time.time()
-                            _page_seen["t"] = last_viewer   # 给 /api/audio 复用
-                    except (ValueError, AttributeError, TypeError):
-                        pass
-        except socket.timeout:
-            pass
-        except (OSError, WSClosed):
-            pass
-        finally:
-            stop.set()
-
-    def watch():
-        """看门狗: 定期 ping(NAT 保活), 并盯着"前端多久没来心跳了"。"""
-        while not stop.is_set():
-            if stop.wait(CAM_PING_EVERY):
-                return
-            if not ws.alive:
-                break
-            idle = time.time() - last_viewer
-            if idle > CAM_VIEWER_TIMEOUT:
-                audit("cam", "%.0fs 没收到前端心跳, 判定没人看, 停采集" % idle)
-                break
-        stop.set()
-
-    try:
-        # 10s 这个值两头都要顾: 客户端不再收数据时 sendall 要尽快超时(别白开着
-        # 摄像头), 同时又不会把浏览器的控制帧读成半截(心跳/close 都是几字节, 一次到)。
-        ws.sock.settimeout(CAM_IO_TIMEOUT)
-        # 限制内核发送缓冲, 防止 4G/5G 弱网下积压十几帧旧 JPEG 造成延迟飙升
-        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
-            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
-    except OSError:
-        pass
-
-    t = threading.Thread(target=pump, daemon=True)
-    t.start()
-    t2 = threading.Thread(target=reader, daemon=True)
-    t2.start()
-    t3 = threading.Thread(target=watch, daemon=True)
-    t3.start()
-    try:
-        stop.wait()                       # pump 或 watch 谁先发现问题都一样
-    finally:
-        stop.set()
-        _cam_stop(proc)
-        t.join(timeout=3)
-        with _cam_lock:
-            # 只清自己: 可能已经有新会话顶上来了, 别把它的记录抹掉
-            if _cam_session.get("proc") is proc:
-                _cam_session["proc"] = None
-                _cam_session["stop"] = None
-        try:
-            ws.close()
-        except OSError:
-            pass
-    audit("cam", "摄像头停止 %s (pid=%d, 共 %.0fs)" % (dev, proc.pid, time.time() - t0))
 
 
-def _cam_send_err(ws, msg):
-    audit("cam", "失败: " + msg)
-    try:
-        ws.send_text(json.dumps({"t": "err", "d": msg}))
-    except OSError:
-        pass
-    try:
-        ws.close()
-    except OSError:
-        pass
 
 
 # ---------------------------------------------------------------- 声音
@@ -3873,169 +750,20 @@ def _cam_send_err(ws, msg):
 #   - 走 HTTP 流式 MP3: 浏览器原生解码, 手机上省电, 也不用引入 JS 解码器
 #     (代价是有 1~2 秒缓冲延迟; 监控场景完全够用)
 
-AUDIO_RATE = 24000          # 语音够用, 省流量
-AUDIO_BITRATE = "48k"
-_audio_lock = threading.Lock()
-_audio_session = {"proc": None, "stop": None}
 
 
-def audio_sources():
-    """列出 PulseAudio 的输入源。返回 [(源名, 是不是 monitor 回环)]。
-
-    `.monitor` 结尾的是"扬声器回环"(能听到电脑播的声音, 但没播就是纯静音),
-    不是麦克风。笔记本上两者常常都在, 选错就会出现"明明在采集却一点声都没有"。
-    """
-    try:
-        r = subprocess.run(["pactl", "list", "sources", "short"], env=x_env(),
-                           capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    out = []
-    for line in (r.stdout or "").strip().splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 2 and parts[1]:
-            out.append((parts[1], parts[1].endswith(".monitor")))
-    return out
 
 
-def audio_default_mic():
-    """挑一个真正的麦克风(排除 .monitor 回环)。找不到就退回 default。"""
-    for name, is_mon in audio_sources():
-        if not is_mon:
-            return name
-    return "default"
 
 
-def audio_unmute(src):
-    """取消静音并把采集音量拉满。
-
-    笔记本内置麦克风在 PulseAudio 里常常默认是 muted, 表现同样是"一点声都没有"。
-    用户已经明确点了"开启声音", 帮他解除是合理的。
-    """
-    if not src or src == "default":
-        return False
-    ok = False
-    for args in (["pactl", "set-source-mute", src, "0"],
-                 ["pactl", "set-source-volume", src, "100%"]):
-        try:
-            subprocess.run(args, env=x_env(), capture_output=True, timeout=3)
-            ok = True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return ok
 
 
-def audio_level(kind="pulse", src="default", seconds=1.5, wait=2.5):
-    """采一小段看看电平 —— 用来判断"到底有没有采到声音"。
-
-    安静环境下也应该有 -60 ~ -40 dB 的底噪; 如果是 -91 dB(数字静音),
-    说明选错了源(扬声器回环)或麦克风被静音。
-
-    wait: 在 seconds 之外额外容忍多少秒。**会挂起的设备**(这台机器的内置
-    DMIC 就是: 能打开但一个字节都不出)只能靠超时跳过 —— 给太大就会白等。
-    多个候选请用 audio_probe_all() 并行探, 别串行调这个。
-    """
-    # -fragment_size **必须加**: 不加的话 PipeWire 每 ~2 秒才肯给一大块,
-    # 而 -t 只要采 0.7 秒 —— ffmpeg 照样得等那一大块到手才算完, 单次探测就吃掉
-    # 4.2 秒(实测 4172ms -> 833ms, 2026-10-23)。摄像头页一进去就要把所有候选
-    # 探一遍, 这个差别直接决定"点开麦克风等 5 秒"还是"等 1 秒"。
-    frag = ["-fragment_size", "2048"] if kind == "pulse" else []
-    cmd = [FFMPEG, "-hide_banner", "-f", kind, *frag, "-i", src,
-           "-t", str(seconds), "-af", "volumedetect", "-f", "null", "-"]
-    try:
-        p = subprocess.run(cmd, env=x_env(), capture_output=True,
-                           text=True, timeout=seconds + wait + 6)   # 放宽: 这台机器光打开 pulse 源就要 2s+
-    except (OSError, subprocess.SubprocessError) as e:
-        return {"ok": False, "err": str(e), "kind": kind, "src": src}
-    err = p.stderr or ""
-    def num(pat):
-        m = re.search(pat, err)
-        return float(m.group(1)) if m else None
-    mx = num(r"max_volume:\s*([-\d.]+)\s*dB")
-    # 把 ffmpeg 的最后一行 stderr 也带上: 探测"没结果"时, /api/audio/check 里能直接
-    # 看到**为什么**(设备忙? 权限? 源没了?)。以前这里吞掉 stderr, 出问题只能干瞪眼。
-    tail = (err.strip().splitlines() or [""])[-1][:200]
-    return {
-        "ok": p.returncode == 0 and mx is not None,
-        "kind": kind, "src": src, "rc": p.returncode, "stderr": tail,
-        "mean_volume": num(r"mean_volume:\s*([-\d.]+)\s*dB"),
-        "max_volume": mx,
-        "silent": (mx if mx is not None else -91.0) <= -90.0,
-    }
 
 
-def audio_probe_all(cands, seconds=1.2, wait=2.5, workers=8):
-    """**并行**探测所有候选, 返回与 cands 同序的电平结果列表。
-
-    为什么要并行: 串行探测的耗时是"所有候选之和", 而只要有**一个会挂起的
-    设备**(这台机器的内置 DMIC 就是), 它就要吃掉一整个超时。实测这台机器
-    mic 模式 5 个候选串行要 12 秒, 前端进摄像头页就一直转圈。
-    并行之后总耗时 = 最慢的那一个(约 seconds+wait)。
-    """
-    if not cands:
-        return []
-    out = [None] * len(cands)
-
-    def one(i):
-        kind, src = cands[i]
-        try:
-            out[i] = audio_level(kind, src, seconds, wait)
-        except Exception as e:                     # 兜底: 单个失败不影响整体
-            out[i] = {"ok": False, "err": str(e), "kind": kind, "src": src}
-
-    with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(workers, len(cands))) as ex:
-        list(ex.map(one, range(len(cands))))
-    return out
 
 
-def audio_probe_candidates(cands, seconds=0.7, wait=2.0):
-    """探测全部候选, 返回与 cands **同序**的结果列表。
-
-    分两路**同时**跑, 总耗时 = 两路里较慢的那一路, 而不是相加:
-
-    - pulse 一路: 源是共享的(多个客户端可同时录音) → 候选之间并行
-    - 非 pulse(alsa) 一路: 设备独占(`plughw:0,0` 和 `default` 可能指向
-      同一块硬件, 并发打开会 EBUSY) → 候选之间串行
-
-    这台机器 mic 模式有 5 个候选、其中内置 DMIC 会挂起吃满超时:
-    串行 12 秒 → 现在约 3 秒。
-    """
-    out = [None] * len(cands)
-    pulse = [(i, c) for i, c in enumerate(cands) if c[0] == "pulse"]
-    other = [(i, c) for i, c in enumerate(cands) if c[0] != "pulse"]
-
-    def do_pulse():
-        if not pulse:
-            return
-        for (i, _), lv in zip(pulse,
-                              audio_probe_all([c for _, c in pulse], seconds, wait)):
-            out[i] = lv
-
-    def do_other():
-        for i, (kind, src) in other:          # 独占设备, 串行
-            try:
-                out[i] = audio_level(kind, src, seconds, wait)
-            except Exception as e:
-                out[i] = {"ok": False, "err": str(e), "kind": kind, "src": src}
-
-    ths = [threading.Thread(target=f, daemon=True) for f in (do_pulse, do_other)]
-    for t in ths:
-        t.start()
-    for t in ths:
-        t.join()
-    return [lv if lv is not None
-            else {"ok": False, "err": "skipped", "kind": c[0], "src": c[1]}
-            for lv, c in zip(out, cands)]
 
 
-def _default_sink_name():
-    try:
-        r = subprocess.run(["pactl", "get-default-sink"], env=x_env(),
-                           capture_output=True, text=True, timeout=5)
-        return (r.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
 
 
 def screen_modes():
@@ -4084,68 +812,11 @@ def set_screen_mode(name):
     return True, "ok"
 
 
-def _volume_target():
-    """音量滑块该调哪个 sink。
-
-    这是**故意的**二级控制(用户明确要的语义):
-      - 电脑输出: 调硬件默认输出 —— 就是电脑扬声器的音量
-      - 模拟输出: 调**虚拟输出** —— 声音已经在那儿了, 于是滑块成了"发给手机的音量",
-        手机上还能用自己的音量键再调一次, 两级互不冲突
-    (原来靠"默认输出恰好被切成虚拟输出"间接实现, 太脆; 现在写死。)
-    """
-    if audio_out_mode() == "silent" and _sink_idx(NULL_SINK):
-        return NULL_SINK
-    return _default_sink_name()
 
 
-def get_pc_volume():
-    """读默认输出设备的当前主音量。
-
-    返回 {"vol": 0~150 整数(取声道最大值), "muted": bool, "sink": 名}；
-    pactl 不可用 / 找不到默认设备时返回 None。
-    """
-    sink = _volume_target()
-    if not sink:
-        return None
-    try:
-        r = subprocess.run(["pactl", "get-sink-volume", sink],
-                           env=x_env(), capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode != 0:
-        return None
-    pcts = [int(x) for x in re.findall(r"(\d+)%", r.stdout or "")]
-    if not pcts:
-        return None
-    vol = max(pcts)
-    muted = False
-    try:
-        rm = subprocess.run(["pactl", "get-sink-mute", sink],
-                            env=x_env(), capture_output=True, text=True, timeout=5)
-        if rm.returncode == 0:
-            muted = bool(re.search(r"mute:\s*yes", (rm.stdout or ""), re.I))
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return {"vol": vol, "muted": muted, "sink": sink}
+from media import get_pc_volume as get_pc_volume, set_pc_volume as set_pc_volume, SILENT_VOL as SILENT_VOL  # noqa: E402  (拆分自本文件, 见 media.py)
 
 
-def set_pc_volume(pct):
-    """设默认输出设备主音量为 pct(0~150 整数)。返回 (ok, msg)。"""
-    sink = _volume_target()
-    if not sink:
-        return False, "找不到默认输出设备(pactl get-default-sink 无输出)"
-    try:
-        pct = max(0, min(150, int(pct)))
-    except (TypeError, ValueError):
-        return False, "音量必须是 0~150 的整数"
-    try:
-        r = subprocess.run(["pactl", "set-sink-volume", sink, f"{pct}%"],
-                           env=x_env(), capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, f"调用 pactl 失败: {e}"
-    if r.returncode != 0:
-        return False, (r.stderr or r.stdout or "pactl 返回非零").strip()
-    return True, "ok"
 
 
 # ---------------------------------------------------------------- 屏幕亮度
@@ -4307,243 +978,45 @@ def bg_css():
     return "<style>%s</style>\n" % "".join(out)
 
 
-def audio_default_monitor():
-    """默认输出设备对应的 monitor —— 采它就能拿到"电脑正在放的声音"。
-
-    实测: 播放测试音时 monitor 能采到 -18 dB, 完全可用。
-    """
-    mons = [n for n, mon in audio_sources() if mon]
-    try:
-        r = subprocess.run(["pactl", "get-default-sink"], env=x_env(),
-                           capture_output=True, text=True, timeout=5)
-        sink = (r.stdout or "").strip()
-        cand = sink + ".monitor"
-        if sink and cand in mons:          # 必须真的存在于源列表里才认
-            return cand
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return mons[0] if mons else None       # 退而求其次: 第一个回环
 
 
-def audio_candidates(mode="auto"):
-    """按优先级列出候选。mode: 'mic'=麦克风 / 'sys'=电脑声音 / 'auto'=自动"""
-    srcs = audio_sources()
-    mics = [n for n, mon in srcs if not mon]
-    mons = [n for n, mon in srcs if mon]
-    cands = []
-    if mode == "sys":
-        d = audio_default_monitor()
-        if d:
-            cands.append(("pulse", d))
-        cands += [("pulse", m) for m in mons]
-    elif mode == "mic":
-        cands += [("pulse", m) for m in mics]
-    else:
-        cands += [("pulse", m) for m in mics]
-        d = audio_default_monitor()
-        if d:
-            cands.append(("pulse", d))
-        cands += [("pulse", m) for m in mons]
-    # pactl 不可用(或只有回环)时, 直接走 ALSA 硬件
-    cands.append(("alsa", "plughw:0,0"))
-    cands.append(("alsa", "default"))
-    cands.append(("pulse", "default"))    # 最后才用 default(很可能是空回环)
-    return cands
 
 
 # 选源探测很慢(要真去开设备试采), 而这台机器光开一个 pulse 源就要 2s+ ——
 # 每次点 🔊 都等 2~3 秒才出声不值得, 而结果短时间内是稳定的。缓存它。
-_audio_pick_cache = {}
-_audio_pick_lock = threading.Lock()
 
 
-def audio_pick_source_cached(mode="auto", ttl=120):
-    """audio_pick_source 的缓存版(给正常播放路径用)。
-
-    诊断接口 /api/audio/check 一律走**不缓存**的原函数 —— 排查时就是要看实时的。
-    """
-    now = time.time()
-    with _audio_pick_lock:
-        hit = _audio_pick_cache.get(mode)
-        if hit and hit[0] > now:
-            return hit[1]
-    val = audio_pick_source(mode)
-    with _audio_pick_lock:
-        _audio_pick_cache[mode] = (now + ttl, val)
-    return val
 
 
-def audio_pick_source(mode="auto", seconds=0.9):
-    """挑一个真的有信号的源, 返回 (kind, src, 尝试记录)。
-
-    **mode='sys' 时不做静音检测**: 电脑没在放声音时 monitor 本来就是静音,
-    检测会把它误判成"不可用"而跳过 —— 那正好是要采的那个。
-
-    pulse 候选并行探(快); 命中就立刻返回, 不浪费时间去试 alsa。
-    只有 pulse 全都不行时才串行试 alsa(独占设备, 不能并发)。
-    """
-    cands = audio_candidates(mode)
-    if mode == "sys" and cands:
-        kind, src = cands[0]
-        return kind, src, [{"kind": kind, "src": src,
-                            "ok": True, "silent": None}]
-    tried = []
-    pulse = [c for c in cands if c[0] == "pulse"]
-    other = [c for c in cands if c[0] != "pulse"]
-    if pulse:
-        for (kind, src), info in zip(pulse,
-                                     audio_probe_all(pulse, seconds, wait=2.0)):
-            tried.append(info)
-            if info.get("ok") and not info.get("silent"):
-                return kind, src, tried
-    for kind, src in other:
-        info = audio_level(kind, src, seconds, wait=2.0)
-        tried.append(info)
-        if info.get("ok") and not info.get("silent"):
-            return kind, src, tried
-    return cands[0][0], cands[0][1], tried
 
 
-def _audio_label(src):
-    """给音频设备一个短一点的、能区分内置/外接/DMIC的显示名。"""
-    if not src:
-        return ""
-    low = src.lower()
-    if "usb-" in low:
-        where = "外接USB"
-    elif "bluez" in low:
-        where = "蓝牙麦"
-    elif "pci-" in low or "platform-" in low:
-        where = "内置"
-    else:
-        where = ""
-    if "capture.6.0" in low or "dmic" in low:
-        return f"{where} 数字麦克风(DMIC)".strip()
-    if "capture.0.0" in low:
-        return f"{where} 模拟/耳机麦".strip()
-    tail = ".".join(src.split(".")[-3:])
-    return f"{where} {tail}".strip()
 
 
-_mics_cache = {"t": 0.0, "val": None, "busy": False}
-_mics_lock = threading.Lock()
+from media import _mics_lock as _mics_lock, NULL_SINK as NULL_SINK  # noqa: E402  (拆分自本文件, 见 media.py)
 
 
-def _mics_refresh(ttl):
-    """后台重新探测一遍并写入缓存(供 audio_list_mics_cached 用)。"""
-    val = audio_list_mics()
-    with _mics_lock:
-        _mics_cache["t"] = time.time() + ttl
-        _mics_cache["val"] = val
-        _mics_cache["busy"] = False
-    return val
 
 
-def audio_list_mics_cached(ttl=90):
-    """带缓存的麦克风探测。
-
-    探测要**试采**(设备存在 ≠ 能用: 内置 DMIC 能打开但一个字节都不出,
-    只能等超时)。已经改成并行探测(约 3 秒), 但前端每次进摄像头页都会调它,
-    所以再加一层缓存:
-
-    - 缓存新鲜: 立即返回
-    - 缓存过期: **先把旧结果返回**(页面完全不卡), 同时后台刷新
-    - 从没探过: 同步探一次(必须拿到正确结果, 否则会误报"没有麦克风")
-    """
-    now = time.time()
-    with _mics_lock:
-        val = _mics_cache["val"]
-        if val is None:                       # 第一次: 同步探
-            val = audio_list_mics()
-            _mics_cache["t"] = time.time() + ttl
-            _mics_cache["val"] = val
-            return val
-        if _mics_cache["t"] <= now and not _mics_cache["busy"]:
-            _mics_cache["busy"] = True
-            threading.Thread(target=_mics_refresh, args=(ttl,),
-                             daemon=True).start()
-        return val
 
 
-def audio_list_mics(seconds=0.7):
-    """列出麦克风, 并**实测**哪些真的能采到声音。
-
-    设备存在 ≠ 能用: 这台机器的内置 DMIC 就是"设备在、采集一打开就挂起"。
-    所以必须试采一下才算数 —— 插上耳机麦/U盘麦后, 它会自动变成可用。
-
-    pulse 源并行探(共享设备, 并发安全); alsa 独占, 串行探。
-    否则一个挂起的设备会把总耗时从 3 秒拖到十几秒。
-    """
-    cands, seen = [], set()
-    for kind, src in audio_candidates("mic"):
-        if kind == "pulse" and src.endswith(".monitor"):
-            continue                       # 回环是"听电脑", 不是麦克风
-        if src in seen:
-            continue
-        seen.add(src)
-        # 内置 DMIC 在 PipeWire 下常默认 Mute: yes, 必须先取消静音再试采,
-        # 否则会被误判为 -91dB 不可用!
-        if kind == "pulse" and src != "default":
-            audio_unmute(src)
-        cands.append((kind, src))
-    levels = audio_probe_candidates(cands, seconds)
-    return [{
-        "kind": k, "src": s, "label": _audio_label(s),
-        "usable": bool(lv.get("ok") and not lv.get("silent")),
-        "max_volume": lv.get("max_volume"),
-    } for (k, s), lv in zip(cands, levels)]
 
 
-def audio_first_usable_mic():
-    """返回第一个真的能用的麦克风; 没有就返回 None。走缓存, 不重复探测。"""
-    for m in audio_list_mics_cached():
-        if m["usable"]:
-            return m
-    return None
 
 
 # ---- "本机不出声, 声音只发手机" 用的虚拟输出 ----
 # 直接采硬件 sink 的 monitor 时, **本机一静音 monitor 就没声了**(用户实测确认),
 # 所以想"电脑静音但手机能听"必须换条路: 建一个 null sink(数据没人播 -> 一点声音
 # 都不出), 把正在播放的流挪过去, 再采它的 monitor。
-SILENT_VOL = 1        # "模拟输出"钉住的电脑音量(%): 1% 听不见, 但 monitor 仍有满幅信号
                       # (实测这块 HDA 上 1% 读回就是 1%; 只有 0%/静音会让 monitor 一起静音)
-NULL_SINK = "meow_silent"
 # 进"只发手机"前用户原本的默认输出, 收工时还回去
-_NULL_PREV_DEFAULT = {"sink": ""}
 
 
-def _pactl(*args, timeout=6):
-    """跑一条 pactl, 返回 (ok, 输出)。"""
-    try:
-        r = subprocess.run(["pactl", *args], env=x_env(),
-                           capture_output=True, text=True, timeout=timeout)
-        return r.returncode == 0, (r.stdout or r.stderr or "").strip()
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, str(e)
 
 
-def _sink_idx(name):
-    ok, out = _pactl("list", "short", "sinks")
-    for ln in out.splitlines():
-        f = ln.split()
-        if len(f) >= 2 and f[1] == name:
-            return f[0]
-    return None
 
 
-def _null_sink_module():
-    ok, out = _pactl("list", "short", "modules")
-    for ln in out.splitlines():
-        if NULL_SINK in ln:
-            return ln.split()[0]
-    return None
 
 
-def audio_out_mode():
-    """声音去向: pc(电脑也响) / silent(只发手机, 电脑静音)。"""
-    v = (load_config() or {}).get("audioOut")
-    return "silent" if v == "silent" else "pc"
 
 
 def _remember_pre_silent_volume():
@@ -4560,16 +1033,6 @@ def _remember_pre_silent_volume():
         save_config({"preSilentVol": vol})
 
 
-def _restore_pre_silent_volume():
-    cfg = load_config() or {}
-    v = cfg.get("preSilentVol")
-    if not isinstance(v, int) or not (2 <= v <= 150):
-        # 没有记录(旧版本留下的 1%)也要救回来, 否则切回电脑输出还是没声音。
-        cur = get_pc_volume()
-        v = 50 if (cur and (cur.get("vol") or 0) <= SILENT_VOL) else None
-    if v:
-        set_pc_volume(v)
-    save_config({"preSilentVol": None})
 
 
 def set_audio_out_mode(mode):
@@ -4601,95 +1064,27 @@ def set_audio_out_mode(mode):
     return True, mode
 
 
-def silent_sink_ensure():
-    """确保虚拟输出存在, 并把正在播放的流都搬过去。返回 (ok, 说明)。"""
-    if _sink_idx(NULL_SINK) is None:
-        ok, out = _pactl("load-module", "module-null-sink",
-                         "sink_name=" + NULL_SINK,
-                         "sink_properties=device.description=MEOW-Silent")
-        if not ok:
-            return False, "建虚拟输出失败: " + out
-    # 把**默认输出**也切到虚拟输出: 否则只对当时正在播的那几路生效, 之后新开的
-    # 声音还是从扬声器出来(而且手机听不到) —— 用户要的是"电脑彻底不出声"。
-    # 虚拟输出固定 100% 且不静音: 这样"转发给手机的是 100% 信号", 手机自己调音量。
-    # 用户的要求: 电脑侧不要再参与音量调节, 只负责把满幅声音送出去。
-    _pactl("set-sink-mute", NULL_SINK, "0")
-    _pactl("set-sink-volume", NULL_SINK, "100%")
-    if not _NULL_PREV_DEFAULT["sink"]:
-        ok, cur = _pactl("get-default-sink")
-        _NULL_PREV_DEFAULT["sink"] = (cur or "").strip() or "@DEFAULT_SINK@"
-        _pactl("set-default-sink", NULL_SINK)
-    idx = _sink_idx(NULL_SINK)
-    n = 0
-    ok, out = _pactl("list", "short", "sink-inputs")
-    for ln in out.splitlines():
-        f = ln.split()
-        if len(f) > 1 and f[1] != idx and _pactl("move-sink-input", f[0], NULL_SINK)[0]:
-            n += 1
-    return True, "搬到虚拟输出 %d 路声音(本机不再出声)" % n
 
 
-def silent_sink_release():
-    """把流搬回默认输出并卸掉虚拟输出 —— 不做的话电脑会一直没声音。"""
-    idx = _sink_idx(NULL_SINK)
-    if idx is None:
-        return
-    n = 0
-    ok, out = _pactl("list", "short", "sink-inputs")
-    for ln in out.splitlines():
-        f = ln.split()
-        if len(f) > 1 and f[1] == idx and _pactl("move-sink-input", f[0], "@DEFAULT_SINK@")[0]:
-            n += 1
-    if _NULL_PREV_DEFAULT["sink"]:
-        _pactl("set-default-sink", _NULL_PREV_DEFAULT["sink"])
-        _NULL_PREV_DEFAULT["sink"] = ""
-    mid = _null_sink_module()
-    if mid:
-        _pactl("unload-module", mid)
-    audit("audio", "虚拟输出收工: 搬回 %d 路声音, 本机声音已恢复" % n)
 
 
 # ---- 音频"永不断流"的关键：给 ffmpeg 喂第二路无限静音 --------------------
 # 空闲时 PipeWire 会挂起 sink, monitor 就不再吐数据, ffmpeg 会干等到没输出,
 # 客户端等不到字节就判定"断了"并重连 —— 这就是"隔一阵卡一下"的来源。
 # 混一路无限静音后, 输出由静音源驱动, 无论电脑有没有声音都持续有数据。
-def _amix_opts():
-    """amix 默认会把每路音量除以路数, 混静音会让真实音量掉一半, 必须关掉归一化。"""
-    try:
-        h = subprocess.run([FFMPEG, "-hide_banner", "-h", "filter=amix"],
-                           capture_output=True, text=True, timeout=8).stdout
-    except Exception:
-        h = ""
-    return ":normalize=0" if "normalize" in h else ",volume=2"   # 兼容老 ffmpeg
+
+# 启动清理: 以前版本可能留下 meow_silent(静音虚拟输出), 别再影响系统。
+# 注意: 这行必须在函数定义**之后** —— 以前它写在定义之前, 启动时必然 NameError
+# 被 except 吞掉, 等于这段清理从来没跑过。
+try:
+    silent_sink_release()
+except Exception:
+    pass
 
 
-SILENT_SRC = "anullsrc=channel_layout=mono:sample_rate=%d" % AUDIO_RATE
-AUDIO_FILTER = ("[0:a]aresample=async=1:first_pts=0,apad[p];"
-                "[p][1:a]amix=inputs=2:duration=longest" + _amix_opts() + "[aout]")
 
 
-def _audio_cmd(kind, src):
-    """按 kind 组出 ffmpeg 采集命令(固定编码成 MP3 单声道)。"""
-    # -fragment_size: pulse 采集每次读取的粒度。默认交给服务端决定, 在 PipeWire 上
-    # 实测是"每 ~2 秒给一大块(12KB)"—— 音频就一段一段地到手机, 听着一直卡。
-    # 压到 2048 字节(48k 单声道约 21ms)才能连续地取、连续地发。
-    frag = ["-fragment_size", "2048"] if kind == "pulse" else []
-    return [FFMPEG, "-hide_banner", "-loglevel", "error",
-            "-f", kind, *frag, "-i", src,
-            # 第二路: 无限静音, 只为保证"永远有输出"(见 AUDIO_FILTER 注释)
-            "-f", "lavfi", "-i", SILENT_SRC,
-            "-ac", "1", "-ar", str(AUDIO_RATE),
-            # 兜底, 不是主力:
-            #  aresample=async=1  补偿采集时钟与网络时钟的漂移(不补的话客户端缓冲
-            #    会被慢慢抽干)。
-            #  apad               源端一旦不出数据就补静音, 让流**永不结束**,
-            #    客户端不会看到 EOF 而重连。
-            # (2026-09-22 更正: "隔一阵卡一下"的真凶不是采集断流, 而是每来一个新
-            #  请求就掐掉上一路采集 —— 见下面 _hub_* 共享采集那一段。)
-            "-filter_complex", AUDIO_FILTER, "-map", "[aout]",
-            "-c:a", "libmp3lame", "-b:a", AUDIO_BITRATE,
-            "-flush_packets", "1",   # 每编完一包立刻吐出来(否则 ffmpeg 攒 ~2s/12KB 才发一次, 手机听感就是一段一段)
-        "-f", "mp3", "-"]
+
 
 
 # ---- 采集共享(hub) ---------------------------------------------------------
@@ -4698,26 +1093,8 @@ def _audio_cmd(kind, src):
 # 启动 ffmpeg, 那 0.3~1 秒的空档就是听感上的"隔一阵卡一下"。
 # 现在: 同一个 (src, kind) 只保留一路采集, 后来的人**挂到同一路**上, 谁也不打断
 # 谁; 最后一个人走了还留 AUDIO_LINGER 秒宽限, 期间重连等于**零空档**。
-AUDIO_LINGER = 2.5
-_hub = {"key": None, "proc": None, "chunks": None, "stop": None,
-        "subs": [], "first": b"", "bytes": 0, "gen": 0, "idle_epoch": 0,
-        "t0": 0.0}      # 第一块音频到手(≈开始采到声音)的墙上时间, 算管道滞后用
-_hub_lock = threading.Lock()
 
 
-def audio_hub_lag():
-    """服务端这条采集管道**自身**滞后了多少秒(0 = 实时)。
-
-    = 已经过去的墙上时间 - 已经吐出来的音频时长。
-    ffmpeg 正常时它是 0 附近(实测稳态 ±30ms); 一旦机器被别的活儿压住、
-    编码跟不上实时, 它会一直涨 —— 那时候手机上听到的就是"越拖越旧"的声音。
-    """
-    with _hub_lock:
-        t0, n, proc = _hub["t0"], _hub["bytes"], _hub["proc"]
-    if not t0 or proc is None or proc.poll() is not None:
-        return None
-    produced = n * 8.0 / (int(AUDIO_BITRATE.rstrip("k")) * 1000)
-    return max(0.0, (time.time() - t0) - produced)
 
 
 # 每条音频流"第 0 个采样是什么时候采到的"(服务端 epoch ms), 按前端给的 sid 存。
@@ -4727,201 +1104,24 @@ def audio_hub_lag():
 # **粗粒度更新的**(隔一段才刷一次), 拿它算出来是锯齿状乱跳的(实测 0.1~3.6s),
 # 根本不能当读数。改成服务端直接给锚点, 前端只用 (时钟对齐 + currentTime) 就能
 # 精确反推 —— 而且网络延时天然包含在内, 不用再单独估。
-_audio_since = {}
-_audio_since_lock = threading.Lock()
-_AUDIO_SINCE_MAX = 32          # 只留最近这些条, 免得长跑攒一堆
 
 
-def audio_chunk_capture_ms(nbytes):
-    """这一块音频的**第一个采样**是什么时候采到的(服务端 epoch ms)。
-
-    hub 是实时跑的: 位置 q 秒处的音频大约在 hub_t0 + q 被采到。
-    这块是刚读出来的最后一块, 所以它的起始位置 = (已发出字节 - 本块字节) 换算成秒。
-    """
-    with _hub_lock:
-        t0, total = _hub["t0"], _hub["bytes"]
-    if not t0:
-        return None
-    pos = max(0.0, (total - nbytes) * 8.0 / (int(AUDIO_BITRATE.rstrip("k")) * 1000))
-    return int((t0 + pos) * 1000)
 
 
-def audio_since_set(sid, ms):
-    if not sid or ms is None:
-        return
-    with _audio_since_lock:
-        _audio_since[sid] = ms
-        while len(_audio_since) > _AUDIO_SINCE_MAX:
-            _audio_since.pop(next(iter(_audio_since)))
 
 
-def audio_since_get(sid):
-    if not sid:
-        return None
-    with _audio_since_lock:
-        return _audio_since.get(sid)
 
 
-def _hub_fan(proc, chunks, stop):
-    """把采集队列的数据分发给所有订阅者(慢的客户端丢包但不踢)。"""
-    try:
-        while not stop.is_set():
-            try:
-                d = chunks.get(timeout=1.0)
-            except queue.Empty:
-                continue
-            if d is None:
-                break
-            with _hub_lock:
-                if _hub["proc"] is not proc:
-                    return
-                _hub["first"] = d
-                _hub["bytes"] += len(d)     # 已发出的音频秒数(给"实际延时"用)
-                for q in _hub["subs"]:
-                    try:
-                        q.put_nowait(d)
-                    except queue.Full:
-                        pass
-    except Exception:
-        pass
-    finally:
-        with _hub_lock:
-            if _hub["proc"] is proc:
-                _hub.update(key=None, proc=None, chunks=None, first=b"")
-                for q in _hub["subs"]:
-                    try:
-                        q.put_nowait(None)
-                    except queue.Full:
-                        pass
-                _hub["subs"] = []
-        stop.set()
 
 
-def _hub_stop_locked():
-    """(调用方需持 _hub_lock) 收掉当前那路采集。"""
-    p, st, subs = _hub["proc"], _hub["stop"], list(_hub["subs"])
-    _hub.update(key=None, proc=None, chunks=None, first=b"", subs=[])
-    if st is not None:
-        st.set()
-    if p is not None and p.poll() is None:
-        _cam_stop(p)
-    for q in subs:
-        try:
-            q.put_nowait(None)
-        except queue.Full:
-            pass
 
 
-def _hub_stop_if_idle(epoch):
-    with _hub_lock:
-        if epoch == _hub["idle_epoch"] and not _hub["subs"]:
-            _hub_stop_locked()
 
 
-def _hub_detach(q):
-    with _hub_lock:
-        if q in _hub["subs"]:
-            _hub["subs"].remove(q)
-        idle = not _hub["subs"]
-        _hub["idle_epoch"] += 1
-        epoch = _hub["idle_epoch"]
-    if idle:
-        timer = threading.Timer(AUDIO_LINGER, _hub_stop_if_idle, args=(epoch,))
-        timer.daemon = True
-        timer.start()
 
 
-def _hub_ensure(src, kind, subscriber):
-    """在同一临界区内确保采集并订阅，返回 (proc, stop, err)。"""
-    key = (src, kind)
-
-    def usable():
-        p = _hub["proc"]
-        return _hub["key"] == key and p is not None and p.poll() is None
-
-    def attach():
-        _hub["idle_epoch"] += 1
-        if _hub["first"]:
-            subscriber.put_nowait(_hub["first"])
-        _hub["subs"].append(subscriber)
-        return _hub["proc"], _hub["stop"], ""
-
-    with _hub_lock:
-        if usable():
-            return attach()
-    with _audio_lock:
-        with _hub_lock:
-            if usable():
-                return attach()
-            _hub_stop_locked()
-            proc, chunks, first, err = _audio_start(src, kind=kind)
-            if proc is None:
-                return None, None, err
-            stop = threading.Event()
-            _hub.update(key=key, proc=proc, chunks=chunks, stop=stop,
-                        first=first, subs=[], bytes=0, t0=time.time(),
-                        gen=_hub["gen"] + 1)     # 换了一路采集 -> 世代号 +1
-            result = attach()
-        threading.Thread(target=_hub_fan, args=(proc, chunks, stop),
-                         daemon=True).start()
-        return result
 
 
-def _audio_start(src, first_timeout=4.0, kind="pulse"):
-    # 读 ffmpeg 的 stdout 一律用 read1() 而不是 read():
-    # read(n) 会**阻塞到攒满 n 字节**才返回 —— 48kbps 下 8192 字节约 1.4 秒,
-    # 于是音频变成"每 1~2 秒一整段"地推给手机, 听感就是一段一段的卡顿
-    # (实测: 回环 3.5s 才一次性给 8390 字节, 转发器那边每 2 秒一批)。
-    # read1(n) 是"有多少给多少", 立刻返回, 流才是连续的。
-    """起 ffmpeg 采声音, 等到流出第一块数据。返回 (proc, queue, first, err)。"""
-    last_err = ""
-    for args in (_audio_cmd(kind, src),):
-        try:
-            p = subprocess.Popen(args, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=x_env())
-        except OSError as e:
-            last_err = f"{e.__class__.__name__}: {e}"
-            continue
-        q = queue.Queue(maxsize=64)
-
-        def reader(p=p, q=q):
-            try:
-                while True:
-                    d = p.stdout.read1(4096)
-                    if not d:
-                        break
-                    q.put(d)
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    q.put(None)
-                except Exception:
-                    pass
-
-        threading.Thread(target=reader, daemon=True).start()
-        try:
-            first = q.get(timeout=first_timeout)
-        except queue.Empty:
-            first = None
-        if first is not None:
-            return p, q, first, ""
-        try:
-            p.kill()
-        except OSError:
-            pass
-        try:
-            err = p.stderr.read()
-        except (OSError, ValueError):
-            err = b""
-        msg = err.decode("utf-8", "replace").strip().splitlines()
-        if msg:
-            last_err = (last_err + " | " if last_err else "") + msg[-1][:200]
-        try:
-            p.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
-    return None, None, None, last_err or "没有采集到声音"
 
 
 def _peer_gone(sock):
@@ -4942,15 +1142,6 @@ def _peer_gone(sock):
         return True
 
 
-def _audio_hint(err):
-    e = (err or "").lower()
-    if "busy" in e or "temporarily unavailable" in e:
-        return "录音设备被占用(别的程序在用麦克风), 关掉后重试"
-    if "no such device" in e or "cannot find" in e or "unknown input" in e:
-        return "找不到录音设备(没接麦克风, 或音频服务没起来)"
-    if "permission denied" in e:
-        return "没有录音权限"
-    return err or "未知错误"
 
 
 def _kill_children():
@@ -4973,10 +1164,6 @@ def _kill_children():
 atexit.register(_kill_children)
 
 
-def _audio_release_current(timeout=3.0):
-    """收掉当前那路共享采集(退出/换源时用)。"""
-    with _hub_lock:
-        _hub_stop_locked()
 
 
 # ---------------------------------------------------------------- 电源控制
@@ -5033,52 +1220,13 @@ def _load_local_extras():
         return None
 
 
-LOCAL_EXTRAS = _load_local_extras()
-
-_vnc_preload = {"t": 0.0, "html": ""}
+state.LOCAL_EXTRAS = _load_local_extras()
 
 
-def vnc_module_preloads():
-    """提前把 noVNC 那个包拉起来, 别等 vnc.js 解析到 import 才开始。
 
-    原来是 50 个 ES 模块(依赖深 4 层), 浏览器只能一层层发现依赖 ——
-    在 54ms 往返的链路上光"发现"就要 ~270ms。现在 esbuild 打成了一个文件,
-    这里只需要预载那一个。
-    """
-    if os.path.isfile(BUILT_BUNDLE):
-        return ('<link rel="modulepreload" '
-                'href="/static/vendor/novnc-bundle.js">')
-    # 没打包时退回逐个模块预载(保证功能不受影响)
-    now = time.time()
-    if _vnc_preload["html"] and _vnc_preload["t"] > now:
-        return _vnc_preload["html"]
-    root = os.path.join(STATIC_DIR, "vendor", "novnc")
-    seen, stack = set(), [os.path.join(root, "core", "rfb.js"),
-                          os.path.join(root, "core", "util", "events.js")]
-    while stack:
-        p = os.path.realpath(stack.pop())
-        if p in seen or not os.path.isfile(p):
-            continue
-        seen.add(p)
-        try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                src = f.read()
-        except OSError:
-            continue
-        for m in re.finditer(r"""from\s+['"]([^'"]+)['"]""", src):
-            dep = m.group(1)
-            if dep.startswith("."):
-                stack.append(os.path.join(os.path.dirname(p), dep))
-    urls = sorted("/static/vendor/novnc/" +
-                  os.path.relpath(p, root).replace(os.sep, "/") for p in seen)
-    _vnc_preload["html"] = "".join(
-        f'<link rel="modulepreload" href="{u}">' for u in urls)
-    _vnc_preload["t"] = now + 600
-    return _vnc_preload["html"]
 
 
 # 只用来判断某行第一列像不像 IP(tailscale 解析的兜底), 不追求严格。
-_IPV4_RE = re.compile(r'^\d{1,3}(\.\d{1,3}){3}$')
 _ASSET_V_RE = re.compile(r'''(/static/(?!vendor/)[^"\'\s?]+\.(?:js|css))(?:\?v=\d+)?''')
 
 
@@ -5246,11 +1394,11 @@ def run_selfcheck():
     # ---- 远程桌面 ----
     vnc = g("远程桌面")
     try:
-        s = socket.create_connection(("127.0.0.1", VNC_PORT), timeout=3)
+        s = socket.create_connection(("127.0.0.1", state.VNC_PORT), timeout=3)
         s.close()
-        add(vnc, "x11vnc 端口 %d" % VNC_PORT, "ok", "可连")
+        add(vnc, "x11vnc 端口 %d" % state.VNC_PORT, "ok", "可连")
     except OSError as e:
-        add(vnc, "x11vnc 端口 %d" % VNC_PORT, "bad", e)
+        add(vnc, "x11vnc 端口 %d" % state.VNC_PORT, "bad", e)
     try:
         w, h = screen_size()
         add(vnc, "X 显示", "ok" if w else "warn", "%dx%d" % (w, h) if w else "拿不到尺寸")
@@ -5725,13 +1873,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(traffic_history.response(params), extra={"Cache-Control": "no-store"})
             return
         # 本地扩展的私有路由(比如 /dsh)先接; 没扩展时这里等于不存在。
-        if LOCAL_EXTRAS and LOCAL_EXTRAS.handle_route(path, self):
+        if state.LOCAL_EXTRAS and state.LOCAL_EXTRAS.handle_route(path, self):
             return
         if path == "/home":
             net = self.access_host()
             self._html(200, render("home.html", user=user, host=net,
-                                   extras=(LOCAL_EXTRAS.quick_links(net)
-                                           if LOCAL_EXTRAS else "")))
+                                   extras=(state.LOCAL_EXTRAS.quick_links(net)
+                                           if state.LOCAL_EXTRAS else "")))
         elif path == "/term":
             self._html(200, render("term.html", user=user, host=COLLECTOR.hostname))
         elif path == "/vnc":
@@ -5925,9 +2073,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             return (kind, src, tried)
                         picker = _pick_sys
                         norm_mode = "sys"
+                    # codec=opus 是**可选通道**: 客户端明确声明自己能解 Opus 才传,
+                    # 服务端没有 libopus 时桥内会自动退回 PCM(见 ws_audio_low_bridge)。
+                    req_codec = (q.get("codec") or [""])[0]
                     STREAM_ENGINE.ws_audio_low_bridge(
                         ws, FFMPEG, picker, audit_fn=audit, mode=norm_mode,
                         x_env_fn=x_env, page_seen=_page_seen,
+                        codec="opus" if req_codec == "opus" else "pcm",
                     )
         elif path == "/api/vnc/network":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -6506,7 +2658,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def _apply_cli():
     """命令行覆盖: --port N / --vnc-port N / --bind 地址(优先级最高)。"""
-    global PORT, VNC_PORT, BIND
     args = sys.argv[1:]
     i = 0
     while i < len(args):
@@ -6520,17 +2671,17 @@ def _apply_cli():
                 i += 1
                 val = args[i] if i < len(args) else ""
             if key == "--port":
-                PORT = _resolve_port(val, "", "port", PORT)
+                state.PORT = _resolve_port(val, "", "port", state.PORT)
             elif key == "--vnc-port":
-                VNC_PORT = _resolve_port(val, "", "vncPort", VNC_PORT)
+                state.VNC_PORT = _resolve_port(val, "", "vncPort", state.VNC_PORT)
             elif val.strip():
-                BIND = val.strip()
+                state.BIND = val.strip()
         i += 1
 
 
 def main():
     _apply_cli()
-    srv = http.server.ThreadingHTTPServer((BIND, PORT), Handler)
+    srv = http.server.ThreadingHTTPServer((state.BIND, state.PORT), Handler)
     srv.daemon_threads = True
     # 启动标记: 审计日志里能看到"服务启动 vN", 用来确认改完的代码到底加载了没有
     # —— 改了 server.py 但没重启服务是排查时最常踩的坑。
@@ -6541,7 +2692,7 @@ def main():
     # 写进日志, 下次一眼就能看出是不是又挑错了。
     audit("boot", f"ffmpeg -> {FFMPEG} (支持: "
                   f"{','.join(sorted(_ffmpeg_devices(FFMPEG) & set(FFMPEG_NEEDS))) or '无'})")
-    print(f"[meow-console] listening on {BIND}:{PORT}  (经 lan_forward 对外暴露)", flush=True)
+    print(f"[meow-console] listening on {state.BIND}:{state.PORT}  (经 lan_forward 对外暴露)", flush=True)
     # 后台预热麦克风探测: 第一次探要真开设备试采(约 3 秒), 不等用户进摄像头页才做。
     # 失败无所谓(没麦克风本来就会返回空列表), 所以吞掉异常。
     def _warm():
@@ -6554,8 +2705,8 @@ def main():
     # 后台巡检 x11vnc 的遗留客户端(手机锁屏/切网留下的半死连接会拖慢所有人)。
     # **只在正式实例里跑**: 巡检读的是全局的 `ss -tn`(看到的是真实 x11vnc 的客户端),
     # 而隔离测试实例只登记自己的桥接 —— 两边一对比必然"多出来", 会误判成遗留连接
-    # 并把真实的 x11vnc 重启掉。测试实例都改过 PORT, 用它区分最省事。
-    if PORT == DEFAULT_PORT:
+    # 并把真实的 x11vnc 重启掉。测试实例都改过 state.PORT, 用它区分最省事。
+    if state.PORT == DEFAULT_PORT:
         threading.Thread(target=_vnc_janitor, daemon=True).start()
     try:
         srv.serve_forever()

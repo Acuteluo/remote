@@ -48,52 +48,75 @@ PRESETS = {
         "fps": 20,
         "scale": 0.5,
         "max_w": 720,
-        "kbps": 220,
+        "kbps": 250,
         "gop_sec": 1,
         "tight": True,
-        "desc": "20fps · 220kbps · 720×480 · 极低画质保操作",
+        "desc": "20fps · 250kbps · 720×480 · 极低画质保操作",
     },
     "cellular": {
         "label": "省流24",
         "fps": 24,
         "scale": 0.5,
         "max_w": 1152,
-        "kbps": 750,
+        "kbps": 900,
         "gop_sec": 1,
         "tight": True,
-        "desc": "24fps · 750kbps · 1152×768 · 移动数据流畅",
+        "desc": "24fps · 900kbps · 1152×768 · 移动数据流畅",
     },
     "lite60": {
         "label": "省流60", "fps": 60, "scale": 0.75, "max_w": 960,
-        "kbps": 1800, "gop_sec": 1, "tight": True,
-        "desc": "60fps · 1.8Mbps · 960×640 · 移动省流",
+        "kbps": 2400, "gop_sec": 1, "tight": True,
+        "desc": "60fps · 2.4Mbps · 960×640 · 移动省流",
     },
     "mobile60": {
         "label": "移动60",
         "fps": 60,
         "scale": 0.75,
         "max_w": 1600,
-        "kbps": 3500,
+        "kbps": 5000,
         "gop_sec": 1,
         "tight": True,
-        "desc": "60fps · 3.5Mbps · 1600×1066 · 移动网络主力",
+        "desc": "60fps · 5Mbps · 1600×1066 · 移动网络主力",
     },
     "ultra": {
         "label": "极速60",
         "fps": 60,
         "scale": 0.75,
         "max_w": 1920,
-        "kbps": 10000,
+        "kbps": 14000,
         "gop_sec": 4,
-        "desc": "60fps · 10Mbps · 1920×1280 · 直连首选",
+        "desc": "60fps · 14Mbps · 1920×1280 · 高画质",
     },
     "native": {
         "label": "原画60",
         "fps": 60,
         "scale": 1.0,
+        "kbps": 24000,
+        "gop_sec": 4,
+        "desc": "60fps · 24Mbps · 2880×1920 原始分辨率",
+    },
+    # ---- 高刷档(这块面板是 2880x1920@120Hz) ----
+    # 实测(动态画面): 120fps 稳在 118~121fps, 帧间隔 p95 12.1ms(60fps 档是 20.0ms);
+    # 代价是编码 CPU 7.9%→13.2%(1.67x) 和整包功耗 +1.7W(平台 +2.5W); 带宽不变
+    # (码率是 bits/s, 帧率只影响每帧分到多少比特)。
+    # 不进自动降档阶梯(PRESET_LADDER): 它是帧率档, 不是码率档。
+    # 客户端解不了这类配置时, 前端 4 秒没出第一帧会自动退回同族 60fps 档。
+    "ultra90": {
+        "label": "极速90",
+        "fps": 90,
+        "scale": 0.75,
+        "max_w": 1920,
         "kbps": 16000,
         "gop_sec": 4,
-        "desc": "60fps · 16Mbps · 2880×1920 原始分辨率",
+        "desc": "90fps · 16Mbps · 1920×1280 · 高刷",
+    },
+    "native120": {
+        "label": "原画120",
+        "fps": 120,
+        "scale": 1.0,
+        "kbps": 32000,
+        "gop_sec": 4,
+        "desc": "120fps · 32Mbps · 2880×1920 · 跑满 120Hz 面板",
     },
 }
 
@@ -312,6 +335,30 @@ def _probe_local_webrtc(host="127.0.0.1", port=1984):
         return False
 
 
+def codec_level_string(out_w, out_h, fps, hevc=False):
+    """给出 codec 字符串里的 Level。
+
+    浏览器会拿这个 Level 校验解码配置: 声明低了(2880x1920@120 还写 L5.1)会被
+    isConfigSupported 直接拒掉 -> 黑屏。
+
+    注意不能只按像素率分档: 2880x1920@60 的像素率(332M/s)本来就超过 1080p120 的
+    249M/s, 只按像素率判会把原画60 也抬到 L6.1。而 <=60fps 这些档位在真机上是好的,
+    抬高声明反而可能让本来能解的设备拒掉。所以高刷(fps>60)单独判, 老档位一个不动。
+    """
+    rate = out_w * out_h * fps
+    base = 1920 * 1080
+    if fps > 60:
+        if rate > base * 120:        # 例: 2880x1920@120 = 663M/s, 必须 L6.1
+            return "hvc1.1.6.L183.90" if hevc else "avc1.64003D"
+        # 例: 1920x1280@90 = 864k 宏块/秒, 仍在 L5.1(983k) 之内
+        return "hvc1.1.6.L153.90" if hevc else "avc1.640033"
+    if hevc:
+        return "hvc1.1.6.L153.90" if rate > base * 60 else "hvc1.1.6.L123.90"
+    if rate > base * 60:
+        return "avc1.640033"
+    return "avc1.64002A" if rate > base * 30 else "avc1.640028"
+
+
 def stream_capabilities(ffmpeg_bin="/usr/bin/ffmpeg"):
     """返回服务端视频流能力与预设清单, 供 /api/stream/info 使用。"""
     vaapi_ok, vaapi_msg = probe_vaapi(ffmpeg_bin)
@@ -333,6 +380,51 @@ def stream_capabilities(ffmpeg_bin="/usr/bin/ffmpeg"):
     }
 
 
+# 服务端排队超过这么久还没发出去的帧, 就别再发了 —— 发出去也是过时画面,
+# 而且会把客户端的播放缓冲越顶越后(延迟越用越大)。400ms ≈ 24 帧@60fps。
+# 注意: 丢的是**预测帧**, 所以和队列满时一样要走"等到下一个关键帧"的安全恢复,
+# 不能只丢一帧了事(H.264/HEVC 的 P 帧缺参考会让手机硬解卡住)。
+MAX_FRAME_AGE_MS = 400
+
+
+def frame_too_old(ts_ms, now_ms, limit_ms=MAX_FRAME_AGE_MS):
+    """这一帧在服务端队列里待了多久, 是否已经超过上限。
+
+    纯函数, 方便单测。ts_ms 是**入队时刻**(服务端时钟), 所以它量的是服务端自己的
+    排队延迟, 不含网络往返和客户端缓冲 —— 那两块由别的地方管。
+    """
+    try:
+        return (int(now_ms) - int(ts_ms)) > int(limit_ms)
+    except (TypeError, ValueError):
+        return False
+
+
+def send_window_bytes(kbps, fps):
+    """内核里允许"还没发出去"的字节数 = 大约一帧。
+
+    原来是固定 32KB: 移动60(3.5M/60) 一帧才 7KB, 等于允许 4 帧堆在内核里;
+    原画120(32M/120) 一帧 33KB, 又比一帧还小。两种都不对。
+    按一帧来算, 内核排队上限就被钉在 ~1 帧, 拥塞时不会额外压出几十毫秒。
+    下限 8KB(小包别太碎), 上限 128KB(高码率档留够突发余量)。
+    """
+    try:
+        per_frame = int(kbps) * 1000 / 8.0 / max(1, int(fps))
+    except (TypeError, ValueError):
+        return 32768
+    return int(max(8192, min(131072, per_frame)))
+
+
+def _apply_send_window(sock, kbps, fps):
+    """把上面算出来的在途预算应用到 socket(不支持就安静跳过)。"""
+    if sock is None or not hasattr(socket, "TCP_NOTSENT_LOWAT"):
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT,
+                        send_window_bytes(kbps, fps))
+    except OSError:
+        pass
+
+
 def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
                      preset="mobile60", vaapi=True, vaapi_dev="/dev/dri/renderD128",
                      fps_override=None, kbps_override=None, scale_override=None,
@@ -343,12 +435,14 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
     """
     p = PRESETS.get(preset, PRESETS["mobile60"])
     fps = int(fps_override or p["fps"])
-    fps = max(10, min(60, fps))
+    # 上限放到 120: 面板是 2880x1920@120Hz, 高刷档(实验)要真的跑满。
+    # 节拍由下面的 -r 显式钉住(实测 90/120 都能稳在 ±0.5fps), 不依赖 kmsgrab 的 -framerate。
+    fps = max(10, min(120, fps))
     scale = float(scale_override or p["scale"])
     scale = max(0.25, min(1.0, scale))
     kbps = int(kbps_override or p["kbps"])
     # 极弱网预设低于通用的 400 kbps 下限，按该档标称值限幅。
-    kbps = max(min(400, p["kbps"]), min(20000, kbps))
+    kbps = max(min(400, p["kbps"]), min(40000, kbps))
 
     out_w = _even(src_w * scale)
     out_h = _even(src_h * scale)
@@ -373,6 +467,13 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
     if vaapi:
         cmd += ["-vaapi_device", vaapi_dev]
 
+    # 关掉 ffmpeg 的码流分析(analyze): 它要读满 probesize 才肯产出第一帧, 而
+    # kmsgrab 的 DRM_PRIME 包只带引用、不带像素数据, 于是它会把 20 多帧全吞掉
+    # 才开始干活 —— 实测首帧要 400ms(24fps 档更是 1s), 每次切档/重连都得付一次。
+    # 关掉后首帧降到 ~90ms(原来 9 帧的启动延迟变成不到 2 帧)。
+    # 代价: 分析阶段建立的节拍也没了, 所以下面必须用 -r 把输出帧率钉死。
+    probe_opts = ["-probesize", "32", "-analyzeduration", "0"]
+
     q = ["-thread_queue_size", "8"] if _supports_thread_queue(bin_path) else []
     if lavfi_source:
         cmd += ["-f", "lavfi", "-i", lavfi_source]
@@ -380,14 +481,14 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         # 零拷贝: 直接抓 KMS 主平面(扫描输出), 帧以 DMA-BUF 形式进 VAAPI,
         # 既不用 X11 全屏拷贝, 也不用 hwupload 再传一遍。代价: 硬件光标不在
         # 主平面里(客户端自己画), 且需要 CAP_SYS_ADMIN。
-        cmd += q + [
+        cmd += q + probe_opts + [
             "-f", "kmsgrab",
             "-device", _kms_device() or "/dev/dri/card1",
             "-framerate", str(fps),
             "-i", "-",
         ]
     else:
-        cmd += q + [
+        cmd += q + probe_opts + [
             "-f", "x11grab",
             "-framerate", str(fps),
             "-draw_mouse", "0",
@@ -436,7 +537,9 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
     if not vaapi and fmt == "annexb" and preset in ("mobile60",):
         # 裸流解析器按单切片分帧，禁止软件编码器把一帧拆成多片。
         cmd += ["-threads:v", "1"]
-    cmd += ["-flush_packets", "1"]
+    # 关掉分析后 ffmpeg 不再按采集节拍限速(kmsgrab 会一路空转到 400fps 硬编),
+    # 所以显式钉住输出帧率: 实测 60fps 档稳定 60.3fps, CPU 还略降(5.9%->5.1%)。
+    cmd += ["-r", str(fps), "-flush_packets", "1"]
     if fmt == "annexb":
         cmd += ["-f", "hevc" if codec == "hevc" else "h264", "-"]
     else:
@@ -982,6 +1085,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         "client_age_ms": 0.0,         # 手机端实测的真实端到端画面延迟(穿透 tailscale serve 反代)
         "client_age_at": 0.0,
         "last_switch_at": time.monotonic(),
+        # 当前编码帧率: 指针采样率跟着它走(高刷档 120Hz, 其余 60Hz)
+        "fps": int(PRESETS.get(cur_preset, PRESETS["mobile60"])["fps"]),
     }
 
     # 队列上限 4 帧 + 内核 TCP_NOTSENT_LOWAT=32KB: 吸收轻微抖动同时消除内核兆级缓冲堆积
@@ -990,8 +1095,9 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
 
     try:
         ws.sock.settimeout(20)
-        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
-            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
+        # 在途预算按"一帧"算(见 send_window_bytes); 切档时 _capture_loop 会重算。
+        _init_preset = PRESETS.get(cur_preset, PRESETS["mobile60"])
+        _apply_send_window(ws.sock, _init_preset["kbps"], _init_preset["fps"])
         ws.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
     except OSError:
         pass
@@ -1105,6 +1211,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 kms=use_kms, kms_bin=KMS_FFMPEG,
                 codec="hevc" if use_hevc else "h264",
             )
+            # 切档后码率变了 -> 在途预算跟着变(一帧的大小不同)
+            _apply_send_window(ws.sock, PRESETS.get(pr, PRESETS["mobile60"])["kbps"], fps)
             try:
                 # stderr 必须丢弃(DEVNULL): 以前用 PIPE 但从未读取, 日志一满 64KB 管道就会把 ffmpeg 卡死
                 # preexec_fn=_set_pdeathsig: 父进程意外崩溃时内核自动清理子 ffmpeg, 绝不留孤儿进程
@@ -1128,6 +1236,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 else:
                     prev_proc = state["proc"]
                     state["proc"] = proc
+                    state["fps"] = fps
                     if prev_proc is not None and prev_proc is not proc:
                         try:
                             prev_proc.kill()
@@ -1159,12 +1268,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     "fps": fps,
                     "encoder": ("hevc_vaapi" if use_hevc
                                 else "h264_vaapi" if vaapi_ok else "libx264"),
-                    # 分辨率超过 1080p60 还报 Level 4.2 的话, 有的浏览器会拒绝这个解码配置。
-                    "codec": (("hvc1.1.6.L153.90" if out_w * out_h * fps > 1920 * 1080 * 60
-                               else "hvc1.1.6.L123.90") if use_hevc else
-                              "avc1.640033" if out_w * out_h * fps > 1920 * 1080 * 60
-                              else "avc1.64002A" if out_w * out_h * fps > 1920 * 1080 * 30
-                              else "avc1.640028"),
+                    "codec": codec_level_string(out_w, out_h, fps, hevc=use_hevc),
                     "source": "kms" if use_kms else "x11",
                 }))
             except OSError:
@@ -1223,12 +1327,20 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     continue
                 # 已到最低档仍积压时，只发每秒的关键帧让链·排空。
                 # 丢过预测帧后，即使反馈好转也必须等下一关键帧再恢复。
+                now_ms = int(time.time() * 1000)
                 if ftype == FRAME_KEY:
                     wait_key = False
                 elif ftype == FRAME_DELTA:
                     with cfg_lock:
                         wait_key = wait_key or _eco_congested(state, time.monotonic())
                     if wait_key:
+                        continue
+                    if frame_too_old(ts_ms, now_ms):
+                        # 排队太久: 丢掉这一帧以及后续预测帧, 等下一个关键帧干净恢复。
+                        # 不这么做的话, 拥塞时会把"过时的画面"一帧帧发出去, 延迟只增不减。
+                        wait_key = True
+                        with cfg_lock:
+                            state["drop_win"] += 1
                         continue
                 ws.send_started = time.monotonic()
                 try:
@@ -1337,13 +1449,18 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
             ws.ping()
 
     def _pointer_loop():
-        # 60Hz 采样真实指针, 给客户端画光标用(光标不再烤进画面)。
-        # 每条消息 ~40 字节 = 24kbps, 相对 1.5Mbps 的码率可以忽略;
-        # 这样客户端的光标和"以前烤在画面里"一样连续, 不是几秒一跳。
-        interval = 1.0 / 60.0
+        # 采样真实指针, 给客户端画光标用(光标不再烤进画面)。
+        # 采样率跟随当前视频帧率: 120fps 画面配 60Hz 光标会明显发跳(光标看起来像
+        # 半步一顿), 所以高刷档提到 120Hz。成本: XQueryPointer 实测 75µs/次, 120Hz
+        # 约 0.9% 单核; 消息本身 ~40 字节 = 4.8KB/s, 相对几十 Mbps 的码率可忽略。
+        # 指针没动就不发, 静止时仍是 0 条/秒。
         nxt = time.monotonic()
         last = None
+        interval = 1.0 / 60.0
         while not stop.is_set():
+            with cfg_lock:
+                fps = int(state.get("fps") or 60)
+            interval = 1.0 / (120.0 if fps > 60 else 60.0)
             p = injector.pointer()
             if p and p != last:            # 指针没动就不发: 静止时 0 条/秒
                 last = p
@@ -1393,8 +1510,69 @@ _audio_sessions_lock = threading.Lock()
 _audio_sessions = []
 
 
+# ---- Opus 音频(可选通道) ----
+# 为什么值得: 现在 PCM 是 24kHz 单声道 16bit = 384kbps, 而语音用 Opus 64k 就够,
+# 弱网下这是 6 倍的差别。代价是客户端要用 WebCodecs AudioDecoder 解码, 所以它只是
+# **可选通道**: 客户端声明支持且服务端有 libopus 才走, 任何一侧不满足就退回 PCM。
+AUDIO_OPUS_RATE = 48000
+AUDIO_OPUS_BITRATE = "64k"
+AUDIO_OPUS_FRAME_MS = 20
+
+_opus_probe_lock = threading.Lock()
+_opus_probe_cache = None
+
+
+def probe_libopus(ffmpeg_bin="/usr/bin/ffmpeg"):
+    """这个 ffmpeg 有没有 libopus 编码器(带缓存)。真的编一帧, 不只看 -encoders。"""
+    global _opus_probe_cache
+    with _opus_probe_lock:
+        if _opus_probe_cache is not None:
+            return _opus_probe_cache
+        cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+               "-t", "0.1", "-c:a", "libopus", "-b:a", AUDIO_OPUS_BITRATE,
+               "-f", "rtp", "-payload_type", "111", "rtp://127.0.0.1:9"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=10,
+                               stdin=subprocess.DEVNULL)
+            # 端口 9 发不出去会让 ffmpeg 报网络错, 这里只看"编码器能不能初始化":
+            err = (r.stderr or b"").decode(errors="replace")
+            ok = "libopus" not in err and "Unknown encoder" not in err
+            _opus_probe_cache = (ok, "libopus" if ok else (err.strip().splitlines() or ["无 libopus"])[-1])
+        except (OSError, subprocess.SubprocessError) as e:
+            _opus_probe_cache = (False, str(e))
+        return _opus_probe_cache
+
+
+def strip_rtp(pkt):
+    """从 RTP 包里取出 Opus 载荷(失败返回 None)。
+
+    只需要处理 RFC3550 固定头: 12 字节 + CSRC(每个 4 字节) + 可选扩展 + 可选 padding。
+    Opus 在 RTP 里没有分片(20ms 一包), 所以一个 RTP 包 = 一个完整 Opus 帧。
+    """
+    if not pkt or len(pkt) < 13:
+        return None
+    b0 = pkt[0]
+    if (b0 >> 6) != 2:                       # version 必须是 2
+        return None
+    cc = b0 & 0x0F
+    off = 12 + cc * 4
+    if b0 & 0x10:                            # 头部扩展
+        if len(pkt) < off + 4:
+            return None
+        ext_words = int.from_bytes(pkt[off + 2:off + 4], "big")
+        off += 4 + ext_words * 4
+    end = len(pkt)
+    if b0 & 0x20:                            # padding
+        pad = pkt[-1]
+        end = len(pkt) - pad
+    if off >= end:
+        return None
+    return pkt[off:end]
+
+
 def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys",
-                        x_env_fn=None, page_seen=None):
+                        x_env_fn=None, page_seen=None, codec="pcm"):
     """超低延迟音频流 (/ws/audio-low, 支持 sys 扬声器回环 & mic 麦克风):
     绕开浏览器 <audio> ~5 秒直播缓冲, 直接经 WebSocket 推送 20ms s16le PCM 包,
     前端用 WebAudio AudioBufferSourceNode 维护 60~120ms 抖动缓冲, 延迟从 5s 降到 ~80ms。
@@ -1410,15 +1588,36 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         ws.close()
         return
 
-    cmd = [
-        ffmpeg_bin, "-hide_banner", "-loglevel", "error",
-        "-fflags", "nobuffer", "-flags", "low_delay",
-        "-f", kind, "-fragment_size", str(AUDIO_CHUNK_BYTES),
-        "-i", src,
-        "-ac", str(AUDIO_CHANNELS),
-        "-ar", str(AUDIO_SAMPLE_RATE),
-        "-f", "s16le", "-",
-    ]
+    # Opus 只在两端都满足时启用; 任何一侧不满足就安静地退回 PCM(行为不变)。
+    use_opus = bool(codec == "opus" and probe_libopus(ffmpeg_bin)[0])
+    udp = None
+    if use_opus:
+        # 用 RTP 只是为了"拿到 Opus 包边界": ffmpeg 没有裸 Opus 输出, Ogg 又要攒页。
+        # 收端是回环 UDP, 一个 RTP 包正好是一个 20ms 帧。
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(0.5)
+        cmd = [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-f", kind, "-fragment_size", str(AUDIO_CHUNK_BYTES),
+            "-i", src,
+            "-ac", "1", "-ar", str(AUDIO_OPUS_RATE),
+            "-c:a", "libopus", "-b:a", AUDIO_OPUS_BITRATE,
+            "-frame_duration", str(AUDIO_OPUS_FRAME_MS), "-application", "lowdelay",
+            "-f", "rtp", "-payload_type", "111",
+            "rtp://127.0.0.1:%d?pkt_size=1200" % udp.getsockname()[1],
+        ]
+    else:
+        cmd = [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-f", kind, "-fragment_size", str(AUDIO_CHUNK_BYTES),
+            "-i", src,
+            "-ac", str(AUDIO_CHANNELS),
+            "-ar", str(AUDIO_SAMPLE_RATE),
+            "-f", "s16le", "-",
+        ]
     env = x_env_fn() if x_env_fn else None
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1433,7 +1632,9 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         return
 
     if audit_fn:
-        audit_fn("audio", f"低延迟音频流启动({mode}) {kind}:{src} ({AUDIO_SAMPLE_RATE}Hz PCM)")
+        audit_fn("audio", f"低延迟音频流启动({mode}) {kind}:{src} " +
+                 (f"Opus {AUDIO_OPUS_BITRATE}/{AUDIO_OPUS_RATE}Hz" if use_opus
+                  else f"{AUDIO_SAMPLE_RATE}Hz PCM"))
 
     stop = threading.Event()
     aq = queue.Queue(maxsize=6)  # 最多缓存 120ms, 拥堵直接丢旧包保同步
@@ -1445,6 +1646,11 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
             proc.wait(timeout=1.0)
         except Exception:
             pass
+        if udp is not None:
+            try:
+                udp.close()
+            except OSError:
+                pass
         try:
             ws.alive = False
             ws.sock.shutdown(socket.SHUT_RDWR)
@@ -1466,14 +1672,41 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
             ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 16384)
         ws.send_text(json.dumps({
             "t": "meta",
-            "sampleRate": AUDIO_SAMPLE_RATE,
-            "channels": AUDIO_CHANNELS,
-            "fmt": "s16le",
+            "codec": "opus" if use_opus else "pcm",
+            "sampleRate": AUDIO_OPUS_RATE if use_opus else AUDIO_SAMPLE_RATE,
+            "channels": 1 if use_opus else AUDIO_CHANNELS,
+            "fmt": "opus" if use_opus else "s16le",
+            "frameMs": AUDIO_OPUS_FRAME_MS if use_opus else 20,
         }))
     except OSError:
         stop.set()
 
     def _cap():
+        if use_opus:
+            # 一个 RTP 包 = 一个完整 Opus 帧; 收不到就让 ffmpeg 继续, 不重传(音频丢一帧无所谓)。
+            try:
+                while not stop.is_set():
+                    try:
+                        pkt, _addr = udp.recvfrom(2048)
+                    except socket.timeout:
+                        continue
+                    payload = strip_rtp(pkt)
+                    if not payload:
+                        continue
+                    if aq.full():
+                        try:
+                            aq.get_nowait()      # 丢最旧的, 保证不累积延迟
+                        except queue.Empty:
+                            pass
+                    try:
+                        aq.put_nowait(payload)
+                    except queue.Full:
+                        pass
+            except Exception:
+                pass
+            finally:
+                stop.set()
+            return
         # s16le 每采样 2 字节: read1 偶发返回奇数字节时必须保留 1 字节尾数到下一包,
         # 否则后续全部采样字节错位会变成刺耳白噪音!
         carry = b""

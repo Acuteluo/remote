@@ -55,7 +55,8 @@ const context = {
   requestAnimationFrame(fn) { rafs.push(fn); return rafs.length; },
   $() { return screen; },
   screen,
-  zClamp() {}, zApply() {}, virtRescale() {}, applyCursorSize() {}, virtClamp() {}, placeCursor() {}, edgeUpdate() {},
+  // scheduleScreenFit 现在把"矩形变了要重算光标"这一步收敛到 syncViewport 里, 桩也要跟着收
+  zClamp() {}, zApply() {}, syncViewport() {}, edgeUpdate() {},
 };
 vm.createContext(context);
 vm.runInContext(fitFn, context);

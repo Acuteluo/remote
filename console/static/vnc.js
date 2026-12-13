@@ -52,10 +52,17 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    typeMode: 'auto', typeBatch: 80,
                    speed: 1,          // 触控板指针速度档位
                    keepAwake: true,   // 手机端屏幕常亮
+                   // 合成阶段轻度反锐化: 手机把 2880 的画面缩到 ~1200 物理像素时, CSS 走的是
+                   // 双线性降采样, 细笔画被平均掉 → 文字发虚。用 SVG feConvolveMatrix 在 GPU 上
+                   // 补回约一半的对比度(离线标定: SSIM 0.9935→0.9967, 边缘能量 26.5→27.9,
+                   // 理想值是 27.5)。码率/分辨率都不用动。
+                   sharpen: true,
                    bgKeep: false,     // 切后台时保持连接
                    fsWheel: false,    // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
                    engine: 'stream',  // 默认硬件加速 H.264 极速流(不支持时自动回退 VNC)
-                   streamPreset: 'mobile60', // 未手动选择时按链路自动覆盖(直连极速60/中继移动60/DERP省流24)
+                   // 未手动选择时按链路自动覆盖(直连原画120/中继移动60/DERP省流24)。
+                   // 这里是"还不知道链路"时的安全兜底, 所以用中继档而不是原画档。
+                   streamPreset: 'mobile60',
                    presetManual: false,  // 用户是否手动选过档位(选过就不再自动改)
                    fsTouch: true,     // 全屏直接触控交互模式(默认开: 进全屏即可直接点击/拖拽/缩放)
                    fsTouchVer: 0,
@@ -77,7 +84,9 @@ delete S.natural;
 // 每次打开页面都重新按链路选档; 本页手动点选只在本页生效, 不写进本地存储。
 S.presetManual = false;
 // 旧版本可能存了已删除的档位(例如 mid60), 兜底成本档, 避免服务端按未知档位处理。
-if (!['eco', 'cellular', 'lite60', 'mobile60', 'ultra', 'native'].includes(S.streamPreset)) {
+// native120 / ultra90 是实验高刷档(需要 120Hz 面板 + 能解高刷的浏览器)。
+if (!['eco', 'cellular', 'lite60', 'mobile60', 'ultra', 'native',
+      'native120', 'ultra90'].includes(S.streamPreset)) {
   S.streamPreset = 'mobile60';
 }
 const saveS = () => localStorage.setItem('meow_vnc', JSON.stringify(S));
@@ -89,9 +98,36 @@ let rfb = null;
 let streamCli = null;
 let retryPreset = '';
 let streamRates = null;
+let streamPresets = null;   // 服务端档位表(/api/stream/info 的 presets), 用于按屏幕选档
+let lastLinkPath = '';      // 最近一次判定的链路类型(direct/peer-relay/derp/local)
+// 高刷档解不了/降档时退回的同族 60fps 档
+const HI_FALLBACK = { native120: 'native', ultra90: 'ultra' };
+// 停帧/积压时的降档目标。
+// 以前是"直接打到极弱20"(250kbps): 从原画120(32M)一次掉到 250k，画面直接糊成马赛克，
+// 而大多数拥塞只是暂时的，降到移动档就够用。现在按界面上的码率阶梯来退：
+//   - 原画/极速这类高清档(含高刷档)一路落到移动60 —— 32M->24M->16M 这种磨蹭救不回
+//     拥塞，一次到 7M 才有意义；
+//   - 已经在中低档就往下退一级，最低到极弱20。
+// 阶梯直接用界面按钮的顺序(按码率从高到低)，不再另抄一份名单。
 function lowerStreamPreset() {
-  retryPreset = 'eco';
-  return '极弱20';
+  const list = [...document.querySelectorAll('#set-stream-preset button[data-sp]')]
+    .filter((b) => !b.hasAttribute('data-hi'));      // 高刷档不是码率档，不参与降档阶梯
+  const order = list.map((b) => b.dataset.sp);
+  const pick = (name) => list.find((b) => b.dataset.sp === name);
+  const labelOf = (name) => {
+    const b = pick(name);
+    return b ? b.textContent.split('·')[0].trim() : name;
+  };
+
+  const cur = HI_FALLBACK[retryPreset || S.streamPreset] || retryPreset || S.streamPreset;
+  const i = order.indexOf(cur);
+  const HD = ['native', 'ultra'];                     // 高清档: 一步落到移动档
+  const landing = order.includes('mobile60') ? 'mobile60' : order[Math.min(1, order.length - 1)];
+  let next;
+  if (i < 0 || HD.includes(cur)) next = landing;       // 未知档位/高清档 -> 移动档
+  else next = order[Math.min(i + 1, order.length - 1)];
+  retryPreset = next || 'eco';
+  return labelOf(retryPreset);
 }
 
 // ---- 什么时候才允许自动降档 ----
@@ -127,9 +163,44 @@ function presetNetAge(ageMs, bufMs) {
   return Math.max(0, ageMs - (bufMs || 0));
 }
 
+// ---- 按"屏幕物理像素"选档: 解决"缩小就糊" ----
+// 手机上把 2880 宽的桌面缩到 ~1200 物理像素再显示, 浏览器会做一次双线性缩小:
+// 细笔画被和背景平均掉, 就"莫名很糊"。而且 120fps 会把每帧比特摊薄(同样 32M,
+// 120fps 每帧 33KB vs 60fps 49KB), 文字更软。
+// 所以默认档位应该让「画面像素 ≈ 屏幕物理像素」: 缩小比例越小, 字越清楚;
+// 同样缩小比例下, 选每像素比特最高的那档。
+//   实测(2880x1920 源): 极速60 0.095 bit/px > 原画60 0.072 > 移动60 0.049 > 原画120 0.048
+// 注意: 原画/原画120 没有 max_w(等于整屏), 这里不参与自动选择 —— 大屏想要它请手选。
+function pickPresetForScreen(presets, linkPath) {
+  if (!presets) return null;
+  const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
+  const cssW = Math.min(window.innerWidth || 0, document.documentElement?.clientWidth || 1e9);
+  const physW = Math.round(cssW * dpr);
+  if (!physW) return null;
+  const DOWNSCALE_OK = 1.7;          // 允许最多缩 1.7 倍; 再大就明显糊
+  // 链路给一个码率上限: DERP/中继别自动跳到高码率档, 否则弱网更糟
+  const linkId = PATH_PRESET[linkPath];
+  const linkKbps = (linkId && presets[linkId] && presets[linkId].kbps) || 0;
+  const maxKbps = Math.max(5000, linkKbps * 2);
+  const rows = Object.entries(presets).map(([id, p]) => {
+    const w = p.max_w || null;                       // null = 整屏(不自动选)
+    const h = w ? Math.round(w * 0.6667) : null;
+    const bpp = w ? (p.kbps * 1000) / (w * h * p.fps) : 0;
+    return { id, p, w, bpp };
+  }).filter((x) => x.w && x.w <= physW * DOWNSCALE_OK && x.p.kbps <= maxKbps);
+  if (!rows.length) return null;
+  rows.sort((a, b) => (b.bpp - a.bpp) || (b.p.kbps - a.p.kbps));
+  return rows[0].id;
+}
+
 // ---- 链路类型: 直连 / peer relay / DERP ----
 // 由服务端读 tailscale status 判定, 决定默认档位与播放缓冲。
 let linkBufferMs = 60;
+// 直连/本机默认走**原画**(2880×1920): 实测在真实文字上, 原画明显比 1920 档清楚 ——
+// 原因是 1920 档要被 scale_vaapi 预缩放一次(双线性), 笔画在编码前就已经糊了, 之后
+// 浏览器再缩一次, 等于两次重采样; 原画只在浏览器缩一次(甚至 1:1 不缩)。
+// 中继默认移动60; DERP 走省流24。手选过档位(presetManual)就不再被链路覆盖。
+// 高刷(原画120/极速90)仍按需手动选: 它把每帧比特摊薄, 静态文字不划算。
 const PATH_PRESET = { direct: 'native', 'peer-relay': 'mobile60', derp: 'cellular', local: 'native' };
 const PATH_BUFFER = { direct: 60, 'peer-relay': 160, derp: 220, local: 60 };
 function fetchLinkPath() {
@@ -137,6 +208,7 @@ function fetchLinkPath() {
     window.showLinkState?.(j?.path);
     const p = (j && j.path) || 'local';
     linkBufferMs = PATH_BUFFER[p] || 80;
+    lastLinkPath = p;
     // 判定不出来(服务端刚起来/读不到 tailscale)时保留原档位: 以前会兜底成
     // 移动60 并写进本地存储, 下次进来就一直是低档。
     if (!S.presetManual && PATH_PRESET[p]) {
@@ -150,6 +222,22 @@ function fetchLinkPath() {
     return 'local';
   });
 }
+// 按屏幕物理像素选档 —— **默认关闭**。
+// 曾经以为"降分辨率能提高清晰度"(小屏上每像素比特更多), 实测在真实文字上不成立:
+// 1920 档要经过 scale_vaapi 预缩放一次, 笔画在编码前就软了, 浏览器再缩一次, 两次重采样
+// 反而更糊。函数和测试保留下来, 想再试(比如给低码率弱网用)把开关打开即可。
+const AUTO_PRESET_BY_SCREEN = false;
+// 首次进页面/换链路时按屏幕选一次档; 用户手选过就再也不自动改。
+function applyAutoPreset() {
+  if (!AUTO_PRESET_BY_SCREEN || S.presetManual || !streamPresets) return;
+  const pick = pickPresetForScreen(streamPresets, lastLinkPath);
+  if (pick && pick !== S.streamPreset) {
+    S.streamPreset = pick;
+    saveS();
+    syncEngineUI();
+  }
+}
+
 let recoverySamples = 0;
 let delayedSamples = 0;
 let lastResyncAt = 0;      // 帧龄异常时重对时钟的节流时间戳
@@ -460,7 +548,7 @@ function connectStream() {
     },
     onPointer(fx, fy) {
       if (streamCli !== cli) return;
-      // 60Hz 的真实指针采样: 记下来, 由 placeCursor 决定用哪个源。
+      // 服务端的真实指针采样(60Hz, 高刷档 120Hz): 记下来, 由 placeCursor 决定用哪个源。
       remotePtr = { x: Math.max(0, Math.min(1, fx)), y: Math.max(0, Math.min(1, fy)) };
       // 自己刚动过就先跟手指走(否则回声会把箭头往回拽), 400ms 后再交回真实指针。
       if (Date.now() - lastVirtInputAt >= 400) placeCursor();
@@ -622,7 +710,7 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('online', () => {
   if (!wantConnected || document.hidden) return;
-  fetchLinkPath();
+  fetchLinkPath().then(applyAutoPreset);
   retryPreset = '';
   // 切网后旧 TCP 可能仍显示 OPEN；直接重建，避免等待服务端超时。
   reconnectDelay = 1000;
@@ -777,6 +865,19 @@ setInterval(() => {
   if (detail) detail.textContent = streamRates && connected
     ? rateDetails() + ` · ${streamRates.kbps.toFixed(0)} kbps · RTT ${streamRtt == null ? '—' : Math.round(streamRtt) + ' ms'}`
     : '';
+  // 高刷档(90/120fps)兜底: 解码器可能直接拒绝这个配置, 那第一帧永远等不到。
+  // 4 秒还不出图就退回同族的 60fps 档(那几档是真机验过的), 不让用户对着黑屏猜。
+  if (streamMode && connected && streamCli && !streamCli.lastDisplayAt && !hiFallbackDone &&
+      HI_FALLBACK[S.streamPreset] && connectedAt && now - connectedAt >= 4000) {
+    hiFallbackDone = true;
+    const back = HI_FALLBACK[S.streamPreset];
+    S.streamPreset = back;
+    retryPreset = '';
+    saveS();
+    syncEngineUI();
+    showPadToast('这台设备解不了高刷档，已退回 ' + back);
+    connect();
+  }
   // 每秒把手机实测的端到端画面年龄回报给服务端, 供弱网自适应迅速压低码率
   if (streamMode && streamCli && connected && typeof curFrameAge === 'number' && typeof streamCli.sendAge === 'function') {
     streamCli.sendAge(curFrameAge);
@@ -1351,7 +1452,7 @@ const WHEEL_UP = 0x8, WHEEL_DOWN = 0x10, WHEEL_LEFT = 0x20, WHEEL_RIGHT = 0x40;
 let mask = 0;                    // 当前按住的按钮(不含滚轮瞬时位)
 let lastFbPointer = null;        // 远端坐标，不受全屏/缩放/旋转后的 CSS 布局影响
 let lastVirtInputAt = 0;         // 上一次本机操作指针的时刻(避免服务端回声把箭头拽回去)
-let remotePtr = null;            // 服务端 60Hz 采样的真实指针(归一化)
+let remotePtr = null;            // 服务端采样的真实指针(归一化; 60Hz, 高刷档 120Hz)
 // 客户端光标尺寸(宽, 高) px: 小/中/大/超大
 // 5 档光标: 迷你/小/中/大/超大。单位是**原图像素** —— 光标本来就是画面的一部分,
 // 屏幕上多大完全由"画面显示宽度 ÷ 原图宽度"决定: 捏合放大画面时它跟着一起变大,
@@ -1393,7 +1494,7 @@ function scheduleScreenFit() {
       screen.style.transform = transform;
     }
     zClamp(); zApply();
-    invalidateRect(); virtRescale(); applyCursorSize(); virtClamp(); placeCursor(); edgeUpdate();
+    syncViewport(true); edgeUpdate();
   });
 }
 
@@ -1687,7 +1788,7 @@ function placeCursor() {
   if (!r) return;
   let cx = Math.min(r.right, Math.max(r.left, virt.x));
   let cy = Math.min(r.bottom, Math.max(r.top, virt.y));
-  // 极速流: 只要不是正在操作, 就用服务端 60Hz 采样的**真实**指针位置 ——
+  // 极速流: 只要不是正在操作, 就用服务端采样的**真实**指针位置(60Hz, 高刷档 120Hz) ——
   // 电脑上另有鼠标/输入映射有偏差时, 这里会自己纠回来。
   const useRemote = streamMode && remotePtr && Date.now() - lastVirtInputAt >= 400;
   if (useRemote && r.width && r.height) {
@@ -1717,10 +1818,13 @@ function applyCursorSize() {
   if (!streamCursor) return;
   const i = Math.max(0, Math.min(CURSOR_SIZES.length - 1, Number(S.cursorSize) | 0));
   const [bw, bh] = CURSOR_SIZES[i];
-  // 原图像素 -> 屏幕像素: 唯一依据就是"画面在屏幕上显示多宽 / 原图多宽"。
-  // 缩放画面(捏合)时 r.width 变, 这个比例跟着变, 光标就和画面一起放大。
+  // 原图像素 -> 屏幕像素: 唯一依据就是"画面在屏幕上显示多宽 / **源屏幕**多宽"。
+  // 注意分母必须是 srcW(源屏幕像素), 不能是 w(编码后宽度): 极速60 会把 2880 宽的
+  // 桌面压到 1920 再编码, 用 w 当分母会让光标相对桌面大出 1.5 倍, 换个档位光标就
+  // 忽大忽小 —— 而真实光标在桌面上占的比例是固定的。缩放画面(捏合)时 r.width 变,
+  // 这个比例跟着变, 光标就和画面一起放大。
   const r = canvasRect();
-  const srcW = (streamMeta && streamMeta.w) || 1600;
+  const srcW = (streamMeta && (streamMeta.srcW || streamMeta.w)) || 1600;
   const sc = (r && r.width && srcW) ? (r.width / srcW) : 0.2;
   const w = Math.max(2, (bw * sc).toFixed(1)) + 'px';
   const h = Math.max(3, (bh * sc).toFixed(1)) + 'px';
@@ -1736,6 +1840,21 @@ function applyCursorSize() {
       b.classList.toggle('on', Number(b.dataset.cs) === i);
     });
   }
+}
+
+// 画面矩形变了(全屏/旋转/捏合缩放/平移): 这四件事必须一起做, 少一步光标就错。
+//   1. 扔掉 canvasRect() 的 400ms 缓存 —— 触控输入换算(virtToNorm)和光标共用它,
+//      缓存不失效的话缩放后头 400ms 的点击会落到旧矩形换算出来的位置;
+//   2. 按归一化坐标把虚拟指针摆到新矩形上(光标跟着画面内容走, 不是跟着屏幕走);
+//   3. 按新显示比例重算光标大小;
+//   4. 重新摆放光标。
+// 以前 zApply 只做了第 3 步, 所以缩放后指针一直停在缩放前的像素位置 —— 看起来就是"跑偏"。
+function syncViewport(clamp) {
+  invalidateRect();
+  virtRescale();
+  if (clamp) virtClamp();
+  applyCursorSize();
+  placeCursor();
 }
 
 // 画面矩形变了(全屏/旋转/地址栏收放): 按归一化位置把虚拟光标摆回去。
@@ -2361,11 +2480,28 @@ $('set-padh').value = S.padH;
 $('set-hints').checked = S.hints;
 $('set-smartkb').checked = S.smartKb !== false;
 $('set-awake').checked = S.keepAwake;
+$('set-sharpen').checked = S.sharpen !== false;
+applySharpen();
 $('set-bgkeep').checked = S.bgKeep;
 applyTypeUI();
 
 // ---- 极速视频流(H.264)引擎切换与画质预设 ----
+// 高刷档(90/120fps) + 解不了时的自动回落档(退回同族 60fps 档)。(常量定义见文件上方)
+let hiFallbackDone = false;    // 本轮连接已经为高刷档回退过一次, 别来回折腾
+
+// 只有 WebCodecs 客户端才显示高刷档: MSE 走 fMP4 高刷没验过, 不给。
+// 顺带把"当前选中的高刷档在这台设备上不可用"的情况立刻退回同族 60fps 档。
+function syncHiPresets() {
+  const cap = StreamClient.supported() ? detectStreamMode() : null;
+  const ok = !!(cap && cap.mode === 'webcodecs');
+  document.querySelectorAll('#set-stream-preset button[data-hi]').forEach((b) => {
+    b.hidden = !ok;
+  });
+  if (!ok && HI_FALLBACK[S.streamPreset]) S.streamPreset = HI_FALLBACK[S.streamPreset];
+}
+
 function syncEngineUI() {
+  syncHiPresets();
   const btn = $('vnc-engine');
   if (btn) {
     const isRtc = S.engine === 'webrtc' && webrtcReady && WebRTCClient.supported();
@@ -2424,6 +2560,7 @@ document.querySelectorAll('#set-stream-preset button').forEach((b) => {
     const preset = b.dataset.sp;
     retryPreset = '';
     S.streamPreset = preset;
+    hiFallbackDone = false;
     S.presetManual = true;   // 手动选择后不再按链路自动改档
     saveS();
     syncEngineUI();
@@ -2454,7 +2591,8 @@ function refreshStreamInfo() {
       note.textContent = `编码: ${enc}${hevc}（${src}） · 解码: ${cap ? cap.label : 'VNC'}`
         + ` · 活跃流 ${ss} / 编码进程 ${ff}${warn ? '（异常偏多，可点底部重启控制台清理）' : ''}`;
     }
-    return j.presets;
+    streamPresets = j.presets || null;
+    return streamPresets;
   }).catch(() => null);
 }
 syncEngineUI();
@@ -2726,6 +2864,15 @@ async function applyAwake(notify = false) {
   }
 }
 applyAwake();
+// 画面锐化(合成阶段 3x3 反锐化, 见 vnc.html 的 #meow-usm)
+function applySharpen() {
+  document.body.classList.toggle('no-sharpen', S.sharpen === false);
+}
+$('set-sharpen').addEventListener('change', (e) => {
+  S.sharpen = !!e.target.checked;
+  saveS();
+  applySharpen();
+});
 $('set-awake').addEventListener('change', (e) => {
   S.keepAwake = e.target.checked; saveS(); applyAwake(true);
 });
@@ -2837,6 +2984,7 @@ Promise.race([
   Promise.all([initialPresets, fetchLinkPath()]),
   new Promise((r) => setTimeout(r, 2500)),
 ]).then(() => {
+  applyAutoPreset();      // 按屏幕物理像素选档(缩小比例越小, 字越清楚)
   if (!rfb && wantConnected && !document.hidden) connect();
 });
 
@@ -3027,10 +3175,50 @@ function startLowAudio() {
       lowAudio = null;
       scheduleAudioRestart('WebSocket 被关闭');
     },
+    onOpusFailed: () => {
+      // 解不了就别再要 opus, 下次重连走 PCM(正常 PCM 通路一直没动过)
+      opusSupported = 'no';
+      if (lowAudio === player) scheduleAudioRestart('Opus 解码失败, 改回 PCM');
+    },
+    onPcmFallback: () => {
+      opusSupported = 'no';
+      if (lowAudio === player) scheduleAudioRestart('Opus 通道不可用, 改回 PCM');
+    },
   });
   lowAudio = player;
-  if (!player.start('sys')) { lowAudio = null; return false; }
+  // Opus 是可选通道: 只有这台设备能解才向服务端要 opus, 否则照旧要 PCM。
+  // 探一次缓存住(能力不会变), 避免每次重连都问。
+  const begin = (extra) => {
+    if (lowAudio !== player) return false;
+    if (!player.start('sys', extra)) { lowAudio = null; return false; }
+    return true;
+  };
+  if (opusSupported) return begin(opusSupported === 'yes' ? { codec: 'opus' } : null);
+  // 第一次: 先探测(通常 1~2ms), 再**只连一次** —— 先连 PCM 再切 Opus 会有一次断音。
+  // 探测带 400ms 超时: 宁可要 PCM, 也不能因为探测卡住而没有声音。
+  opusProbe(400).then((ok) => {
+    opusSupported = ok ? 'yes' : 'no';
+    begin(ok ? { codec: 'opus' } : null);
+  });
   return true;
+}
+
+// 当前浏览器/这台设备能不能解 Opus(WebCodecs AudioDecoder)
+let opusSupported = '';        // ''=还没探过, 'yes'/'no'
+function opusProbe(timeoutMs = 0) {
+  if (opusSupported) return Promise.resolve(opusSupported === 'yes');
+  if (typeof window === 'undefined' || !window.AudioDecoder ||
+      typeof window.AudioDecoder.isConfigSupported !== 'function') {
+    return Promise.resolve(false);
+  }
+  const probe = window.AudioDecoder.isConfigSupported({
+    codec: 'opus', sampleRate: 48000, numberOfChannels: 1,
+  }).then((r) => !!(r && r.supported)).catch(() => false);
+  if (!timeoutMs) return probe;
+  return Promise.race([
+    probe,
+    new Promise((r) => setTimeout(() => r(false), timeoutMs)),
+  ]);
 }
 
 // 看门狗: 有声音在放但 5 秒没收到 PCM -> 主动重连(覆盖"半死连接"的情况)。
@@ -3539,9 +3727,11 @@ let zScale = 1, zTx = 0, zTy = 0, zGesture = null, zLastTap = 0;
 function zApply() {
   const el = $('screen');
   if (!el) return;
-  if (typeof applyCursorSize === 'function') applyCursorSize();   // 放大时光标同步变大
   el.style.transform = (zScale <= 1.0001) ? ''
     : `translate(${zTx}px, ${zTy}px) scale(${zScale})`;
+  // 缩放/平移改的是 #screen 的视觉矩形: 光标位置、光标大小、以及触控输入换算用的
+  // 矩形缓存全都要按新矩形重算。这里必须放在 transform 之后 —— 读矩形才会是新值。
+  syncViewport(false);
   const zb = $('vnc-fs-zoom');
   if (zb) {
     const zoomed = zScale > 1.05;
