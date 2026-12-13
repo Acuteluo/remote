@@ -2070,6 +2070,44 @@ function onRemoteClipboard(text) {
   clipStatus('远端剪贴板已变化, 点『读取』获取完整内容');
 }
 
+var trafficTimer = 0;
+var trafficBusy = false;
+function fmtBytes(b) {
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  return (b / 1024).toFixed(0) + ' KB';
+}
+function fmtRate(k) {
+  return k >= 1000 ? (k / 1000).toFixed(2) + ' Mbps' : Math.round(k) + ' kbps';
+}
+async function refreshTraffic() {
+  var el = $('traffic-info');
+  if (!el || trafficBusy) return;
+  trafficBusy = true;
+  try {
+    var r = await fetchAbort('/api/traffic', 10000);
+    var j = await r.json();
+    if (!j || !j.ok) { el.textContent = '流量: 读取失败（' + ((j && j.err) || '网络错误') + '）'; return; }
+    el.textContent = '流量: 今日出站 ' + fmtBytes(j.today_tx) + '（约 ¥' + (j.today_cost || 0).toFixed(2) + '）'
+      + ' · 累计出站 ' + fmtBytes(j.total_tx)
+      + ' · 入站 ' + fmtBytes(j.today_rx)
+      + ' · 当前 ' + fmtRate(j.rate_kbps);
+  } catch (e) {
+    el.textContent = '流量: 读取超时';
+  } finally {
+    trafficBusy = false;
+  }
+}
+function trafficStart() {
+  refreshTraffic();
+  clearInterval(trafficTimer);
+  trafficTimer = setInterval(refreshTraffic, 5000);
+}
+function trafficStop() {
+  clearInterval(trafficTimer);
+  trafficTimer = 0;
+}
+
 // ================= 设置面板 =================
 let activeStreamPreset = '';
 function applyQuality() {
@@ -2246,6 +2284,9 @@ $('vnc-setbtn').addEventListener('click', () => {
   $('vnc-setbtn').classList.toggle('on', p.style.display === 'block');
   if (p.style.display === 'block') {
     refreshDockState(); refreshVolume(); refreshBrightness(); refreshStreamInfo();
+    trafficStart();
+  } else {
+    trafficStop();
   }
 });
 
@@ -2293,7 +2334,7 @@ if (elReset) {
     elReset.textContent = '重启超时, 点此重试';
   });
 }
-$('set-close').addEventListener('click', () => { $('set-panel').style.display = 'none'; });
+$('set-close').addEventListener('click', () => { $('set-panel').style.display = 'none'; trafficStop(); });
 
 document.querySelectorAll('#set-panel .seg.q button').forEach((b) => {
   b.addEventListener('click', () => {
@@ -2998,6 +3039,7 @@ function auditFs(what) { /* 只在前端记录, 不打扰服务端 */ }
 
 // 兜底: 任何途径进入全屏(含系统手势/键盘)都把浮层收起来, 避免浮层卡在全屏画面里。
 function hideFloatPanels() {
+  trafficStop();
   const sp = $('set-panel'), cp = $('clip-panel');
   if (sp && sp.style.display !== 'none') sp.style.display = 'none';
   if (cp && cp.style.display !== 'none') cp.style.display = 'none';

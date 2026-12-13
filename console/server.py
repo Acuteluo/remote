@@ -309,6 +309,83 @@ def link_path_info(handler):
     return out
 
 
+
+TRAFFIC_KEY = os.path.expanduser("~/.ssh/meow_traffic")
+TRAFFIC_HOST = "root@47.106.15.160"
+TRAFFIC_FILE = os.path.join(DATA_DIR, "traffic.json")
+TRAFFIC_PRICE = 0.8  # 元/GB, 阿里云公网出流量标准价
+_TRAFFIC_LOCK = threading.Lock()
+_TRAFFIC_CACHE = {"at": 0.0, "val": None}
+
+
+def _remote_counters():
+    """通过受限密钥读服务器网卡计数: 只读, 不调云 API, 不消耗任何额度。"""
+    try:
+        r = subprocess.run([
+            "ssh", "-i", TRAFFIC_KEY, "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=4",
+            "-o", "IdentitiesOnly=yes",
+            # 5 秒一次轮询时复用同一条连接, 避免每次重新握手
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=/tmp/meow-traffic-%r@%h:%p",
+            "-o", "ControlPersist=120", TRAFFIC_HOST,
+        ], capture_output=True, text=True, timeout=8)
+        parts = (r.stdout or "").split()
+        if len(parts) >= 2:
+            return int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+    return None
+
+
+def traffic_snapshot():
+    """服务器出/入流量与今日用量。计数器重启会归零, 用 last_* 做增量累加。"""
+    with _TRAFFIC_LOCK:
+        now = time.time()
+        if _TRAFFIC_CACHE["val"] is not None and now - _TRAFFIC_CACHE["at"] < 3:
+            return _TRAFFIC_CACHE["val"]
+        cur = _remote_counters()
+        if not cur:
+            val = {"ok": False, "err": "无法读取服务器流量"}
+            _TRAFFIC_CACHE.update({"at": now, "val": val})
+            return val
+        rx, tx = cur
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        st = {"day": day, "day_tx": 0, "day_rx": 0, "total_tx": 0, "total_rx": 0,
+              "last_tx": None, "last_rx": None, "last_seen": None}
+        try:
+            with open(TRAFFIC_FILE) as f:
+                st.update(json.load(f) or {})
+        except (OSError, ValueError):
+            pass
+        if st.get("day") != day:
+            st["day"] = day
+            st["day_tx"] = st["day_rx"] = 0
+        lt, lr = st.get("last_tx"), st.get("last_rx")
+        dtx = tx - lt if isinstance(lt, int) and tx >= lt else tx
+        drx = rx - lr if isinstance(lr, int) and rx >= lr else rx
+        st["day_tx"] += dtx
+        st["day_rx"] += drx
+        st["total_tx"] += dtx
+        st["total_rx"] += drx
+        ls = st.get("last_seen")
+        dt = (now - ls) if isinstance(ls, (int, float)) and now > ls else 0
+        rate = (dtx * 8.0 / dt / 1000.0) if dt >= 1 else 0.0
+        st["last_tx"], st["last_rx"], st["last_seen"] = tx, rx, now
+        try:
+            with open(TRAFFIC_FILE, "w") as f:
+                json.dump(st, f)
+        except OSError:
+            pass
+        val = {"ok": True, "day": day,
+               "today_tx": st["day_tx"], "today_rx": st["day_rx"],
+               "total_tx": st["total_tx"], "total_rx": st["total_rx"],
+               "rate_kbps": round(rate, 1), "price": TRAFFIC_PRICE,
+               "today_cost": round(st["day_tx"] / (1024 ** 3) * TRAFFIC_PRICE, 3)}
+        _TRAFFIC_CACHE.update({"at": now, "val": val})
+        return val
+
+
 def audit(action, detail=""):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {action} {detail}".rstrip()
     try:
@@ -5631,6 +5708,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- GET
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/traffic":
+            # 服务器公网流量(只读 SSH 计数, 不走云 API)
+            self._json(traffic_snapshot())
+            return
         if path == "/api/path":
             # 这条连接是直连 / peer relay / DERP —— 前端用它选默认档位与缓冲
             self._json(link_path_info(self))
