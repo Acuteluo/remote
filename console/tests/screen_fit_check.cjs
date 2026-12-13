@@ -55,7 +55,7 @@ const context = {
   requestAnimationFrame(fn) { rafs.push(fn); return rafs.length; },
   $() { return screen; },
   screen,
-  zClamp() {}, zApply() {}, virtClamp() {}, placeCursor() {}, edgeUpdate() {},
+  zClamp() {}, zApply() {}, virtRescale() {}, applyCursorSize() {}, virtClamp() {}, placeCursor() {}, edgeUpdate() {},
 };
 vm.createContext(context);
 vm.runInContext(fitFn, context);

@@ -104,6 +104,8 @@ DEFAULT_CONFIG = {"typeMode": "auto", "typeBatch": 80, "typeDelayMs": 20,
                   "bgTrans": 35, "bgDim": 45, "bgBlur": 0,
                   # 声音去向: pc=电脑也响(默认) / silent=只发手机(电脑静音, 走虚拟输出)
                   "audioOut": "pc",
+                  # 进"模拟输出"前的电脑音量, 切回来时恢复(见 _restore_pre_silent_volume)
+                  "preSilentVol": None,
                   # 主页各信息面板的折叠状态: {卡片id: true=已折叠}。
                   # 存服务端(而不是 localStorage)是为了换设备也一致 —— 和主题色/
                   # 背景一样属于"这台电脑的偏好"。
@@ -596,6 +598,31 @@ def _pick_ffmpeg():
 
 
 FFMPEG = _pick_ffmpeg()
+
+
+def _pick_video_ffmpeg(system):
+    """视频流优先用仓库自带的 bin/ffmpeg(新版)。
+
+    为什么只给视频: 新版才能在现在的 iHD 驱动上走 hevc_vaapi(H.264 也正常);
+    音频/摄像头继续用系统 ffmpeg —— 那边没有要新版才能修的问题, 少一个变量。
+    新版能力不全(跑不起来/没有 h264_vaapi)就自动退回系统 ffmpeg。
+    """
+    bundled = os.path.join(os.path.dirname(BASE_DIR), "bin", "ffmpeg")
+    if not os.path.exists(bundled):
+        return system
+    if not _ffmpeg_devices(bundled):
+        return system
+    try:
+        r = subprocess.run([bundled, "-hide_banner", "-encoders"],
+                           capture_output=True, text=True, timeout=10)
+        if "h264_vaapi" not in (r.stdout or ""):
+            return system
+    except (OSError, subprocess.SubprocessError):
+        return system
+    return bundled
+
+
+VIDEO_FFMPEG = _pick_video_ffmpeg(FFMPEG)
 
 
 # ---- 真实屏幕几何(缓存 30s) ----
@@ -4519,9 +4546,36 @@ def audio_out_mode():
     return "silent" if v == "silent" else "pc"
 
 
+def _remember_pre_silent_volume():
+    """进"模拟输出"前把电脑音量记下来, 切回来时恢复。
+
+    坑: 以前只把音量钉到 1%, 切回"电脑输出"时没人把它调回去 —— 电脑就一直
+    1% 静音, 用户会以为"音频坏了"。
+    """
+    cur = get_pc_volume()
+    if not cur:
+        return
+    vol = cur.get("vol") or 0
+    if vol > SILENT_VOL:
+        save_config({"preSilentVol": vol})
+
+
+def _restore_pre_silent_volume():
+    cfg = load_config() or {}
+    v = cfg.get("preSilentVol")
+    if not isinstance(v, int) or not (2 <= v <= 150):
+        # 没有记录(旧版本留下的 1%)也要救回来, 否则切回电脑输出还是没声音。
+        cur = get_pc_volume()
+        v = 50 if (cur and (cur.get("vol") or 0) <= SILENT_VOL) else None
+    if v:
+        set_pc_volume(v)
+    save_config({"preSilentVol": None})
+
+
 def set_audio_out_mode(mode):
     """执行并确认声音去向变更；真实状态确认通过前不持久化模式。"""
     if mode == "silent":
+        _remember_pre_silent_volume()
         ok, msg = set_pc_volume(SILENT_VOL)
         if not ok:
             return False, msg
@@ -4535,6 +4589,7 @@ def set_audio_out_mode(mode):
         sink = _default_sink_name()
         if not sink or sink == NULL_SINK:
             return False, "恢复电脑输出失败：默认输出设备未恢复"
+        _restore_pre_silent_volume()
     else:
         return False, "mode 只能是 pc 或 silent"
 
@@ -5791,14 +5846,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     viewer = q.get("viewer", [""])[0][:80]
                     fmt = q.get("fmt", ["fmp4"])[0]
                     preset = q.get("preset", ["mobile60"])[0]
+                    codec = q.get("codec", ["h264"])[0]
                     audit("stream", f"极速视频流连接({fmt}/{preset}) from " + _who(self))
                     if viewer:
                         with _vnc_lock:
                             _vnc_network[viewer] = ws
                     try:
                         STREAM_ENGINE.ws_stream_bridge(
-                            ws, FFMPEG, x_env, screen_size, audit_fn=audit,
-                            fmt=fmt, preset=preset,
+                            ws, VIDEO_FFMPEG, x_env, screen_size, audit_fn=audit,
+                            fmt=fmt, preset=preset, codec=codec,
                         )
                     finally:
                         if viewer:
@@ -5807,7 +5863,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     del _vnc_network[viewer]
         elif path == "/api/stream/info":
             if STREAM_ENGINE:
-                info = STREAM_ENGINE.stream_capabilities(FFMPEG)
+                info = STREAM_ENGINE.stream_capabilities(VIDEO_FFMPEG)
                 if WEBRTC_GW:
                     info["webrtc"] = WEBRTC_GW.webrtc_status()
                     info["webrtcGateway"] = info["webrtc"]["ready"]

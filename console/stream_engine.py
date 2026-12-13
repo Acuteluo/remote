@@ -51,7 +51,7 @@ PRESETS = {
         "kbps": 220,
         "gop_sec": 1,
         "tight": True,
-        "desc": "20fps · 220kbps · 720px · 极低画质保操作",
+        "desc": "20fps · 220kbps · 720×480 · 极低画质保操作",
     },
     "cellular": {
         "label": "省流24",
@@ -61,44 +61,50 @@ PRESETS = {
         "kbps": 750,
         "gop_sec": 1,
         "tight": True,
-        "desc": "24fps · 750kbps · 1152px · 移动数据流畅",
+        "desc": "24fps · 750kbps · 1152×768 · 移动数据流畅",
     },
     "lite60": {
         "label": "省流60", "fps": 60, "scale": 0.75, "max_w": 960,
         "kbps": 1800, "gop_sec": 1, "tight": True,
-        "desc": "60fps · 1.8Mbps · 960px · 移动省流",
+        "desc": "60fps · 1.8Mbps · 960×640 · 移动省流",
     },
     "mobile60": {
         "label": "移动60",
         "fps": 60,
         "scale": 0.75,
-        "max_w": 1280,
+        "max_w": 1600,
         "kbps": 3500,
         "gop_sec": 1,
         "tight": True,
-        "desc": "60fps · 3.5Mbps · 1280px · 移动网络主力",
+        "desc": "60fps · 3.5Mbps · 1600×1066 · 移动网络主力",
     },
     "ultra": {
         "label": "极速60",
         "fps": 60,
         "scale": 0.75,
-        "max_w": 1600,
-        "kbps": 7500,
-        "gop_sec": 4,
-        "desc": "60fps · 7.5Mbps · 1600px · 直连首选",
-    },
-    "native": {
-        "label": "原画30",
-        "fps": 30,
-        "scale": 1.0,
+        "max_w": 1920,
         "kbps": 10000,
         "gop_sec": 4,
-        "desc": "30fps · 10Mbps · 原始分辨率",
+        "desc": "60fps · 10Mbps · 1920×1280 · 直连首选",
+    },
+    "native": {
+        "label": "原画60",
+        "fps": 60,
+        "scale": 1.0,
+        "kbps": 16000,
+        "gop_sec": 4,
+        "desc": "60fps · 16Mbps · 2880×1920 原始分辨率",
     },
 }
 
 _vaapi_probe_lock = threading.Lock()
 _vaapi_probe_cache = None  # None | (bool, str)
+# KMS 零拷贝: 必须用一个被 setcap cap_sys_admin+ep 过的独立副本, 不能给全系统的
+# ffmpeg 提权(摄像头那些输入都是外部数据, 万一解析器出问题就是拿 root 跑)。
+KMS_FFMPEG = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "ffmpeg-kms")
+_kms_probe_lock = threading.Lock()
+_kms_probe_cache = None    # None | (bool, str)
 _stream_sessions_lock = threading.Lock()
 _stream_sessions = []      # 活跃 /ws/stream 的 teardown 列表
 MAX_STREAM_SESSIONS = 1    # 单活跃硬编会话: 刷新/重连立刻回收旧 ffmpeg, 绝不残留抢占核显与带宽
@@ -167,7 +173,8 @@ def probe_vaapi(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
             "-bf", "0", "-f", "h264", "-",
         ]
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=6)
+            r = subprocess.run(cmd, capture_output=True, timeout=6,
+                               stdin=subprocess.DEVNULL)
             if r.returncode == 0 and len(r.stdout) > 0:
                 _vaapi_probe_cache = (True, f"h264_vaapi ({device})")
             else:
@@ -176,6 +183,124 @@ def probe_vaapi(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
         except (OSError, subprocess.SubprocessError) as e:
             _vaapi_probe_cache = (False, str(e))
         return _vaapi_probe_cache
+
+
+def _kms_device():
+    """找 Intel 核显的 cardN 节点: kmsgrab 只认 card 节点, renderD128 不行。"""
+    try:
+        for name in sorted(os.listdir("/dev/dri")):
+            if not name.startswith("card"):
+                continue
+            path = os.path.join("/dev/dri", name)
+            try:
+                with open(f"/sys/class/drm/{name}/device/vendor") as f:
+                    if f.read().strip() != "0x8086":
+                        continue
+            except OSError:
+                continue
+            return path
+    except OSError:
+        pass
+    return ""
+
+
+def probe_kmsgrab():
+    """探测"带 CAP_SYS_ADMIN 的 ffmpeg-kms 是否真能抓 KMS 画面"(带缓存)。
+
+    bin/ffmpeg-kms 是系统 ffmpeg 的副本 + cap_sys_admin+ep(见
+    scripts/enable_kms_capture.sh)。没有它就继续走 x11grab, 什么都不影响。
+    """
+    global _kms_probe_cache
+    with _kms_probe_lock:
+        if _kms_probe_cache is not None:
+            return _kms_probe_cache
+        dev = _kms_device()
+        if not dev:
+            _kms_probe_cache = (False, "no /dev/dri/cardN")
+            return _kms_probe_cache
+        if not os.path.exists(KMS_FFMPEG):
+            _kms_probe_cache = (False, "no bin/ffmpeg-kms")
+            return _kms_probe_cache
+        cmd = [
+            KMS_FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-vaapi_device", "/dev/dri/renderD128",
+            "-f", "kmsgrab", "-device", dev, "-framerate", "30", "-i", "-",
+            "-vf", "hwmap=derive_device=vaapi,scale_vaapi=w=320:h=240:format=nv12",
+            "-frames:v", "2", "-f", "null", "-",
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=8,
+                               stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                _kms_probe_cache = (True, f"kmsgrab ({dev})")
+            else:
+                err = (r.stderr or b"").decode(errors="replace").strip().splitlines()
+                _kms_probe_cache = (False, err[-1] if err else f"rc={r.returncode}")
+        except (OSError, subprocess.SubprocessError) as e:
+            _kms_probe_cache = (False, str(e))
+        return _kms_probe_cache
+
+
+_ffq_cache = {}
+
+
+def _supports_thread_queue(bin_path):
+    """`-thread_queue_size` 在 ffmpeg 7 变成了 muxer 选项, 放到输入前会直接报错。
+
+    这里用一条最小命令实测(按二进制缓存): 支持才加, 不支持就靠 ffmpeg 自己的
+    线程队列 —— 实测 ffmpeg 7 不带这个参数也能跑满 60fps。
+    """
+    if bin_path in _ffq_cache:
+        return _ffq_cache[bin_path]
+    ok = False
+    try:
+        r = subprocess.run(
+            [bin_path, "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-thread_queue_size", "1", "-f", "lavfi",
+             "-i", "color=c=black:s=64x64:r=1", "-frames:v", "1",
+             "-f", "null", "-"],
+            capture_output=True, timeout=6, stdin=subprocess.DEVNULL)
+        ok = r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _ffq_cache[bin_path] = ok
+    return ok
+
+
+_hevc_probe_lock = threading.Lock()
+_hevc_probe_cache = None
+
+
+def probe_hevc(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
+    """HEVC 硬编是否真的能出帧(带缓存)。
+
+    注意: 只看 -encoders 里有没有 hevc_vaapi 不够 —— Ubuntu 22.04 的 ffmpeg 4.4
+    配新版 iHD 驱动时, 编码器会以 "Encode failed: -5" 直接失败。所以这里真编两帧。
+    """
+    global _hevc_probe_cache
+    with _hevc_probe_lock:
+        if _hevc_probe_cache is not None:
+            return _hevc_probe_cache
+        cmd = [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-vaapi_device", device,
+            "-f", "lavfi", "-i", "color=c=black:s=320x240:r=30",
+            "-frames:v", "2",
+            "-vf", "format=nv12,hwupload",
+            "-c:v", "hevc_vaapi", "-profile:v", "main", "-bf", "0",
+            "-f", "hevc", "-",
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=10,
+                               stdin=subprocess.DEVNULL)
+            if r.returncode == 0 and len(r.stdout) > 0:
+                _hevc_probe_cache = (True, "hevc_vaapi")
+            else:
+                err = (r.stderr or b"").decode(errors="replace").strip().splitlines()
+                _hevc_probe_cache = (False, err[-1] if err else f"rc={r.returncode}")
+        except (OSError, subprocess.SubprocessError) as e:
+            _hevc_probe_cache = (False, str(e))
+        return _hevc_probe_cache
 
 
 def _probe_local_webrtc(host="127.0.0.1", port=1984):
@@ -190,9 +315,13 @@ def _probe_local_webrtc(host="127.0.0.1", port=1984):
 def stream_capabilities(ffmpeg_bin="/usr/bin/ffmpeg"):
     """返回服务端视频流能力与预设清单, 供 /api/stream/info 使用。"""
     vaapi_ok, vaapi_msg = probe_vaapi(ffmpeg_bin)
+    kms_ok, kms_msg = probe_kmsgrab()
+    hevc_ok, hevc_msg = probe_hevc(ffmpeg_bin)
     return {
         "ok": True,
         "encoder": "h264_vaapi" if vaapi_ok else "libx264",
+        "kms": {"ok": kms_ok, "detail": kms_msg},
+        "hevc": {"ok": hevc_ok, "detail": hevc_msg},
         "hwaccel": vaapi_ok,
         "encoderDetail": vaapi_msg,
         "formats": ["annexb", "fmp4"],
@@ -207,7 +336,7 @@ def stream_capabilities(ffmpeg_bin="/usr/bin/ffmpeg"):
 def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
                      preset="mobile60", vaapi=True, vaapi_dev="/dev/dri/renderD128",
                      fps_override=None, kbps_override=None, scale_override=None,
-                     lavfi_source=None):
+                     lavfi_source=None, kms=False, kms_bin=None, codec="h264"):
     """构造低延迟 H.264 采集编码命令。
 
     lavfi_source 仅用于离线自测(如 'testsrc2=size=640x360:rate=30'), 正常传 None 走 x11grab。
@@ -238,33 +367,46 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         max_kbps = int(kbps * 1.5)
         buf_kbps = max(600, int(kbps * 0.75))
 
-    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+    bin_path = kms_bin or ffmpeg_bin
+    cmd = [bin_path, "-hide_banner", "-loglevel", "error", "-nostdin",
            "-fflags", "nobuffer", "-flags", "low_delay"]
     if vaapi:
         cmd += ["-vaapi_device", vaapi_dev]
 
+    q = ["-thread_queue_size", "8"] if _supports_thread_queue(bin_path) else []
     if lavfi_source:
         cmd += ["-f", "lavfi", "-i", lavfi_source]
+    elif kms:
+        # 零拷贝: 直接抓 KMS 主平面(扫描输出), 帧以 DMA-BUF 形式进 VAAPI,
+        # 既不用 X11 全屏拷贝, 也不用 hwupload 再传一遍。代价: 硬件光标不在
+        # 主平面里(客户端自己画), 且需要 CAP_SYS_ADMIN。
+        cmd += q + [
+            "-f", "kmsgrab",
+            "-device", _kms_device() or "/dev/dri/card1",
+            "-framerate", str(fps),
+            "-i", "-",
+        ]
     else:
-        cmd += [
-            "-thread_queue_size", "8",
+        cmd += q + [
             "-f", "x11grab",
             "-framerate", str(fps),
-            "-draw_mouse", "1",
+            "-draw_mouse", "0",
             "-video_size", f"{src_w}x{src_h}",
             "-i", display,
         ]
 
     if vaapi:
-        # 直接上传原始帧(如 x11grab 的 bgr0)到显存，由 scale_vaapi 在 GPU 内完成缩放与 nv12 转换，
-        # 避免高分屏上 CPU 单线程 format=nv12 拖慢采集导致 60fps 掉到 29fps。
-        vf = f"hwupload,scale_vaapi=w={out_w}:h={out_h}:format=nv12"
+        # x11grab: 原始帧(bgr0)上传显存后由 scale_vaapi 在 GPU 内缩放+转 nv12。
+        # kmsgrab: 帧本来就在显存(DMA-BUF), hwmap 直接导入, 连上传都省了。
+        vf = (f"hwmap=derive_device=vaapi,scale_vaapi=w={out_w}:h={out_h}:format=nv12"
+              if kms else
+              f"hwupload,scale_vaapi=w={out_w}:h={out_h}:format=nv12")
         cmd += [
             "-vf", vf,
-            "-c:v", "h264_vaapi",
-            "-profile:v", "high",
+            "-c:v", "hevc_vaapi" if codec == "hevc" else "h264_vaapi",
+            "-profile:v", "main" if codec == "hevc" else "high",
             "-rc_mode", "VBR",
-            "-quality", "5",
+            "-quality", "3",
             "-sei", "0",
             "-bf", "0",
             "-g", str(gop),
@@ -296,8 +438,10 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         cmd += ["-threads:v", "1"]
     cmd += ["-flush_packets", "1"]
     if fmt == "annexb":
-        cmd += ["-f", "h264", "-"]
+        cmd += ["-f", "hevc" if codec == "hevc" else "h264", "-"]
     else:
+        if codec == "hevc":
+            cmd += ["-tag:v", "hvc1"]
         cmd += [
             "-f", "mp4",
             "-movflags", "empty_moov+default_base_moof+frag_every_frame",
@@ -324,18 +468,46 @@ def _find_start_code(buf, start=0):
     return i, 3
 
 
-def iter_annexb_units(stream):
-    """把 ffmpeg 输出的 Annex-B H.264 字节流切成完整 Access Unit: (frame_type, payload_bytes)。
+def iter_annexb_units(stream, codec="h264"):
+    """把 ffmpeg 输出的 Annex-B 流切成完整 Access Unit: (frame_type, payload_bytes)。
 
-    - 每个 Access Unit 包含该帧所需的全部 NALU (关键帧会自动把前导 SPS/PPS/SEI
+    - 每个 Access Unit 包含该帧所需的全部 NALU (关键帧会自动把前导参数集/SEI
       和 IDR 打包在一起, 方便浏览器 VideoDecoder 直接解码)。
-    - 在下一个帧的起始 NALU 到来时立刻产出当前帧; 同时使用 read1 保证零多余缓冲。
+    - H.264: NAL 类型 = b & 0x1F, 关键帧 5, 参数集 7/8
+    - HEVC : NAL 类型 = (b >> 1) & 0x3F, 关键帧 16..23(IRAP), 参数集 32/33/34
+    - 在下一个帧的起始 NALU 到来时立刻产出当前帧; read1 保证零多余缓冲。
     """
+    hevc = codec == "hevc"
+    if hevc:
+        def is_vcl(t):
+            return t < 32
+        prefix = (32, 33, 34, 35, 39)      # VPS/SPS/PPS/AUD/SEI
+        param = (32, 33, 34)
+        first_param = 32
+
+        def is_key(t):
+            return 16 <= t <= 23           # BLA_W_LP .. CRA
+    else:
+        def is_vcl(t):
+            return t in (1, 5)
+        prefix = (6, 7, 8, 9)
+        param = (7, 8)
+        first_param = 7
+
+        def is_key(t):
+            return t == 5
+
     buf = bytearray()
     cur_au = bytearray()
     cur_has_vcl = False
     cur_is_key = False
     last_sps_pps = bytearray()
+
+    def _nal_type(nalu, sc):
+        if len(nalu) <= sc:
+            return 0
+        b = nalu[sc]
+        return (b >> 1) & 0x3F if hevc else (b & 0x1F)
 
     def _emit():
         nonlocal cur_au, cur_has_vcl, cur_is_key
@@ -354,7 +526,6 @@ def iter_annexb_units(stream):
             break
         buf.extend(chunk)
 
-        # 提取 buf 中所有完整 NALU (至少找到两个起始码才能确认前一个 NALU 完整)
         pos, sc_len = _find_start_code(buf, 0)
         if pos == -1:
             if len(buf) > 4:
@@ -369,27 +540,26 @@ def iter_annexb_units(stream):
             if nxt == -1:
                 break
             nalu = bytes(buf[pos:nxt])
-            nal_type = nalu[sc_len] & 0x1F if len(nalu) > sc_len else 0
+            nal_type = _nal_type(nalu, sc_len)
 
-            # 遇到 SPS(7)/PPS(8)/AUD(9)/SEI(6) 且当前 AU 已有 VCL 切片 -> 新帧边界
-            # 或遇到新 VCL 切片(1/5) 且当前 AU 已有 VCL 切片 -> 新帧边界
-            if cur_has_vcl and nal_type in (1, 5, 6, 7, 8, 9):
+            # 当前 AU 已有 VCL 切片, 又来了新的 VCL 或参数集/AUD/SEI -> 新帧边界
+            if cur_has_vcl and (is_vcl(nal_type) or nal_type in prefix):
                 out = _emit()
                 if out is not None:
                     yield out
 
-            if nal_type in (7, 8):
-                if nal_type == 7:
+            if nal_type in param:
+                if nal_type == first_param:
                     last_sps_pps = bytearray(nalu)
                 else:
                     last_sps_pps.extend(nalu)
-            if nal_type == 5:
-                # 确保每个 IDR 帧前都有 SPS+PPS(WebCodecs 切流/恢复必备)
-                if b"\x00\x00\x01" not in cur_au and last_sps_pps:
+            if is_key(nal_type):
+                # 确保每个关键帧前都有参数集(WebCodecs 切流/恢复必备)
+                if not cur_au and last_sps_pps:
                     cur_au.extend(last_sps_pps)
                 cur_is_key = True
                 cur_has_vcl = True
-            elif nal_type == 1:
+            elif is_vcl(nal_type):
                 cur_has_vcl = True
 
             cur_au.extend(nalu)
@@ -598,6 +768,16 @@ class X11Injector:
             x11.XKeysymToKeycode.restype = ctypes.c_ubyte
             x11.XFlush.argtypes = [ctypes.c_void_p]
             x11.XFree.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XQueryPointer.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint),
+            ]
+            x11.XQueryPointer.restype = ctypes.c_int
 
             xfixes_path = ctypes.util.find_library("Xfixes")
             xfixes = None
@@ -657,6 +837,35 @@ class X11Injector:
             self._xtst.XTestFakeMotionEvent(self._dpy, -1, x, y, 0)
             self._x11.XFlush(self._dpy)
             return True
+
+    def pointer(self):
+        """真实指针的归一化位置 (fx, fy); 拿不到返回 None。
+
+        客户端自己画光标后, 位置必须跟电脑上真正的指针一致 —— 别人动一下鼠标、
+        或者归一化坐标有半像素偏差, 都能靠这条 10Hz 的回报纠正回来。
+        """
+        with self._lock:
+            if not self._ensure():
+                return None
+            try:
+                root = ctypes.c_ulong()
+                child = ctypes.c_ulong()
+                rx, ry = ctypes.c_int(), ctypes.c_int()
+                wx, wy = ctypes.c_int(), ctypes.c_int()
+                mask = ctypes.c_uint()
+                ok = self._x11.XQueryPointer(
+                    self._dpy, self._x11.XDefaultRootWindow(self._dpy),
+                    ctypes.byref(root), ctypes.byref(child),
+                    ctypes.byref(rx), ctypes.byref(ry),
+                    ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(mask))
+                if not ok:
+                    return None
+                w = max(2, self._screen_w)
+                h = max(2, self._screen_h)
+                return (min(1.0, max(0.0, rx.value / (w - 1))),
+                        min(1.0, max(0.0, ry.value / (h - 1))))
+            except Exception:
+                return None
 
     def button(self, btn, down, fx=None, fy=None):
         with self._lock:
@@ -737,7 +946,7 @@ def _eco_congested(state, now):
 
 
 def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
-                     fmt="fmp4", preset="mobile60"):
+                     fmt="fmp4", preset="mobile60", codec="h264"):
     """单个 /ws/stream 连接的完整生命周期:
       - 服务端 -> 客户端: 硬件编码 H.264 二进制帧 ([type:1B][ts_ms:8B][payload]) + JSON 元数据
       - 客户端 -> 服务端: JSON 键鼠输入(直通 XTest)与动态清晰度切换
@@ -756,6 +965,10 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         return
 
     vaapi_ok, vaapi_detail = probe_vaapi(ffmpeg_bin)
+    kms_ok, _ = probe_kmsgrab()
+    use_kms = bool(kms_ok and vaapi_ok)
+    hevc_ok, _ = probe_hevc(ffmpeg_bin)
+    use_hevc = bool(codec == "hevc" and hevc_ok and vaapi_ok)
     injector = X11Injector(display)
     stop = threading.Event()
     restart_ev = threading.Event()
@@ -876,7 +1089,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 state["drop_win"] += 1
 
     def _capture_loop():
-        nonlocal src_w, src_h, drop_until_key
+        nonlocal src_w, src_h, drop_until_key, use_kms
         fast_fails = 0
         while not stop.is_set():
             restart_ev.clear()
@@ -889,6 +1102,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
             cmd, out_w, out_h, fps = build_ffmpeg_cmd(
                 ffmpeg_bin, display, src_w, src_h,
                 fmt=fmt, preset=pr, vaapi=vaapi_ok,
+                kms=use_kms, kms_bin=KMS_FFMPEG,
+                codec="hevc" if use_hevc else "h264",
             )
             try:
                 # stderr 必须丢弃(DEVNULL): 以前用 PIPE 但从未读取, 日志一满 64KB 管道就会把 ffmpeg 卡死
@@ -928,7 +1143,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
 
             if audit_fn:
                 audit_fn("stream", f"启动 {fmt} {pr} {out_w}x{out_h}@{fps}fps "
-                                   f"({'h264_vaapi' if vaapi_ok else 'libx264'})")
+                                   f"({'hevc_vaapi' if use_hevc else 'h264_vaapi' if vaapi_ok else 'libx264'}, "
+                                   f"{'kmsgrab' if use_kms else 'x11grab'})")
             try:
                 ws.send_text(json.dumps({
                     "t": "meta",
@@ -941,15 +1157,26 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     "srcW": src_w,
                     "srcH": src_h,
                     "fps": fps,
-                    "encoder": "h264_vaapi" if vaapi_ok else "libx264",
-                    "codec": "avc1.64002A",
+                    "encoder": ("hevc_vaapi" if use_hevc
+                                else "h264_vaapi" if vaapi_ok else "libx264"),
+                    # 分辨率超过 1080p60 还报 Level 4.2 的话, 有的浏览器会拒绝这个解码配置。
+                    "codec": (("hvc1.1.6.L153.90" if out_w * out_h * fps > 1920 * 1080 * 60
+                               else "hvc1.1.6.L123.90") if use_hevc else
+                              "avc1.640033" if out_w * out_h * fps > 1920 * 1080 * 60
+                              else "avc1.64002A" if out_w * out_h * fps > 1920 * 1080 * 30
+                              else "avc1.640028"),
+                    "source": "kms" if use_kms else "x11",
                 }))
             except OSError:
                 stop.set()
                 _kill_proc()
                 return
 
-            parser = iter_annexb_units if fmt == "annexb" else iter_fmp4_chunks
+            if fmt == "annexb":
+                parser = ((lambda f: iter_annexb_units(f, "hevc")) if use_hevc
+                          else iter_annexb_units)
+            else:
+                parser = iter_fmp4_chunks
             try:
                 for ftype, payload in parser(proc.stdout):
                     if stop.is_set() or restart_ev.is_set():
@@ -973,6 +1200,12 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                         pass
                     stop.set()
                     break
+                if use_kms and fast_fails >= 2:
+                    # KMS 这条路挂了(权限被收走/分辨率切换/MST 之类), 悄悄退回 x11grab,
+                    # 不让用户看到一个连不上的桌面。
+                    use_kms = False
+                    if audit_fn:
+                        audit_fn("stream", "kmsgrab 采集失败, 回退 x11grab")
                 time.sleep(0.6)
                 nw, nh = screen_size_fn()
                 if nw > 0 and nh > 0:
@@ -1103,7 +1336,32 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 return
             ws.ping()
 
+    def _pointer_loop():
+        # 60Hz 采样真实指针, 给客户端画光标用(光标不再烤进画面)。
+        # 每条消息 ~40 字节 = 24kbps, 相对 1.5Mbps 的码率可以忽略;
+        # 这样客户端的光标和"以前烤在画面里"一样连续, 不是几秒一跳。
+        interval = 1.0 / 60.0
+        nxt = time.monotonic()
+        last = None
+        while not stop.is_set():
+            p = injector.pointer()
+            if p and p != last:            # 指针没动就不发: 静止时 0 条/秒
+                last = p
+                try:
+                    ws.send_text(json.dumps({"t": "ptr", "s": int(time.time() * 1000),
+                                             "x": round(p[0], 4), "y": round(p[1], 4)}))
+                except OSError:
+                    return
+            nxt += interval
+            delay = nxt - time.monotonic()
+            if delay > 0:
+                if stop.wait(delay):
+                    return
+            else:
+                nxt = time.monotonic()
+
     threads = [
+        threading.Thread(target=_pointer_loop, name="stream-ptr", daemon=True),
         threading.Thread(target=_capture_loop, name="stream-cap", daemon=True),
         threading.Thread(target=_send_loop, name="stream-tx", daemon=True),
         threading.Thread(target=_recv_loop, name="stream-rx", daemon=True),

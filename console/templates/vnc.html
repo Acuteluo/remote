@@ -150,6 +150,19 @@
     box-shadow: 0 0 6px rgba(0,0,0,.6); will-change: transform; }
   #pad-cursor::after { content: ''; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px;
     margin: -2px 0 0 -2px; border-radius: 50%; background: var(--acc); }
+  /* 极速流的光标由客户端画: 服务端 -draw_mouse 0, 省掉每帧一次 XFixes 合成,
+     光标也不会跟着画面缩放糊掉。箭头尖端就是热点, 所以不加负 margin。 */
+  #stream-cursor { position: fixed; left: 0; top: 0; z-index: 66;
+    width: var(--cw, 19px); height: var(--ch, 27px);
+    pointer-events: none; display: none; will-change: transform;
+    filter: drop-shadow(0 0 1.5px rgba(0,0,0,.85)); }
+  #stream-cursor svg { display: block; width: 100%; height: 100%; }
+  #stream-cursor .ibeam { display: none; }
+  #stream-cursor.text { width: calc(var(--cw, 19px) * .88); height: calc(var(--ch, 27px) * .92); }
+  #stream-cursor.text .arrow { display: none; }
+  #stream-cursor.text .ibeam { display: block; }
+  /* 全屏时 #screen-wrap 是 z-index:9999, 光标必须压在它上面才看得见 */
+  body.vnc-fs #stream-cursor { z-index: 10001; }
   .setrow { display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 7px 0; font-size: 13px; border-bottom: 1px solid #1b2531; }
   .setrow:last-of-type { border-bottom: 0; }
@@ -298,6 +311,17 @@
     <button id="vnc-reconnect" style="display:none">重新连接</button>
   </div>
   <div id="pad-cursor" style="display:none"></div>
+  <div id="stream-cursor" aria-hidden="true">
+    <svg class="arrow" viewBox="0 0 19 27" xmlns="http://www.w3.org/2000/svg">
+      <path d="M2 1.5 L2 22.2 L7.1 17.5 L10.3 25.4 L13.9 23.8 L10.7 16.1 L17.2 15.9 Z"
+            fill="#fff" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/>
+    </svg>
+    <svg class="ibeam" viewBox="0 0 16 24" xmlns="http://www.w3.org/2000/svg">
+      <!-- 实心 I 形: 上下横杠 + 加粗竖干, 外描一圈黑边, 和真实系统的文本光标一样有对比度 -->
+      <path d="M4.4 1 H11.6 V3.5 H9.4 V20.5 H11.6 V23 H4.4 V20.5 H6.6 V3.5 H4.4 Z"
+            fill="#fff" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/>
+    </svg>
+  </div>
 
   <!-- 全屏(横屏)模式专用:
        #vnc-fs-tap 是一层透明层, **盖在画布上面** —— 全屏时所有触摸都落在它身上,
@@ -334,17 +358,22 @@
        background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;z-index:70">
     <div class="setrow" style="display:block"><span>画质档位（名称-码率-画面宽度）</span>
       <div class="seg sp" id="set-stream-preset">
-        <button data-sp="native" title="30fps · 10Mbps · 原始分辨率 2304×1536">原画30-10Mbps-2304</button>
-        <button data-sp="ultra" title="60fps · 7.5Mbps · 输出宽度 1600px">极速60-7.5Mbps-1600</button>
-        <button data-sp="mobile60" title="60fps · 3.5Mbps · 输出宽度 1280px">移动60-3.5Mbps-1280</button>
-        <button data-sp="lite60" title="60fps · 1.8Mbps · 输出宽度 960px">省流60-1.8Mbps-960</button>
-        <button data-sp="cellular" title="24fps · 750kbps · 输出宽度 1152px">省流24-750kbps-1152</button>
-        <button data-sp="eco" title="20fps · 220kbps · 输出宽度 720px">极弱20-220kbps-720</button>
+        <button data-sp="native" title="60fps · 16Mbps · 2880×1920（原始分辨率）">原画60 · 2880×1920 · 16M</button>
+        <button data-sp="ultra" title="60fps · 10Mbps · 1920×1280（宽上限 1920）">极速60 · 1920×1280 · 10M</button>
+        <button data-sp="mobile60" title="60fps · 3.5Mbps · 1600×1066（宽上限 1600）">移动60 · 1600×1066 · 3.5M</button>
+        <button data-sp="lite60" title="60fps · 1.8Mbps · 960×640（宽上限 960）">省流60 · 960×640 · 1.8M</button>
+        <button data-sp="cellular" title="24fps · 750kbps · 1152×768（宽上限 1152）">省流24 · 1152×768 · 750k</button>
+        <button data-sp="eco" title="20fps · 220kbps · 720×480（宽上限 720）">极弱20 · 720×480 · 220k</button>
+      </div>
+    </div>
+    <div class="setrow"><span>光标大小</span>
+      <div class="seg" id="set-cursor-size">
+        <button data-cs="0">迷你</button><button data-cs="1">小</button><button data-cs="2">中</button><button data-cs="3">大</button><button data-cs="4">超大</button>
       </div>
     </div>
     <div class="setnote" id="stream-rates"></div>
-    <p class="setnote">默认按链路自动选档：直连=极速60，中继=移动60，DERP=省流24；手动点选后按你的选择，重连不跳档。收、解、绘分别为接收、解码和绘制帧率。</p>
-    <p class="setnote" id="stream-info-note">极速流使用本机核显 VAAPI 硬件编码 H.264，画质更锐利、帧率可达 30~60fps，出图超时后临时用极弱网重试，支持全屏直接触控交互。</p>
+    <p class="setnote">档位里的 60/30/20 是目标帧率；“1920×1280”是实际输出分辨率（宽×高，高度按屏幕比例，分辨率习惯上的 p 指高度）。默认按链路自动选档：直连/本机=原画60，中继=移动60，DERP=省流24；手动点选后按你的选择，重连不跳档。</p>
+    <p class="setnote" id="stream-info-note">极速流走核显硬件编码（H.264，支持 HEVC），KMS 零拷贝采集；出图超时后临时用极弱网重试，支持全屏直接触控交互。</p>
     <div class="setrow"><span>声音去向</span>
       <div class="seg ao">
         <button data-ao="pc">电脑输出</button><button data-ao="silent">模拟输出</button>

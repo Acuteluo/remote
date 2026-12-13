@@ -10,6 +10,7 @@ const FRAME_KEY = 2;
 const FRAME_DELTA = 3;
 
 const MSE_MIME_CANDIDATES = [
+  'video/mp4; codecs="avc1.640033"',
   'video/mp4; codecs="avc1.64002A"',
   'video/mp4; codecs="avc1.640028"',
   'video/mp4; codecs="avc1.64001F"',
@@ -99,7 +100,7 @@ export class StreamClient {
     return !!detectStreamMode();
   }
 
-  connect(viewerId, preset = 'hd', customUrl = null) {
+  connect(viewerId, preset = 'hd', customUrl = null, codec = '') {
     this.disconnect();
     this.cap = detectStreamMode();
     if (!this.cap) {
@@ -127,7 +128,8 @@ export class StreamClient {
       url = `${proto}://${location.host}/ws/stream`
         + `?viewer=${encodeURIComponent(viewerId || '')}`
         + `&fmt=${encodeURIComponent(this.cap.fmt)}`
-        + `&preset=${encodeURIComponent(preset || 'hd')}`;
+        + `&preset=${encodeURIComponent(preset || 'hd')}`
+        + (codec ? `&codec=${encodeURIComponent(codec)}` : '');
     }
 
     const ws = new WebSocket(url);
@@ -226,6 +228,10 @@ export class StreamClient {
     }
     if (msg.t === 'cur') {
       this.opts.onCursor?.(!!msg.text);
+      return;
+    }
+    if (msg.t === 'ptr') {
+      this.opts.onPointer?.(Number(msg.x) || 0, Number(msg.y) || 0);
       return;
     }
     if (msg.t === 'meta') {
@@ -743,6 +749,11 @@ export class LowLatencyAudioPlayer {
     this.nextPlayTime = 0;
     this.readyFired = false;
     this.stopped = false;
+    this.lastAt = 0;          // 最近一次收到 PCM 的时刻(看门狗用)
+  }
+
+  sinceLastPcm() {
+    return this.lastAt ? Date.now() - this.lastAt : 99999;
   }
 
   static supported() {
@@ -852,6 +863,7 @@ export class LowLatencyAudioPlayer {
   }
 
   _schedulePcm(ab) {
+    this.lastAt = Date.now();
     const ctx = this.ctx;
     if (!ctx || ctx.state === 'closed') return;
     if (ctx.state === 'suspended') {

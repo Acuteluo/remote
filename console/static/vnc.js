@@ -59,6 +59,7 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    presetManual: false,  // 用户是否手动选过档位(选过就不再自动改)
                    fsTouch: true,     // 全屏直接触控交互模式(默认开: 进全屏即可直接点击/拖拽/缩放)
                    fsTouchVer: 0,
+                   cursorSize: 2,     // 客户端光标大小: 0迷你/1小/2中/3大/4超大
                    smartKb: true };   // 点同一位置二次轻点自动唤出/收回软键盘(默认开)
 const S = Object.assign({}, DEFAULTS,
   JSON.parse(localStorage.getItem('meow_vnc') || '{}'));
@@ -93,18 +94,53 @@ function lowerStreamPreset() {
   return '极弱20';
 }
 
+// ---- 什么时候才允许自动降档 ----
+// 教训: 刚进页面那几秒, 帧龄的时钟对齐还没稳、解码器也没预热, 拿它当"网络卡"
+// 会把人从极速60 直接打到极弱20; 而极弱20 的恢复门槛在 4G 上几乎过不了, 结果
+// 就是"一进去就极弱网, 半天回不来"。被别的页面顶掉、服务端还没起流(首帧超时)
+// 也都不是链路问题 —— 降档只会更糟。
+const DOWNGRADE_GRACE_MS = 8000;        // 起播/重连后这段时间内的帧龄不可信
+const DOWNGRADE_MIN_UPTIME_MS = 15000;  // 断开降档: 至少先稳定出图这么久
+const AGE_PLAUSIBLE_MAX_MS = 10000;     // 比这还大基本是对钟误差, 不是真延迟
+const RECOVER_RTT_MS = 350;             // 4G 上 HTTP 往返本来就有 100~300ms
+const RECOVER_NET_AGE_MS = 350;
+function shouldDowngradeOnStall(age, uptimeMs) {
+  if (!(uptimeMs >= DOWNGRADE_GRACE_MS)) return false;
+  if (age == null || !isFinite(age)) return false;
+  if (age <= 1500) return false;                  // 没到"明显积压"
+  if (age > AGE_PLAUSIBLE_MAX_MS) return false;   // 时钟没对齐, 别拿它当拥塞
+  return true;
+}
+function shouldDowngradeOnDisconnect(reason, wasConnected, uptimeMs) {
+  // 只有"跑了一阵子之后真的停住"才降档; 首帧/握手超时、被顶掉、正常关闭都不降。
+  return !!wasConnected && reason === '画面停滞' &&
+         (uptimeMs || 0) >= DOWNGRADE_MIN_UPTIME_MS;
+}
+function shouldRecoverPreset(rttMs, netAgeMs, freshMs) {
+  if (!(rttMs < RECOVER_RTT_MS)) return false;
+  if (netAgeMs == null || !(netAgeMs < RECOVER_NET_AGE_MS)) return false;
+  return (freshMs || 0) < 2000;
+}
+function presetNetAge(ageMs, bufMs) {
+  // 帧龄 = 网络传输 + 本地播放缓冲。判断恢复只看网络那一段。
+  if (ageMs == null || !isFinite(ageMs)) return null;
+  return Math.max(0, ageMs - (bufMs || 0));
+}
+
 // ---- 链路类型: 直连 / peer relay / DERP ----
 // 由服务端读 tailscale status 判定, 决定默认档位与播放缓冲。
 let linkBufferMs = 60;
-const PATH_PRESET = { direct: 'ultra', 'peer-relay': 'mobile60', derp: 'cellular', local: 'ultra' };
+const PATH_PRESET = { direct: 'native', 'peer-relay': 'mobile60', derp: 'cellular', local: 'native' };
 const PATH_BUFFER = { direct: 60, 'peer-relay': 160, derp: 220, local: 60 };
 function fetchLinkPath() {
   return fetchAbort('/api/path', 6000).then((r) => r.json()).then((j) => {
     window.showLinkState?.(j?.path);
     const p = (j && j.path) || 'local';
     linkBufferMs = PATH_BUFFER[p] || 80;
-    if (!S.presetManual) {
-      S.streamPreset = PATH_PRESET[p] || 'mobile60';
+    // 判定不出来(服务端刚起来/读不到 tailscale)时保留原档位: 以前会兜底成
+    // 移动60 并写进本地存储, 下次进来就一直是低档。
+    if (!S.presetManual && PATH_PRESET[p]) {
+      S.streamPreset = PATH_PRESET[p];
       saveS();
     }
     return p;
@@ -116,8 +152,19 @@ function fetchLinkPath() {
 }
 let recoverySamples = 0;
 let delayedSamples = 0;
+let lastResyncAt = 0;      // 帧龄异常时重对时钟的节流时间戳
 let streamMode = false;
 let webrtcReady = false;
+// H.265: 只有 WebCodecs 能硬解才用(明文 HTTP 的 MSE 不走 HEVC, 避免兼容坑)
+let hevcSupported = false, hevcFailed = false;
+(function probeHevc() {
+  if (typeof window.VideoDecoder !== 'function' || !VideoDecoder.isConfigSupported) return;
+  try {
+    VideoDecoder.isConfigSupported({
+      codec: 'hvc1.1.6.L123.90', hardwareAcceleration: 'prefer-hardware',
+    }).then((r) => { hevcSupported = !!(r && r.supported); }).catch(() => {});
+  } catch (e) { /* 老浏览器没有这个 API */ }
+})();
 let streamMeta = null;
 let streamCapLabel = '';
 let streamLastBtnMask = 0;
@@ -368,6 +415,9 @@ function connectStream() {
   // 仅当用户显式切到 webrtc 模式且网关就绪时走 go2rtc WebRTC;
   // 默认 stream 模式直连本机 /ws/stream (无 RTSP 中转、无冷启动等待、延迟最低)。
   const useWebrtc = (S.engine === 'webrtc') && webrtcReady && WebRTCClient.supported();
+  const capMode = StreamClient.supported() ? detectStreamMode() : null;
+  const wantHevc = !useWebrtc && !hevcFailed && hevcSupported &&
+                   !!(capMode && capMode.mode === 'webcodecs');
   const ClientCtor = useWebrtc ? WebRTCClient : StreamClient;
   const cli = new ClientCtor($('screen'), {
     watchDisplay: !useWebrtc,
@@ -376,6 +426,10 @@ function connectStream() {
       if (streamCli !== cli) return;
       const firstConnect = !connected;
       streamMeta = meta;
+      if (wantHevc && meta && meta.encoder && meta.encoder !== 'hevc_vaapi') {
+        // 服务端没切成 HEVC(没探测到硬编/参数不对) —— 按 H.264 继续, 不用重连。
+        hevcFailed = true;
+      }
       streamCapLabel = (cap && cap.label ? cap.label : '')
         + (!useWebrtc && meta && meta.encoder === 'h264_vaapi' ? ' · VAAPI' : '');
       if (window.LoadTip) LoadTip.step('建立连接');
@@ -390,7 +444,10 @@ function connectStream() {
         if ($('vnc-input-alert').dataset.kind === 'network') clearInputAlert();
         invalidateRect();
         virtInitFromServer().then((ok) => { if (!ok && !virt.ok) virtInit(); });
-        $('pad-cursor').style.display = 'block';
+        $('pad-cursor').style.display = 'none';
+        applyCursorSize();               // 拿到画面宽度后按显示比例定光标大小
+        if (virt.ok) placeCursor();      // 光标改由客户端画(箭头/工字), 见 #stream-cursor
+        startCursorSync();
         startPing();
       }
       syncEngineUI();
@@ -399,6 +456,14 @@ function connectStream() {
     onCursor(isText) {
       if (streamCli !== cli) return;
       remoteTextCursor = !!isText;
+      streamCursor?.classList.toggle('text', remoteTextCursor);
+    },
+    onPointer(fx, fy) {
+      if (streamCli !== cli) return;
+      // 60Hz 的真实指针采样: 记下来, 由 placeCursor 决定用哪个源。
+      remotePtr = { x: Math.max(0, Math.min(1, fx)), y: Math.max(0, Math.min(1, fy)) };
+      // 自己刚动过就先跟手指走(否则回声会把箭头往回拽), 400ms 后再交回真实指针。
+      if (Date.now() - lastVirtInputAt >= 400) placeCursor();
     },
     onFrame(tsMs, bytes, bufMs = 0) {
       if (streamCli !== cli) return;
@@ -411,6 +476,13 @@ function connectStream() {
     },
     onError(msg) {
       if (streamCli !== cli) return;
+      if (wantHevc) {
+        // HEVC 解码这条路走不通: 记住, 本页后面都用 H.264 重连。
+        hevcFailed = true;
+        showPadToast('H.265 解码不可用，已切回 H.264');
+        connect();
+        return;
+      }
       if (useWebrtc) {
         // WebRTC UDP 建连失败时自动回退到本机 H.264 WS 极速流, 不中断体验
         S.engine = 'stream';
@@ -424,12 +496,14 @@ function connectStream() {
     },
     onDisconnect(detail) {
       if (streamCli !== cli) return;
+      const uptimeMs = connectedAt ? Date.now() - connectedAt : 0;
       connected = false;
       resetDragLock(false);
       releaseHold();
       clearTimeout(discoTimer);
       if (detail?.reason && !useWebrtc) {
-        showPadToast(detail.reason + (detail.wasConnected ? '，正在用' + lowerStreamPreset() + '重试' : '，正在重连'));
+        const downgrade = shouldDowngradeOnDisconnect(detail.reason, detail.wasConnected, uptimeMs);
+        showPadToast(detail.reason + (downgrade ? '，正在用' + lowerStreamPreset() + '重试' : '，正在重连'));
       }
       const why = detail?.reason || (detail && detail.clean === false ? '异常断开' : '连接关闭');
       setStatus(`重连中…(${why})`);
@@ -442,6 +516,8 @@ function connectStream() {
         setStatus('未连接');
       }, 5000);
       $('pad-cursor').style.display = 'none';
+      if (streamCursor) streamCursor.style.display = 'none';
+      stopCursorSync();
       stopPing();
       renderPing(null);
       if (wantConnected && !document.hidden) scheduleReconnect();
@@ -476,7 +552,17 @@ function connectStream() {
     // 新连接绕开旧 TCP 积压，保留用户保存的档位。
     recoverySamples = delayedSamples = 0;
     activeStreamPreset = retryPreset || S.streamPreset || 'ultra';
-    cli.connect(viewerId, activeStreamPreset);
+    cli.connect(viewerId, activeStreamPreset, null, wantHevc ? 'hevc' : '');
+    if (wantHevc) {
+      // 4 秒还没出图就当 HEVC 这条不行, 退回 H.264(首次出帧本来 <1s)。
+      setTimeout(() => {
+        if (streamCli === cli && !connected && !cli.closed && !hevcFailed) {
+          hevcFailed = true;
+          showPadToast('H.265 起流超时，已切回 H.264');
+          connect();
+        }
+      }, 4000);
+    }
   }
   syncEngineUI();
 }
@@ -528,6 +614,12 @@ window.addEventListener('offline', () => {
   clearTimeout(reconnectTimer);
   setStatus('网络已断开，等待恢复…');
 });
+document.addEventListener('visibilitychange', () => {
+  // iOS/Android 切后台会把 AudioContext 挂起, 回来时得主动 resume。
+  if (!document.hidden && lowAudio && lowAudio.ctx && lowAudio.ctx.state === 'suspended') {
+    lowAudio.ctx.resume().catch(() => {});
+  }
+});
 window.addEventListener('online', () => {
   if (!wantConnected || document.hidden) return;
   fetchLinkPath();
@@ -569,7 +661,7 @@ function renderFsInfo() {
   if (!el) return;
   const video = [];
   if (streamMode) {
-    const pNames = { eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画30' };
+    const pNames = { eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画60' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
     video.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
@@ -690,7 +782,15 @@ setInterval(() => {
     streamCli.sendAge(curFrameAge);
     // TCP 仍在交付旧帧时，停帧检测不会触发。连续收到过旧画面才重连清除积压。
     if (streamCli.opts?.watchDisplay && activeStreamPreset !== 'eco' && !document.hidden) {
-      delayedSamples = fps > 0 && curFrameAge > 1500 ? delayedSamples + 1 : 0;
+      const uptimeMs = connectedAt ? now - connectedAt : 0;
+      const stalled = fps > 0 && shouldDowngradeOnStall(curFrameAge, uptimeMs);
+      delayedSamples = stalled ? delayedSamples + 1 : 0;
+      // 帧龄大得不像话(>10s)基本是对钟误差, 先重对一次, 别当成拥塞去降档。
+      if (!stalled && curFrameAge != null && curFrameAge > AGE_PLAUSIBLE_MAX_MS &&
+          now - lastResyncAt > 10000) {
+        lastResyncAt = now;
+        syncClock();
+      }
       if (delayedSamples >= 3) {
         showPadToast('画面积压，正在用' + lowerStreamPreset() + '重连');
         connect();
@@ -1250,10 +1350,18 @@ const WHEEL_UP = 0x8, WHEEL_DOWN = 0x10, WHEEL_LEFT = 0x20, WHEEL_RIGHT = 0x40;
 
 let mask = 0;                    // 当前按住的按钮(不含滚轮瞬时位)
 let lastFbPointer = null;        // 远端坐标，不受全屏/缩放/旋转后的 CSS 布局影响
+let lastVirtInputAt = 0;         // 上一次本机操作指针的时刻(避免服务端回声把箭头拽回去)
+let remotePtr = null;            // 服务端 60Hz 采样的真实指针(归一化)
+// 客户端光标尺寸(宽, 高) px: 小/中/大/超大
+// 5 档光标: 迷你/小/中/大/超大。单位是**原图像素** —— 光标本来就是画面的一部分,
+// 屏幕上多大完全由"画面显示宽度 ÷ 原图宽度"决定: 捏合放大画面时它跟着一起变大,
+// 和以前烤进画面里的光标一模一样, 只是换成客户端画。
+const CURSOR_SIZES = [[16, 22], [24, 32], [32, 43], [44, 59], [60, 80]];
 
 const padPanel = $('pad-panel');
 const padArea = $('pad-area');
 const padCursor = $('pad-cursor');
+const streamCursor = $('stream-cursor');   // 极速流: 光标由客户端画(服务端 -draw_mouse 0)
 
 function canvasEl() { return document.querySelector('#screen canvas'); }
 
@@ -1285,7 +1393,7 @@ function scheduleScreenFit() {
       screen.style.transform = transform;
     }
     zClamp(); zApply();
-    invalidateRect(); virtClamp(); placeCursor(); edgeUpdate();
+    invalidateRect(); virtRescale(); applyCursorSize(); virtClamp(); placeCursor(); edgeUpdate();
   });
 }
 
@@ -1360,6 +1468,7 @@ function virtToNorm() {
 function sendPointer(m) {
   if (!ready()) return;
   if (streamMode && streamCli) {
+    lastVirtInputAt = Date.now();
     const n = virtToNorm();
     if (!n) return;
     lastFbPointer = n;
@@ -1498,7 +1607,8 @@ async function virtInitFromServer() {
     const m = j && j.mouse;
     const d = rfb && rfb._display;
     const r = canvasRect();
-    if (!m || m.fx == null || !d || !d.width || !r) return false;
+    if (!m || m.fx == null || !r) return false;
+    if (!streamMode && (!d || !d.width)) return false;
     virt.x = r.left + m.fx * r.width;
     virt.y = r.top + m.fy * r.height;
     virt.ok = true;
@@ -1523,6 +1633,7 @@ function virtInit() {
 function syncVirtFromEvent(e) {
   virt.ok = true;
   virt.x = e.clientX; virt.y = e.clientY;
+  lastVirtInputAt = Date.now();
   virtClamp(); placeCursor();
 }
 ['pointerdown', 'pointermove'].forEach((t) => {
@@ -1574,9 +1685,80 @@ function placeCursor() {
   if (!virt.ok) return;
   const r = canvasRect();
   if (!r) return;
-  const cx = Math.min(r.right, Math.max(r.left, virt.x));
-  const cy = Math.min(r.bottom, Math.max(r.top, virt.y));
+  let cx = Math.min(r.right, Math.max(r.left, virt.x));
+  let cy = Math.min(r.bottom, Math.max(r.top, virt.y));
+  // 极速流: 只要不是正在操作, 就用服务端 60Hz 采样的**真实**指针位置 ——
+  // 电脑上另有鼠标/输入映射有偏差时, 这里会自己纠回来。
+  const useRemote = streamMode && remotePtr && Date.now() - lastVirtInputAt >= 400;
+  if (useRemote && r.width && r.height) {
+    cx = r.left + remotePtr.x * r.width;
+    cy = r.top + remotePtr.y * r.height;
+  }
+  // 记住归一化位置: 进全屏/旋转后画面矩形会变, 按比例摆回去才不会跑偏。
+  if (r.width && r.height) {
+    virt.nx = (cx - r.left) / r.width;
+    virt.ny = (cy - r.top) / r.height;
+  }
   padCursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
+  if (!streamCursor) return;
+  if (streamMode) {
+    applyCursorSize();          // 画面矩形变了(缩放/旋转)就按新比例重算大小
+    if (padCursor.style.display !== 'none') padCursor.style.display = 'none';
+    streamCursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
+    if (streamCursor.style.display !== 'block') streamCursor.style.display = 'block';
+  } else if (streamCursor.style.display !== 'none') {
+    streamCursor.style.display = 'none';
+  }
+}
+
+// 光标大小四档: 改 CSS 变量, 箭头和工字一起缩放。
+let cursorPxKey = '', cursorIdxKey = -1;
+function applyCursorSize() {
+  if (!streamCursor) return;
+  const i = Math.max(0, Math.min(CURSOR_SIZES.length - 1, Number(S.cursorSize) | 0));
+  const [bw, bh] = CURSOR_SIZES[i];
+  // 原图像素 -> 屏幕像素: 唯一依据就是"画面在屏幕上显示多宽 / 原图多宽"。
+  // 缩放画面(捏合)时 r.width 变, 这个比例跟着变, 光标就和画面一起放大。
+  const r = canvasRect();
+  const srcW = (streamMeta && streamMeta.w) || 1600;
+  const sc = (r && r.width && srcW) ? (r.width / srcW) : 0.2;
+  const w = Math.max(2, (bw * sc).toFixed(1)) + 'px';
+  const h = Math.max(3, (bh * sc).toFixed(1)) + 'px';
+  const key = w + 'x' + h;
+  if (key !== cursorPxKey) {           // 这个函数每帧都会被叫, 值没变就别碰样式
+    cursorPxKey = key;
+    streamCursor.style.setProperty('--cw', w);
+    streamCursor.style.setProperty('--ch', h);
+  }
+  if (i !== cursorIdxKey) {
+    cursorIdxKey = i;
+    document.querySelectorAll('#set-cursor-size button').forEach((b) => {
+      b.classList.toggle('on', Number(b.dataset.cs) === i);
+    });
+  }
+}
+
+// 画面矩形变了(全屏/旋转/地址栏收放): 按归一化位置把虚拟光标摆回去。
+function virtRescale() {
+  if (!virt.ok || virt.nx == null) return;
+  const r = canvasRect();
+  if (!r || !r.width || !r.height) return;
+  virt.x = r.left + virt.nx * r.width;
+  virt.y = r.top + virt.ny * r.height;
+}
+
+// 电脑上直接用鼠标挪了指针时, 手机这边画的箭头也要跟上(2.5 秒对一次)。
+let cursorSyncTimer = 0;
+function startCursorSync() {
+  stopCursorSync();
+  cursorSyncTimer = setInterval(() => {
+    if (!streamMode) { stopCursorSync(); return; }
+    if (document.hidden || !connected) return;
+    virtInitFromServer();
+  }, 10000);
+}
+function stopCursorSync() {
+  if (cursorSyncTimer) { clearInterval(cursorSyncTimer); cursorSyncTimer = 0; }
 }
 
 window.addEventListener('resize', () => {
@@ -2123,8 +2305,11 @@ function updateAutoSaver(ms) {
   if (typeof streamMode !== 'undefined' && streamMode) {
     // 切回 Wi-Fi 可能没有 online 事件。连续三次网络和出图都恢复后再试原档。
     if (!retryPreset || !connected || !streamCli?.opts?.watchDisplay || S.streamPreset === retryPreset) return;
-    const fresh = Date.now() - streamCli.lastDisplayAt < 2000 && curFrameAge != null && curFrameAge < 250;
-    recoverySamples = ms < 150 && fresh ? recoverySamples + 1 : 0;
+    // 帧龄里含着播放缓冲(直连60/中继160/DERP220ms), 先减掉再和网络延迟比 ——
+    // 以前用固定的 250ms 门槛, DERP 链路光缓冲就 220ms, 等于永远恢复不回来。
+    const netAge = presetNetAge(curFrameAge, streamBufMs);
+    const freshMs = Date.now() - (streamCli.lastDisplayAt || 0);
+    recoverySamples = shouldRecoverPreset(ms, netAge, freshMs) ? recoverySamples + 1 : 0;
     if (recoverySamples >= 3) {
       retryPreset = '';
       connect();
@@ -2225,6 +2410,15 @@ if ($('vnc-engine')) {
     connect();
   });
 }
+document.querySelectorAll('#set-cursor-size button').forEach((b) => {
+  b.addEventListener('click', () => {
+    S.cursorSize = Number(b.dataset.cs) | 0;
+    saveS();
+    applyCursorSize();
+  });
+});
+applyCursorSize();
+
 document.querySelectorAll('#set-stream-preset button').forEach((b) => {
   b.addEventListener('click', () => {
     const preset = b.dataset.sp;
@@ -2254,7 +2448,10 @@ function refreshStreamInfo() {
       const ss = typeof rt.activeSessions === 'number' ? rt.activeSessions : '-';
       const warn = typeof rt.ffmpegProcs === 'number' && rt.ffmpegProcs > 1;
       note.style.color = warn ? 'var(--bad)' : '';
-      note.textContent = `编码: ${j.hwaccel ? 'Intel VAAPI 硬编' : 'libx264'} · 解码: ${cap ? cap.label : 'VNC'}`
+      const enc = j.hwaccel ? 'Intel VAAPI' : 'libx264';
+      const hevc = j.hevc && j.hevc.ok ? ' / HEVC' : '';
+      const src = j.kms && j.kms.ok ? 'KMS 零拷贝' : 'x11grab';
+      note.textContent = `编码: ${enc}${hevc}（${src}） · 解码: ${cap ? cap.label : 'VNC'}`
         + ` · 活跃流 ${ss} / 编码进程 ${ff}${warn ? '（异常偏多，可点底部重启控制台清理）' : ''}`;
     }
     return j.presets;
@@ -2794,11 +2991,62 @@ function audioHb() {
 }
 
 let lowAudio = null;
+let audioRestartTimer = 0, audioRestartDelay = 500, audioRestarts = 0;
+
+// 低延迟音频断了要自己接回来。
+// 现象: 放着放着突然没声, 手动开关一下静音键又好了 —— 因为那条 WebSocket 被
+// 服务端(页面心跳超时)或网络掐了, 而客户端原来没有 onClose 处理, 静默收场。
+function scheduleAudioRestart(why) {
+  if (!audioOn || !streamMode) return;
+  audioRestarts++;
+  if (audioRestarts > 40) return;            // 别无限重连轰炸
+  clearTimeout(audioRestartTimer);
+  audioRestartTimer = setTimeout(() => {
+    if (!audioOn) return;
+    startLowAudio();
+  }, audioRestartDelay);
+  audioRestartDelay = Math.min(5000, audioRestartDelay * 2);
+  if (audioRestarts <= 3) console.warn('[audio] 重连:', why);
+}
+
+function startLowAudio() {
+  if (lowAudio) { lowAudio.stop(); lowAudio = null; }
+  if (!LowLatencyAudioPlayer.supported()) return false;
+  const player = new LowLatencyAudioPlayer({
+    onError: () => {
+      // 低延迟 WebAudio 通道不可用时, 自动无感回退到传统 <audio> MP3 流
+      if (lowAudio === player) {
+        lowAudio.stop();
+        lowAudio = null;
+        if (audioOn) startPlainAudio();
+      }
+    },
+    onReady: () => { audioRestartDelay = 500; audioRestarts = 0; },
+    onClose: () => {
+      if (lowAudio !== player) return;
+      lowAudio = null;
+      scheduleAudioRestart('WebSocket 被关闭');
+    },
+  });
+  lowAudio = player;
+  if (!player.start('sys')) { lowAudio = null; return false; }
+  return true;
+}
+
+// 看门狗: 有声音在放但 5 秒没收到 PCM -> 主动重连(覆盖"半死连接"的情况)。
+setInterval(() => {
+  if (!audioOn || !lowAudio || document.hidden) return;
+  if (lowAudio.sinceLastPcm && lowAudio.sinceLastPcm() > 5000) scheduleAudioRestart('5s 没有 PCM');
+}, 2000);
 
 function setAudio(on) {
   audioOn = on;
   clearInterval(audioHbTimer);
   audioHbTimer = 0;
+  clearTimeout(audioRestartTimer);
+  audioRestartTimer = 0;
+  audioRestartDelay = 500;
+  audioRestarts = 0;
   if (lowAudio) { lowAudio.stop(); lowAudio = null; }
   if (on) {
     audioHb();                          // 立刻报一次(要早于服务端开流判断)
@@ -2809,21 +3057,7 @@ function setAudio(on) {
       // WebRTC 模式下直接解除视频流的原生 Opus 音轨静音, 零额外带宽、音画严格同步
       streamCli.setMuted(false);
     } else if (LowLatencyAudioPlayer.supported()) {
-      const player = new LowLatencyAudioPlayer({
-        onError: () => {
-          // 低延迟 WebAudio 通道不可用时, 自动无感回退到传统 <audio> MP3 流
-          if (lowAudio === player) {
-            lowAudio.stop();
-            lowAudio = null;
-            if (audioOn) startPlainAudio();
-          }
-        },
-      });
-      lowAudio = player;
-      if (!player.start('sys')) {
-        lowAudio = null;
-        startPlainAudio();
-      }
+      if (!startLowAudio()) startPlainAudio();
     } else if (mseSupported()) {
       startMse().catch(() => {
         // MSE 万一不被支持/报错, 退回普通播放, 保证一定有声音
@@ -3305,6 +3539,7 @@ let zScale = 1, zTx = 0, zTy = 0, zGesture = null, zLastTap = 0;
 function zApply() {
   const el = $('screen');
   if (!el) return;
+  if (typeof applyCursorSize === 'function') applyCursorSize();   // 放大时光标同步变大
   el.style.transform = (zScale <= 1.0001) ? ''
     : `translate(${zTx}px, ${zTy}px) scale(${zScale})`;
   const zb = $('vnc-fs-zoom');
