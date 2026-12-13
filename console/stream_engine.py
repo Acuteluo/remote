@@ -1298,6 +1298,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     ws.send_binary(FRAME_HDR.pack(ftype, ts_ms) + payload)
                     ws.last_send_ms = (time.monotonic() - ws.send_started) * 1000
                     ws.last_send_at = time.monotonic()
+                    last_activity[0] = time.time()   # 发出去就说明连接活着
                     with cfg_lock:
                         state["sent_win"] += 1
                 finally:
@@ -1323,6 +1324,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         try:
             while not stop.is_set():
                 op, payload = ws.recv_message()
+                last_activity[0] = time.time()       # 收到任何帧(含 pong)都算活着
                 if op != 0x1 or not payload:
                     continue
                 try:
@@ -1388,13 +1390,26 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         except Exception:
             stop.set()
 
+    # 存活判据: **任何往来**都算活着 —— 收到任何帧(pong/输入/心跳)或本端发送成功。
+    # 教训: 原来只看 WS pong(40s 无 pong 就断)。浏览器对服务端 ping 的 pong 回执并不可靠,
+    # 服务端于是每 40 秒主动断一次流, 客户端重连 -> ffmpeg 重启 -> 画面"一时糊一时清晰"。
+    last_activity = [time.time()]
+
     def _hb_loop():
-        # 纯心跳保活(每 5 秒发 WS ping, 40 秒无 pong 断开):
-        # 严格尊重用户手选画质档位, 不再自动降档误判 Wi-Fi 或打断画面。
+        # 纯心跳保活: 每 5 秒发一次 WS ping(只是为了穿过中间设备的空闲超时, 不做判据)。
+        # 60 秒完全没有任何往来(既没收到东西, 也没发出去东西)才认为连接死了。
         while not stop.is_set():
             if stop.wait(5):
                 return
-            if not ws.alive or time.time() - ws.last_pong > 40:
+            if not ws.alive:
+                stop.set()
+                return
+            idle = time.time() - last_activity[0]
+            if idle > 60:
+                if audit_fn:
+                    with cfg_lock:
+                        _p = state.get("proc")
+                    audit_fn("stream", f"{idle:.0f}s 无任何往来, 断开视频流(pid={getattr(_p, 'pid', '-')})")
                 stop.set()
                 return
             ws.ping()

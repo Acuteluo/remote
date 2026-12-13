@@ -165,6 +165,7 @@ let autoSaver = false;
 let autoSaverLevel = 0;    // 0=关闭, 1=轻度省流(q=3), 2=重度省流(q=1, 应对高延迟/DERP拥堵)
 let slowSamples = 0, fastSamples = 0;
 let viewerId = '', streamRtt = null;
+let lastHbAt = 0;   // 上次给服务端发 hb 的时刻(见 tick 内说明)
 // 进远程桌面的加载进度: 页面 -> 建立连接 -> 首帧画面(见 loadtip.js)
 if (window.LoadTip) LoadTip.start(['页面', '样式', '建立连接', '首帧画面']);
 let networkError = '';
@@ -790,6 +791,10 @@ setInterval(() => {
   // 每秒把手机实测的端到端画面年龄回报给服务端, 供弱网自适应迅速压低码率
   if (streamMode && streamCli && connected && typeof curFrameAge === 'number' && typeof streamCli.sendAge === 'function') {
     streamCli.sendAge(curFrameAge);
+    // 显式心跳(5 秒一次): 服务端原来只靠 WS pong 判活, 而浏览器对服务端 ping 的 pong
+    // 回执不可靠 -> 每 40 秒被误判为"客户端没了" -> 断流重连 -> 编码器重启 -> 画面一糊一清。
+    // 这条 hb 是**我们自己的协议**, 只要页面活着就一定发得出来。
+    if (now - lastHbAt >= 5000) { lastHbAt = now; try { streamCli.sendHeartbeat(); } catch (e) {} }
     // 档位不再由"帧龄/积压"驱动(见上方档位策略)。这里只做一件事: 帧龄大得不像话
     // (>10s)基本是对钟误差, 重新对一次时, 别让画面年龄读数一直错着。
     if (streamCli.opts?.watchDisplay && !document.hidden &&
