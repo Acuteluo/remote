@@ -235,6 +235,80 @@ def _who(handler):
     return "%s%s" % (ip, (" · " + ua) if ua else "")
 
 
+def _client_ip(handler):
+    """tailscale serve 会把请求代理到 127.0.0.1, 真实来源在 X-Forwarded-For。"""
+    try:
+        xff = (handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    except Exception:
+        xff = ""
+    if xff:
+        return xff
+    try:
+        return handler.client_address[0]
+    except (AttributeError, IndexError):
+        return "?"
+
+
+_PATH_PEERS = {"at": 0.0, "data": None, "self": set()}
+
+
+def _ts_peers():
+    """缓存 5 秒的 tailscale 对端表, 避免每请求都 fork 一次。"""
+    now = time.time()
+    if _PATH_PEERS["data"] is not None and now - _PATH_PEERS["at"] < 5:
+        return _PATH_PEERS["data"]
+    peers = {}
+    self_ips = set()
+    try:
+        r = subprocess.run(["tailscale", "status", "--json"], capture_output=True,
+                           text=True, timeout=4)
+        data = json.loads(r.stdout or "{}")
+        for p in (data.get("Peer") or {}).values():
+            for a in (p.get("TailscaleIPs") or []):
+                peers[a.split("/")[0]] = p
+        for a in ((data.get("Self") or {}).get("TailscaleIPs") or []):
+            self_ips.add(a.split("/")[0])
+    except Exception:
+        pass
+    _PATH_PEERS.update({"at": now, "data": peers, "self": self_ips})
+    return peers
+
+
+def _peer_path(p):
+    if p.get("CurAddr"):
+        return "direct"
+    if p.get("PeerRelay"):
+        return "peer-relay"
+    if p.get("Relay"):
+        return "derp"
+    return "unknown"
+
+
+def link_path_info(handler):
+    """当前连接走直连 / peer relay / DERP —— 前端据此选默认档位和播放缓冲。"""
+    host = _client_ip(handler)
+    out = {"ok": True, "path": "local", "peer": "", "ip": host}
+    if not (host.startswith("100.") or host.startswith("fd7a:")):
+        return out
+    p = _ts_peers().get(host)
+    if not p:
+        out["path"] = "local" if host in (_PATH_PEERS.get("self") or set()) else "unknown"
+        return out
+    out["peer"] = p.get("HostName") or ""
+    out["path"] = _peer_path(p)
+    if out["path"] == "derp":
+        # 空闲一会儿 peer relay 会退回 DERP; 先 ping 一次把它唤起来再判定,
+        # 否则每次打开页面都会被误判成 DERP 并用最低档位。
+        try:
+            subprocess.run(["tailscale", "ping", "--c", "1", host],
+                           capture_output=True, timeout=3)
+        except Exception:
+            pass
+        _PATH_PEERS["at"] = 0.0
+        out["path"] = _peer_path(_ts_peers().get(host) or p)
+    return out
+
+
 def audit(action, detail=""):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {action} {detail}".rstrip()
     try:
@@ -5557,6 +5631,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- GET
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/path":
+            # 这条连接是直连 / peer relay / DERP —— 前端用它选默认档位与缓冲
+            self._json(link_path_info(self))
+            return
         if path == "/api/health":
             # boot: 本进程的启动标识, 前端靠它判断"服务是否真的换了进程"
             self._json({"ok": True, "app": "meow-console", "boot": BOOT_ID,
@@ -5707,7 +5785,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                     viewer = q.get("viewer", [""])[0][:80]
                     fmt = q.get("fmt", ["fmp4"])[0]
-                    preset = q.get("preset", ["hd"])[0]
+                    preset = q.get("preset", ["mobile60"])[0]
                     audit("stream", f"极速视频流连接({fmt}/{preset}) from " + _who(self))
                     if viewer:
                         with _vnc_lock:

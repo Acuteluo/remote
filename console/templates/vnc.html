@@ -147,12 +147,15 @@
   .setrow .seg { display: flex; gap: 4px; }
   .setrow .seg button { padding: 5px 14px; border-radius: 8px; border: 1px solid var(--line);
     background: var(--card2); color: var(--fg); font-size: 12px; }
-  #set-stream-preset { flex: 1; min-width: 0; }
-  #set-stream-preset button { padding: 5px 8px; }
+  /* 档位按钮每档一行，标签写明「名称-码率-画面宽度」 */
+  #set-stream-preset { flex: 1 1 100%; width: 100%; margin-left: 0 !important;
+    flex-direction: column; align-items: stretch; gap: 6px; }
+  #set-stream-preset button { padding: 8px 10px; text-align: left; width: 100%;
+    font-variant-numeric: tabular-nums; }
   .setrow .seg button.on { background: var(--acc); color: #04121f; font-weight: 700; }
   .setrow input[type="range"] { accent-color: var(--acc); }
   .setrow input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--acc); }
-  .setnote { color: var(--dim); font-size: 11px; margin: 4px 0 0; line-height: 1.6; }
+  .setnote { color: #b6c6d8; font-size: 12px; margin: 4px 0 0; line-height: 1.6; }
   /* 快捷键条: 手机软键盘没有 Esc/Tab/方向键, 也没有修饰键, 只能靠这一排 */
   #keybar { flex: none; display: flex; gap: 6px; padding: 7px 10px; background: var(--card);
     border-bottom: 1px solid var(--line); overflow-x: auto; }
@@ -316,20 +319,18 @@
   <div id="set-panel" style="display:none;position:absolute;right:8px;top:8px;width:302px;
        max-height:calc(100% - 16px);overflow-y:auto;
        background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;z-index:70">
-    <div class="setrow"><span>画质档位</span>
+    <div class="setrow" style="display:block"><span>画质档位（名称-码率-画面宽度）</span>
       <div class="seg sp" id="set-stream-preset">
-        <button data-sp="eco">极弱网</button>
-        <button data-sp="cellular">4G省流</button>
-        <button data-sp="smooth">流畅</button>
-        <button data-sp="lite60" data-mobile hidden>省流60</button>
-        <button data-sp="mobile60" data-mobile hidden>移动60</button>
-        <button data-sp="hd">高清</button>
-        <button data-sp="ultra">极速60</button>
-        <button data-sp="native">原画</button>
+        <button data-sp="native" title="30fps · 10Mbps · 原始分辨率 2304×1536">原画30-10Mbps-2304</button>
+        <button data-sp="ultra" title="60fps · 7.5Mbps · 输出宽度 1600px">极速60-7.5Mbps-1600</button>
+        <button data-sp="mobile60" title="60fps · 3.5Mbps · 输出宽度 1280px">移动60-3.5Mbps-1280</button>
+        <button data-sp="lite60" title="60fps · 1.8Mbps · 输出宽度 960px">省流60-1.8Mbps-960</button>
+        <button data-sp="cellular" title="24fps · 750kbps · 输出宽度 1152px">省流24-750kbps-1152</button>
+        <button data-sp="eco" title="20fps · 220kbps · 输出宽度 720px">极弱20-220kbps-720</button>
       </div>
     </div>
     <div class="setnote" id="stream-rates"></div>
-    <p class="setnote">移动60 / 省流60 仅本页生效，拥堵时自动降档。收、解、绘分别为接收、解码和绘制帧率。</p>
+    <p class="setnote">默认按链路自动选档：直连=极速60，中继=移动60，DERP=省流24；手动点选后按你的选择，重连不跳档。收、解、绘分别为接收、解码和绘制帧率。</p>
     <p class="setnote" id="stream-info-note">极速流使用本机核显 VAAPI 硬件编码 H.264，画质更锐利、帧率可达 30~60fps，出图超时后临时用极弱网重试，支持全屏直接触控交互。</p>
     <div class="setrow"><span>声音去向</span>
       <div class="seg ao">

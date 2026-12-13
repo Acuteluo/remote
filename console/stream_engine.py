@@ -40,68 +40,43 @@ FRAME_DELTA = 3
 FRAME_HDR = struct.Struct(">BQ")
 
 # 清晰度/帧率预设(按码率由低到高排列, 用于 4G/5G 弱网自适应升降档)
-PRESET_LADDER = ("rescue", "eco", "cellular", "smooth", "lite60", "mobile60", "hd", "ultra", "native")
+PRESET_LADDER = ("eco", "cellular", "lite60", "mobile60", "ultra", "native")
 
 PRESETS = {
-    # 仅在极弱网仍堵塞时临时启用。缩小关键帧，避免中继上单帧就排队数秒。
-    "rescue": {
-        "label": "应急",
-        "fps": 10,
-        "scale": 0.5,
-        "max_w": 384,
-        "kbps": 24,
-        "gop_sec": 1,
-        "tight": True,
-        "desc": "10fps · 24kbps · 优先保持可操作",
-    },
     "eco": {
-        "label": "极弱网",
+        "label": "极弱20",
         "fps": 20,
         "scale": 0.5,
         "max_w": 720,
         "kbps": 220,
         "gop_sec": 1,
         "tight": True,
-        "desc": "20fps · 220kbps · 极低画质保极致流畅",
+        "desc": "20fps · 220kbps · 720px · 极低画质保操作",
     },
     "cellular": {
-        "label": "4G省流",
+        "label": "省流24",
         "fps": 24,
         "scale": 0.5,
         "max_w": 1152,
         "kbps": 750,
         "gop_sec": 1,
         "tight": True,
-        "desc": "24fps · 750kbps · 4G/5G 移动数据流畅",
-    },
-    "smooth": {
-        "label": "流畅",
-        "fps": 30,
-        "scale": 0.5,
-        "max_w": 1280,
-        "kbps": 1600,
-        "gop_sec": 2,
-        "tight": True,
-        "desc": "30fps · 1.6Mbps · 移动网络均衡",
+        "desc": "24fps · 750kbps · 1152px · 移动数据流畅",
     },
     "lite60": {
         "label": "省流60", "fps": 60, "scale": 0.75, "max_w": 960,
         "kbps": 1800, "gop_sec": 1, "tight": True,
-        "desc": "60fps · 1.8Mbps · 移动网络省流",
+        "desc": "60fps · 1.8Mbps · 960px · 移动省流",
     },
     "mobile60": {
-        "label": "移动60", "fps": 60, "scale": 0.75, "max_w": 1280,
-        "kbps": 3500, "gop_sec": 1, "tight": True,
-        "desc": "60fps · 3.5Mbps · 移动网络高清",
-    },
-    "hd": {
-        "label": "高清",
-        "fps": 30,
+        "label": "移动60",
+        "fps": 60,
         "scale": 0.75,
-        "max_w": 1440,
+        "max_w": 1280,
         "kbps": 3500,
-        "gop_sec": 4,
-        "desc": "30fps · 3.5Mbps · 清晰文字(推荐)",
+        "gop_sec": 1,
+        "tight": True,
+        "desc": "60fps · 3.5Mbps · 1280px · 移动网络主力",
     },
     "ultra": {
         "label": "极速60",
@@ -110,15 +85,15 @@ PRESETS = {
         "max_w": 1600,
         "kbps": 7500,
         "gop_sec": 4,
-        "desc": "60fps · 7.5Mbps · Wi-Fi 超清丝滑",
+        "desc": "60fps · 7.5Mbps · 1600px · 直连首选",
     },
     "native": {
-        "label": "原画",
+        "label": "原画30",
         "fps": 30,
         "scale": 1.0,
         "kbps": 10000,
         "gop_sec": 4,
-        "desc": "30fps · 10Mbps · 原始分辨率锐利文字",
+        "desc": "30fps · 10Mbps · 原始分辨率",
     },
 }
 
@@ -230,14 +205,14 @@ def stream_capabilities(ffmpeg_bin="/usr/bin/ffmpeg"):
 
 
 def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
-                     preset="hd", vaapi=True, vaapi_dev="/dev/dri/renderD128",
+                     preset="mobile60", vaapi=True, vaapi_dev="/dev/dri/renderD128",
                      fps_override=None, kbps_override=None, scale_override=None,
                      lavfi_source=None):
     """构造低延迟 H.264 采集编码命令。
 
     lavfi_source 仅用于离线自测(如 'testsrc2=size=640x360:rate=30'), 正常传 None 走 x11grab。
     """
-    p = PRESETS.get(preset, PRESETS["hd"])
+    p = PRESETS.get(preset, PRESETS["mobile60"])
     fps = int(fps_override or p["fps"])
     fps = max(10, min(60, fps))
     scale = float(scale_override or p["scale"])
@@ -258,7 +233,7 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
     # Wi-Fi 高清档(hd/ultra/native)保留 1.5x VBR 余量保证文字持续锐利无呼吸效应。
     if p.get("tight"):
         max_kbps = int(kbps * 1.15)
-        buf_kbps = max(32 if preset == "rescue" else 250, int(kbps * 0.40))
+        buf_kbps = max(250, int(kbps * 0.40))
     else:
         max_kbps = int(kbps * 1.5)
         buf_kbps = max(600, int(kbps * 0.75))
@@ -305,7 +280,7 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
         cmd += [
             "-vf", ",".join(vf_parts),
             "-c:v", "libx264",
-            "-preset", "veryfast" if preset == "rescue" else "ultrafast",
+            "-preset", "ultrafast",
             "-tune", "zerolatency",
             "-profile:v", "high",
             "-bf", "0",
@@ -316,7 +291,7 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
             "-bufsize", f"{buf_kbps}k",
         ]
 
-    if not vaapi and fmt == "annexb" and preset in ("rescue", "lite60", "mobile60"):
+    if not vaapi and fmt == "annexb" and preset in ("mobile60",):
         # 裸流解析器按单切片分帧，禁止软件编码器把一帧拆成多片。
         cmd += ["-threads:v", "1"]
     cmd += ["-flush_packets", "1"]
@@ -757,18 +732,18 @@ class X11Injector:
 def _eco_congested(state, now):
     # 本机反代能很快收下数据，只有手机反馈能看见中继之后的积压。
     # 反馈中断时恢复正常发送，避免旧样本长期锁住低帧率。
-    return (state["preset"] in ("eco", "rescue") and state["client_age_ms"] > 1500
+    return (state["preset"] == "eco" and state["client_age_ms"] > 1500
             and now - state["client_age_at"] < 4)
 
 
 def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
-                     fmt="fmp4", preset="hd"):
+                     fmt="fmp4", preset="mobile60"):
     """单个 /ws/stream 连接的完整生命周期:
       - 服务端 -> 客户端: 硬件编码 H.264 二进制帧 ([type:1B][ts_ms:8B][payload]) + JSON 元数据
       - 客户端 -> 服务端: JSON 键鼠输入(直通 XTest)与动态清晰度切换
     """
     fmt = "annexb" if fmt == "annexb" else "fmp4"
-    cur_preset = preset if preset in PRESETS else "hd"
+    cur_preset = preset if preset in PRESETS else "mobile60"
     env = x_env_fn()
     display = env.get("DISPLAY") or ":0"
     src_w, src_h = screen_size_fn()
@@ -1013,7 +988,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     ftype, ts_ms, payload = frame_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                # 已到最低档仍积压时，只发每秒的关键帧让链路排空。
+                # 已到最低档仍积压时，只发每秒的关键帧让链·排空。
                 # 丢过预测帧后，即使反馈好转也必须等下一关键帧再恢复。
                 if ftype == FRAME_KEY:
                     wait_key = False

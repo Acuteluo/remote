@@ -62,11 +62,13 @@ export function computeContainRect(boxRect, mediaW, mediaH) {
   return { left, top, right: left + w, bottom: top + h, width: w, height: h };
 }
 
+// 注意: 该自动升降档已不再接入界面(每十几秒切一次档并重启编码器, 是之前"自己黑屏"的根因),
+// 现在档位由「链路默认 / 用户手选」决定, 这里只保留给离线测试。
 // 移动模式按秒观察。低码率也可能只是桌面静止，只有帧龄变差才降档。
 // 切档要重启编码器，因此恢复比降档更谨慎，探高失败后延长冷却。
 export class MobileQuality {
   constructor(ceiling) {
-    this.levels = ['rescue', 'eco', 'cellular', 'lite60', 'mobile60'];
+    this.levels = ['eco', 'cellular', 'mobile60', 'ultra', 'native'];
     this.ceiling = this.levels.indexOf(ceiling);
     this.retryAfter = 0;
     this.reset();
@@ -311,32 +313,15 @@ export class StreamClient {
       const dec = new window.VideoDecoder({
         output: (frame) => {
           if (this.counts) this.counts.decoded++;
-          // 同一渲染周期内若突发多帧, 只保留最新一帧在 rAF 绘制, 既不丢 GOP 又不白绘旧帧
-          if (this.pendingFrame) {
-            try { this.pendingFrame.close(); } catch (e) {}
+          // 排队按到达顺序绘制: 之前"只留最新一帧"会在 60fps 解码 + 60Hz rAF 的相位差下
+          // 成批丢帧(表现就是 收/解=60 但 绘在 30~50 抖动)。队列上限 3 帧用于兜住突发,
+          // 超出才丢最旧的, 保证延迟有界。
+          if (!this.frameQ) this.frameQ = [];
+          if (this.frameQ.length >= 3) {
+            try { this.frameQ.shift().close(); } catch (e) {}
           }
-          this.pendingFrame = frame;
-          if (!this.drawRaf) {
-            this.drawRaf = requestAnimationFrame(() => {
-              this.drawRaf = 0;
-              const f = this.pendingFrame;
-              this.pendingFrame = null;
-              if (!f) return;
-              try {
-                if (this.ctx && this.el) {
-                  if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
-                    this.el.width = f.displayWidth;
-                    this.el.height = f.displayHeight;
-                  }
-                  this.ctx.drawImage(f, 0, 0);
-                  if (this.counts) this.counts.drawn++;
-                  this._displayed();
-                }
-              } finally {
-                f.close();
-              }
-            });
-          }
+          this.frameQ.push(frame);
+          if (!this.drawRaf) this.drawRaf = requestAnimationFrame(() => this._pumpFrame());
         },
         error: () => {
           this.needKey = true;
@@ -382,8 +367,35 @@ export class StreamClient {
     }
   }
 
+  _pumpFrame() {
+    this.drawRaf = 0;
+    const q = this.frameQ;
+    if (!q || !q.length) return;
+    const f = q.shift();
+    try {
+      if (this.ctx && this.el) {
+        if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
+          this.el.width = f.displayWidth;
+          this.el.height = f.displayHeight;
+        }
+        this.ctx.drawImage(f, 0, 0);
+        if (this.counts) this.counts.drawn++;
+        this._displayed();
+      }
+    } catch (e) {
+      /* 单帧绘制失败不打断解码 */
+    } finally {
+      try { f.close(); } catch (e) {}
+    }
+    if (q.length) this.drawRaf = requestAnimationFrame(() => this._pumpFrame());
+  }
+
   _teardownWebCodecs() {
     if (this.drawRaf) { cancelAnimationFrame(this.drawRaf); this.drawRaf = 0; }
+    if (this.frameQ) {
+      for (const f of this.frameQ) { try { f.close(); } catch (e) {} }
+      this.frameQ = [];
+    }
     if (this.pendingFrame) {
       try { this.pendingFrame.close(); } catch (e) {}
       this.pendingFrame = null;
@@ -523,24 +535,27 @@ export class StreamClient {
     if (!v || !v.buffered || !v.buffered.length) return;
     const end = v.buffered.end(v.buffered.length - 1);
     const lag = end - v.currentTime;
-    // 首帧起播一次性拉齐到直播边缘, 避免初始就带着 200~400ms 缓冲
+    // 目标缓冲由链路决定: 直连 60ms / 中继 160ms / DERP 220ms。抖动被缓冲吸收,
+    // 直连仍保持原来的低延迟, 不会因为改这一处而变慢。
+    const want = Math.max(0.03, (this.opts.bufferMs || 60) / 1000);
+    // 首帧起播: 保留目标缓冲, 不再一律拉到直播边缘(中继链路才不会一开局就抖)
     if (!this.mseStarted && end > 0.05) {
       this.mseStarted = true;
-      if (lag > 0.08) {
-        try { v.currentTime = Math.max(0, end - 0.03); } catch (e) {}
+      if (lag > want + 0.05) {
+        try { v.currentTime = Math.max(0, end - want); } catch (e) {}
         v.playbackRate = 1.0;
         return;
       }
     }
-    // 稳态全程用快速平滑变速追帧(无硬 seek 闪烁), 压在 ~40~70ms; 仅 >0.45s 真卡死才硬跳
-    if (lag > 0.45) {
-      try { v.currentTime = Math.max(0, end - 0.03); } catch (e) {}
+    // 追帧阈值按目标缓冲等比缩放: 60ms 时与旧行为基本一致
+    if (lag > want * 7.5) {
+      try { v.currentTime = Math.max(0, end - want); } catch (e) {}
       v.playbackRate = 1.0;
-    } else if (lag > 0.20) {
+    } else if (lag > want * 3.3) {
       v.playbackRate = 1.35;
-    } else if (lag > 0.10) {
+    } else if (lag > want * 1.7) {
       v.playbackRate = 1.18;
-    } else if (lag > 0.04) {
+    } else if (lag > want) {
       v.playbackRate = 1.06;
     } else if (v.playbackRate !== 1.0) {
       v.playbackRate = 1.0;

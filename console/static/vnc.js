@@ -55,7 +55,8 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    bgKeep: false,     // 切后台时保持连接
                    fsWheel: false,    // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
                    engine: 'stream',  // 默认硬件加速 H.264 极速流(不支持时自动回退 VNC)
-                   streamPreset: 'ultra', // 默认极速60; 出图超时后仅本页临时使用极弱网
+                   streamPreset: 'mobile60', // 未手动选择时按链路自动覆盖(直连极速60/中继移动60/DERP省流24)
+                   presetManual: false,  // 用户是否手动选过档位(选过就不再自动改)
                    fsTouch: true,     // 全屏直接触控交互模式(默认开: 进全屏即可直接点击/拖拽/缩放)
                    fsTouchVer: 0,
                    smartKb: true };   // 点同一位置二次轻点自动唤出/收回软键盘(默认开)
@@ -72,6 +73,12 @@ if (S.scrollDir === undefined && typeof S.natural === 'boolean') {
   S.scrollDir = S.natural ? 1 : -1;
 }
 delete S.natural;
+// 每次打开页面都重新按链路选档; 本页手动点选只在本页生效, 不写进本地存储。
+S.presetManual = false;
+// 旧版本可能存了已删除的档位(例如 mid60), 兜底成本档, 避免服务端按未知档位处理。
+if (!['eco', 'cellular', 'lite60', 'mobile60', 'ultra', 'native'].includes(S.streamPreset)) {
+  S.streamPreset = 'mobile60';
+}
 const saveS = () => localStorage.setItem('meow_vnc', JSON.stringify(S));
 
 const QUALITY_MAP = { 1: 4, 3: 3, 6: 2, 9: 1 };   // qualityLevel -> compressionLevel(省流靠降 JPEG 质量, 避免高 zlib 拖慢 x11vnc CPU)
@@ -86,12 +93,29 @@ function selectMobile(preset) {
   mobile = preset ? new MobileQuality(preset) : null;
   retryPreset = preset;
 }
-let rescueAvailable = false;
 function lowerStreamPreset() {
-  // 老服务不认识应急档，会把未知档位当作高清，必须先确认能力。
-  const low = activeStreamPreset === 'eco' || activeStreamPreset === 'rescue';
-  retryPreset = low && rescueAvailable ? 'rescue' : 'eco';
-  return retryPreset === 'rescue' ? '应急' : '极弱网';
+  retryPreset = 'eco';
+  return '极弱20';
+}
+
+// ---- 链路类型: 直连 / peer relay / DERP ----
+// 由服务端读 tailscale status 判定, 决定默认档位与播放缓冲。
+let linkPath = '';
+let linkBufferMs = 60;
+const PATH_PRESET = { direct: 'ultra', 'peer-relay': 'mobile60', derp: 'cellular', local: 'ultra' };
+const PATH_BUFFER = { direct: 60, 'peer-relay': 160, derp: 220, local: 60 };
+const PATH_LABEL = { direct: '直连', 'peer-relay': '中继', derp: 'DERP', local: '本机' };
+function fetchLinkPath() {
+  return fetchAbort('/api/path', 6000).then((r) => r.json()).then((j) => {
+    const p = (j && j.path) || 'local';
+    linkPath = p;
+    linkBufferMs = PATH_BUFFER[p] || 80;
+    if (!S.presetManual) {
+      S.streamPreset = PATH_PRESET[p] || 'mobile60';
+      saveS();
+    }
+    return p;
+  }).catch(() => { linkPath = 'local'; linkBufferMs = 60; return 'local'; });
 }
 let recoverySamples = 0;
 let delayedSamples = 0;
@@ -350,6 +374,7 @@ function connectStream() {
   const ClientCtor = useWebrtc ? WebRTCClient : StreamClient;
   const cli = new ClientCtor($('screen'), {
     watchDisplay: !useWebrtc,
+    bufferMs: linkBufferMs,   // 播放缓冲按链路固定: 直连 60ms / 中继 160ms / DERP 220ms
     onConnect(meta, cap) {
       if (streamCli !== cli) return;
       const firstConnect = !connected;
@@ -509,6 +534,7 @@ window.addEventListener('offline', () => {
 });
 window.addEventListener('online', () => {
   if (!wantConnected || document.hidden) return;
+  fetchLinkPath();
   selectMobile('');
   // 切网后旧 TCP 可能仍显示 OPEN；直接重建，避免等待服务端超时。
   reconnectDelay = 1000;
@@ -547,7 +573,7 @@ function renderFsInfo() {
   if (!el) return;
   const parts = [];
   if (streamMode) {
-    const pNames = { lite60: '省流60', mobile60: '移动60', rescue: '应急', eco: '极弱网', cellular: '4G省流', smooth: '流畅', hd: '高清', ultra: '极速60', native: '原画' };
+    const pNames = { eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画30' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
     parts.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
@@ -677,8 +703,7 @@ setInterval(() => {
       return;
     }
     // TCP 仍在交付旧帧时，停帧检测不会触发。连续收到过旧画面才重连清除积压。
-    if (streamCli.opts?.watchDisplay && activeStreamPreset !== 'rescue' &&
-        (activeStreamPreset !== 'eco' || rescueAvailable) && !document.hidden) {
+    if (streamCli.opts?.watchDisplay && activeStreamPreset !== 'eco' && !document.hidden) {
       delayedSamples = fps > 0 && curFrameAge > 1500 ? delayedSamples + 1 : 0;
       if (delayedSamples >= 3) {
         showPadToast('画面积压，正在用' + lowerStreamPreset() + '重连');
@@ -2049,11 +2074,9 @@ function onRemoteClipboard(text) {
 let activeStreamPreset = '';
 function applyQuality() {
   if (typeof streamMode !== 'undefined' && streamMode && streamCli) {
-    // 手选或临时极弱网时，不能被旧省流设置反向提档。
-    const want = retryPreset || (S.streamPreset === 'eco' ? 'eco' : S.dataSaver ? 'cellular'
-      : autoSaverLevel >= 2 ? 'cellular'
-      : autoSaverLevel === 1 ? 'smooth'
-      : (S.streamPreset || 'ultra'));
+    // 档位只由「链路默认 / 用户手选 / 停帧重试」决定; 旧的省流开关不再暗中改档,
+    // 否则会在用户没点任何按钮的情况下重启编码器(表现为突然黑一下)。
+    const want = retryPreset || S.streamPreset || 'mobile60';
     if (want !== activeStreamPreset) {
       activeStreamPreset = want;
       streamCli.setPreset(want);
@@ -2147,7 +2170,7 @@ function syncEngineUI() {
   }
   document.querySelectorAll('#set-stream-preset button').forEach((b) => {
     b.classList.toggle('on', b.dataset.sp === (retryPreset || S.streamPreset || 'ultra'));
-    if (b.dataset.sp === 'eco') b.textContent = retryPreset === 'rescue' ? '应急中 · 点回极弱网' : '极弱网';
+
   });
 }
 if ($('vnc-engine')) {
@@ -2180,13 +2203,11 @@ if ($('vnc-engine')) {
 document.querySelectorAll('#set-stream-preset button').forEach((b) => {
   b.addEventListener('click', () => {
     const preset = b.dataset.sp;
-    if (b.hasAttribute('data-mobile')) {
-      selectMobile(preset);
-    } else {
-      selectMobile('');
-      S.streamPreset = preset;
-      saveS();
-    }
+    selectMobile('');
+    retryPreset = '';
+    S.streamPreset = preset;
+    S.presetManual = true;   // 手动选择后不再按链路自动改档
+    saveS();
     syncEngineUI();
     if (streamMode && streamCli) {
       // 直接干净重建视频流连接: 自动杀旧 ffmpeg + 重建解码器, 无需手动刷新页面
@@ -2200,10 +2221,7 @@ function refreshStreamInfo() {
   const note = $('stream-info-note');
   return fetchAbort('/api/stream/info', 8000).then((r) => r.json()).then((j) => {
     if (!j || !j.ok) return;
-    rescueAvailable = !!j.presets?.rescue;
-    document.querySelectorAll('#set-stream-preset [data-mobile]').forEach(b => {
-      b.hidden = !j.presets?.[b.dataset.sp];
-    });
+
     webrtcReady = !!(j.webrtc && j.webrtc.ready);
     if (note) {
       const cap = detectStreamMode();
@@ -2591,21 +2609,13 @@ noFocusSteal();   // 所有按钮都不抢焦点(否则点一下键, 软键盘�
   } catch (e) {}
 })();
 
-// 普通入口不等待能力请求。移动专用链接先确认服务支持，避免旧版按高清兜底。
-if (new URLSearchParams(location.search).get('mobile') === '1' && S.engine === 'stream') {
-  initialPresets.then(presets => {
-    if (rfb || !wantConnected || document.hidden) return;
-    if (presets?.lite60 && presets?.mobile60) {
-      selectMobile('mobile60');
-      retryPreset = 'lite60';
-    } else {
-      retryPreset = 'eco';
-    }
-    connect();
-  });
-} else {
-  connect();
-}
+// 先按链路选档(直连/中继/DERP)再建连; 接口慢也不阻塞, 最多等 1.5 秒。
+Promise.race([
+  Promise.all([initialPresets, fetchLinkPath()]),
+  new Promise((r) => setTimeout(r, 2500)),
+]).then(() => {
+  if (!rfb && wantConnected && !document.hidden) connect();
+});
 
 // ================= 电脑声音转发 =================
 // 采集的是**扬声器回环(monitor)**, 所以手机听到的是"电脑正在放的声音"
@@ -2887,6 +2897,13 @@ function fsResize() {
 
 async function fsEnter() {
   const wrap = $('screen-wrap');
+  // 进全屏前先收起浮层: 设置/剪贴板面板在 #screen-wrap 内部, 不收起会一直盖在全屏画面上,
+  // 看上去就像"卡在全屏里出不来"。
+  const sp0 = $('set-panel'), cp0 = $('clip-panel');
+  if (sp0) sp0.style.display = 'none';
+  if (cp0) cp0.style.display = 'none';
+  if ($('vnc-setbtn')) $('vnc-setbtn').classList.remove('on');
+  if ($('vnc-clipbtn')) $('vnc-clipbtn').classList.remove('on');
   if (!lastFbPointer && ready()) lastFbPointer = toFb();
   fsFake = false;
   try {
@@ -2978,6 +2995,21 @@ function fsExit() {
 }
 
 function auditFs(what) { /* 只在前端记录, 不打扰服务端 */ }
+
+// 兜底: 任何途径进入全屏(含系统手势/键盘)都把浮层收起来, 避免浮层卡在全屏画面里。
+function hideFloatPanels() {
+  const sp = $('set-panel'), cp = $('clip-panel');
+  if (sp && sp.style.display !== 'none') sp.style.display = 'none';
+  if (cp && cp.style.display !== 'none') cp.style.display = 'none';
+  if ($('vnc-setbtn')) $('vnc-setbtn').classList.remove('on');
+  if ($('vnc-clipbtn')) $('vnc-clipbtn').classList.remove('on');
+}
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement) hideFloatPanels();
+});
+document.addEventListener('webkitfullscreenchange', () => {
+  if (document.webkitFullscreenElement) hideFloatPanels();
+});
 
 if ($('vnc-fs')) {
   $('vnc-fs').addEventListener('click', () => { if (!fsOn()) fsEnter(); });
