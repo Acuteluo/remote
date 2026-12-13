@@ -158,19 +158,16 @@ ECS，也不显示流量。旧版只在源码写过地址的用户执行一次 `
 ### 第一次用自己的阿里云 ECS
 
 1. 在 Linux ECS 上[安装并登录 Tailscale](https://tailscale.com/download/linux)，与电脑、手机使用同一网络，三端使用 1.86 或更新版本。
-   确认电脑可通过 OpenSSH 登录服务器，核对主机指纹。使用 root 或能免交互执行
-   `sudo tailscale set` 的用户。用 `ip route show default` 查看公网出口网卡。
-2. 在电脑项目目录运行 **`./install.sh --relay deploy`**，输入地址、SSH 用户和端口、
-   出站单价、网卡名、中继 UDP 端口。确认后生成独立统计密钥，追加仅可读取指定网卡
-   收发字节的公钥，并设置中继端口。管理登录沿用系统 SSH，统计使用标准 known_hosts
-   和独立私钥。脚本不保存登录密码，不修改云安全组或整个网络策略。
-3. 在 ECS 安全组及系统防火墙允许所选 UDP 端口（默认 40000），在
-   [Tailscale 策略](https://tailscale.com/docs/features/peer-relay) 的现有 grants 数组中追加下列对象，
-   将示例地址换成自己的 **Tailscale IP**，src 是桌面电脑，dst 是 ECS。保留已有访问规则。
-
-```json
-{"src":["100.64.0.1"],"dst":["100.64.0.2"],"app":{"tailscale.com/cap/relay":[]}}
-```
+   电脑须能通过 OpenSSH 登录 ECS，首次连接核对主机指纹。使用 root 或允许免交互
+   `sudo tailscale set` 的用户。自动管理防火墙还需相应的管理权限。
+2. 在电脑运行 **`./install.sh --relay deploy`**，填写 ECS 地址，其余按需回车使用默认值。
+   脚本检查两端版本、登录和所属网络，探测出口网卡（多网卡时可改），确认后追加受限统计公钥并启用中继。
+   同一公钥不会重复添加，能读到相同中继端口时跳过设置。统计读取成功才保存个人配置。
+   检测到活动 UFW 或 firewalld 后会单独询问，默认跳过。确认后允许所有来源访问指定 UDP 端口，
+   UFW 限所选网卡，firewalld 作用于所示区域（运行时和永久）。其他防火墙或权限不足时请自行核对。
+3. 在阿里云安全组放行该 UDP 端口（默认 40000），将脚本生成的 JSON 对象追加到
+   [Tailscale 策略](https://tailscale.com/docs/features/peer-relay) 的 `grants` 数组。
+   已配置的项目跳过即可。脚本不会修改云安全组或覆盖网络策略。
 
 4. 手机用移动网络打开桌面时，在电脑运行 `./install.sh --relay check`，查看对应手机那一行。
    `direct` 优先直连，`peer-relay` 后的端点可核对是否为自己的 ECS，`relay` 为 DERP。

@@ -1,10 +1,12 @@
 """本机中继配置和网卡计数。只有命令行 deploy 会修改 ECS。"""
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -172,19 +174,99 @@ def configure(old, deploy):
     ask("port", "SSH 端口", 22, int)
     ask("price", "出站单价（元/GiB）", 0.8, float)
     if deploy:
-        ask("interface", "统计网卡", "eth0")
         ask("udp", "中继 UDP 端口", 40000, int)
     c.setdefault("interface", "eth0")
     c.setdefault("udp", 40000)
-    default_key = "~/.ssh/meow-relay-" + identity(c)
     if deploy:
-        c["key"] = default_key
+        c["key"] = "~/.ssh/meow-relay-" + identity(c)
     else:
         if old and identity(old) != identity(c):
             c.pop("key", None)
         ask("key", "现有受限统计私钥", "~/.ssh/meow_traffic")
     c["enabled"] = True
     return validate(c)
+
+
+def node(status, label):
+    version = status.get("Version", "").split("-")[0]
+    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version) or tuple(map(int, version.split("."))) < (1, 86):
+        raise ValueError(f"{label}需安装 Tailscale 1.86 或更新版本")
+    tailnet = (status.get("CurrentTailnet") or {}).get("Name")
+    ip = next((v for v in status.get("TailscaleIPs") or [] if "." in v), None)
+    if status.get("BackendState") != "Running" or not tailnet or not ip or (status.get("Self") or {}).get("Online") is False:
+        raise ValueError(f"{label}请启动 Tailscale 并完成登录")
+    return str(ipaddress.IPv4Address(ip)), tailnet, version
+
+
+def remote(c, script):
+    return subprocess.check_output(ssh(c, admin=True) + ["sh -se"], input=script, text=True).strip()
+
+
+def inspect_nodes(c):
+    if not shutil.which("tailscale"):
+        raise ValueError("电脑未安装 Tailscale")
+    local = json.loads(subprocess.check_output(["tailscale", "status", "--json"], text=True))
+    src, network, version = node(local, "电脑")
+    # 第一行固定为出口网卡，iproute2 不可用时留空，允许手填。
+    result = remote(c, r"""
+command -v tailscale >/dev/null || { echo 'ECS 未安装 Tailscale' >&2; exit 1; }
+iface=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev") {print $(i+1);exit}}')
+printf 'interface=%s\n' "$iface"
+tailscale status --json
+""")
+    first, _, status = result.partition("\n")
+    server = json.loads(status)
+    dst, other, remote_version = node(server, "ECS")
+    # 新版本优先比较稳定标识，兼容只有 Name 的旧客户端。
+    ids = [item["CurrentTailnet"].get("StableID") for item in (local, server)]
+    if all(ids):
+        network, other = ids
+    if network != other or src == dst:
+        raise ValueError("电脑与 ECS 必须是同一 Tailscale 网络中的两个不同节点")
+    print(f"Tailscale 已登录同一网络：电脑 {version} ({src})，ECS {remote_version} ({dst})")
+    detected = first.partition("interface=")[2]
+    if detected in ("lo", "tailscale0"):
+        detected = ""
+    c["interface"] = input(f"统计网卡 [{detected or '未识别，请填写'}]：").strip() or detected
+    validate(c)
+    c["key"] = "~/.ssh/meow-relay-" + identity(c)
+    return {"src": [src], "dst": [dst], "app": {"tailscale.com/cap/relay": []}}
+
+
+def firewall(c):
+    """只处理已启用的管理器，不启动防火墙，不重载其他规则。"""
+    prefix = "" if c["user"] == "root" else "sudo -n "
+    iface, port = c["interface"], c["udp"]
+    probe = remote(c, f"""
+export LC_ALL=C
+if {prefix}firewall-cmd --state 2>/dev/null | grep -qx running; then
+    zone=$({prefix}firewall-cmd --get-zone-of-interface={iface} 2>/dev/null || true)
+    case "$zone" in ''|'no zone') zone=$({prefix}firewall-cmd --get-default-zone);; esac
+    echo "firewalld $zone"
+elif {prefix}ufw status 2>/dev/null | grep -qx 'Status: active'; then
+    echo ufw
+else
+    echo unknown
+fi
+""")
+    if probe == "ufw":
+        command = f"{prefix}ufw allow in on {iface} to any port {port} proto udp"
+        target = f"UFW 网卡 {iface}"
+    elif re.fullmatch(r"firewalld [a-zA-Z0-9_.-]+", probe):
+        zone = probe.split()[1]
+        target = f"firewalld 区域 {zone}"
+        command = ""
+        for mode in ("", "--permanent "):
+            cmd = f"{prefix}firewall-cmd {mode}--zone={zone}"
+            command += f"{cmd} --query-port={port}/udp || {cmd} --add-port={port}/udp\n"
+    else:
+        print(f"未发现可管理的活动防火墙，未修改规则。请核对 ECS 入站 UDP {port}。")
+        return
+    if input(f"允许在 {target} 对所有来源放行 UDP {port}（已有规则不重复添加）？[y/N] ").lower() != "y":
+        print("未修改系统防火墙，请自行核对。")
+        return
+    print(remote(c, command))
+    print(f"{target} 已处理 UDP {port}，仍需核对云安全组。")
 
 
 def provision(c):
@@ -207,14 +289,17 @@ umask 077
 tailscale status >/dev/null
 mkdir -p "$HOME/.ssh"
 cd "$HOME/.ssh"
-touch authorized_keys
-if grep -Fq '{public[1]}' authorized_keys; then
+if [ -f authorized_keys ] && grep -Fq '{public[1]}' authorized_keys; then
     grep -Fxq '{line}' authorized_keys || {{ echo '公钥已有其他用途，停止部署' >&2; exit 1; }}
 else
     printf '\n%s\n' '{line}' >> authorized_keys
 fi
-{sudo}tailscale set --relay-server-port={c['udp']}
-tailscale ip -4
+if tailscale debug prefs 2>/dev/null | grep -Eq '"RelayServerPort"[[:space:]]*:[[:space:]]*{c['udp']}([^0-9]|$)'; then
+    echo '中继端口已配置，跳过'
+else
+    {sudo}tailscale set --relay-server-port={c['udp']}
+    echo '已设置中继端口'
+fi
 """
     subprocess.run(ssh(c, admin=True) + ["sh -se"], input=script, text=True, check=True)
 
@@ -243,11 +328,13 @@ def main():
     deploy = action == "deploy"
     c = configure(old, deploy)
     if deploy:
+        grant = inspect_nodes(c)
         print(f"将在 {c['user']}@{c['host']}:{c['port']} 添加受限统计公钥并设置 UDP {c['udp']} 中继。")
-        if input("确认已登录同一 Tailscale 网络并允许上述操作？[y/N] ").lower() != "y":
+        if input("确认以上操作？[y/N] ").lower() != "y":
             return
         provision(c)
-        print(f"请放行 UDP {c['udp']} 并按 README 添加中继授权。")
+        print(f"请在云安全组放行 UDP {c['udp']}，将以下对象追加到 Tailscale 策略 grants 数组（已有则跳过）：")
+        print(json.dumps(grant))
     sample = counters(c)
     if sample is None:
         raise SystemExit("读取网卡计数失败，本机原配置未变。请核对主机指纹和密钥；已执行的远端操作不会自动撤销。")
@@ -256,8 +343,12 @@ def main():
             c["legacy_id"] = identity(c)
     if not state_path(c).exists():
         write_json(state_path(c), dict(last_rx=sample[0], last_tx=sample[1], last_seen=time.time()))
-    save(c)
-    print("统计读取成功，已保存个人配置。重新打开设置面板即可。")
+    if old != c:
+        save(c)
+    print("统计读取成功，个人配置已就绪。重新打开设置面板即可。")
+    if deploy:
+        firewall(c)
+        print("手机用移动网络连接桌面后运行 ./install.sh --relay check，核对 peer-relay 端点。")
 
 
 if __name__ == "__main__":
