@@ -380,50 +380,10 @@ def stream_capabilities(ffmpeg_bin="/usr/bin/ffmpeg"):
     }
 
 
-# 服务端排队超过这么久还没发出去的帧, 就别再发了 —— 发出去也是过时画面,
-# 而且会把客户端的播放缓冲越顶越后(延迟越用越大)。400ms ≈ 24 帧@60fps。
-# 注意: 丢的是**预测帧**, 所以和队列满时一样要走"等到下一个关键帧"的安全恢复,
-# 不能只丢一帧了事(H.264/HEVC 的 P 帧缺参考会让手机硬解卡住)。
-MAX_FRAME_AGE_MS = 400
-
-
-def frame_too_old(ts_ms, now_ms, limit_ms=MAX_FRAME_AGE_MS):
-    """这一帧在服务端队列里待了多久, 是否已经超过上限。
-
-    纯函数, 方便单测。ts_ms 是**入队时刻**(服务端时钟), 所以它量的是服务端自己的
-    排队延迟, 不含网络往返和客户端缓冲 —— 那两块由别的地方管。
-    """
-    try:
-        return (int(now_ms) - int(ts_ms)) > int(limit_ms)
-    except (TypeError, ValueError):
-        return False
-
-
-def send_window_bytes(kbps, fps):
-    """内核里允许"还没发出去"的字节数 = 大约一帧。
-
-    原来是固定 32KB: 移动60(3.5M/60) 一帧才 7KB, 等于允许 4 帧堆在内核里;
-    原画120(32M/120) 一帧 33KB, 又比一帧还小。两种都不对。
-    按一帧来算, 内核排队上限就被钉在 ~1 帧, 拥塞时不会额外压出几十毫秒。
-    下限 8KB(小包别太碎), 上限 128KB(高码率档留够突发余量)。
-    """
-    try:
-        per_frame = int(kbps) * 1000 / 8.0 / max(1, int(fps))
-    except (TypeError, ValueError):
-        return 32768
-    return int(max(8192, min(131072, per_frame)))
-
-
-def _apply_send_window(sock, kbps, fps):
-    """把上面算出来的在途预算应用到 socket(不支持就安静跳过)。"""
-    if sock is None or not hasattr(socket, "TCP_NOTSENT_LOWAT"):
-        return
-    try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT,
-                        send_window_bytes(kbps, fps))
-    except OSError:
-        pass
-
+# 帧龄上限: 曾经在这里做过"排队超过 400ms 就丢帧", 但**已撤销** ——
+# 丢预测帧必须等下一个关键帧才能恢复, 而 LAN 档的 GOP 是 4 秒: 网络稍微抖一下就会
+# 误判成"太旧", 然后卡住 4 秒。队列本身已有 4 帧上限 + 丢到关键帧的安全路径,
+# 再由时间戳二次触发只会更糟。要再引入必须先把 GOP 降到 1 秒以内。
 
 def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
                      preset="mobile60", vaapi=True, vaapi_dev="/dev/dri/renderD128",
@@ -1095,9 +1055,10 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
 
     try:
         ws.sock.settimeout(20)
-        # 在途预算按"一帧"算(见 send_window_bytes); 切档时 _capture_loop 会重算。
-        _init_preset = PRESETS.get(cur_preset, PRESETS["mobile60"])
-        _apply_send_window(ws.sock, _init_preset["kbps"], _init_preset["fps"])
+        # 在途预算固定 32KB(按一帧算的实验已撤销: 低码率档压到 8KB 后发送更频繁地
+        # 阻塞, 反而更容易抖; 这条要改必须先在真实弱网上量过)
+        if hasattr(socket, "TCP_NOTSENT_LOWAT"):
+            ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, 32768)
         ws.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
     except OSError:
         pass
@@ -1211,8 +1172,6 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 kms=use_kms, kms_bin=KMS_FFMPEG,
                 codec="hevc" if use_hevc else "h264",
             )
-            # 切档后码率变了 -> 在途预算跟着变(一帧的大小不同)
-            _apply_send_window(ws.sock, PRESETS.get(pr, PRESETS["mobile60"])["kbps"], fps)
             try:
                 # stderr 必须丢弃(DEVNULL): 以前用 PIPE 但从未读取, 日志一满 64KB 管道就会把 ffmpeg 卡死
                 # preexec_fn=_set_pdeathsig: 父进程意外崩溃时内核自动清理子 ffmpeg, 绝不留孤儿进程
@@ -1327,20 +1286,12 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     continue
                 # 已到最低档仍积压时，只发每秒的关键帧让链·排空。
                 # 丢过预测帧后，即使反馈好转也必须等下一关键帧再恢复。
-                now_ms = int(time.time() * 1000)
                 if ftype == FRAME_KEY:
                     wait_key = False
                 elif ftype == FRAME_DELTA:
                     with cfg_lock:
                         wait_key = wait_key or _eco_congested(state, time.monotonic())
                     if wait_key:
-                        continue
-                    if frame_too_old(ts_ms, now_ms):
-                        # 排队太久: 丢掉这一帧以及后续预测帧, 等下一个关键帧干净恢复。
-                        # 不这么做的话, 拥塞时会把"过时的画面"一帧帧发出去, 延迟只增不减。
-                        wait_key = True
-                        with cfg_lock:
-                            state["drop_win"] += 1
                         continue
                 ws.send_started = time.monotonic()
                 try:

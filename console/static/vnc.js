@@ -56,7 +56,7 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    // 双线性降采样, 细笔画被平均掉 → 文字发虚。用 SVG feConvolveMatrix 在 GPU 上
                    // 补回约一半的对比度(离线标定: SSIM 0.9935→0.9967, 边缘能量 26.5→27.9,
                    // 理想值是 27.5)。码率/分辨率都不用动。
-                   sharpen: true,
+                   sharpen: false,   // 默认关: 合成阶段滤镜在手机上会掉帧, 见 vnc.html
                    bgKeep: false,     // 切后台时保持连接
                    fsWheel: false,    // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
                    engine: 'stream',  // 默认硬件加速 H.264 极速流(不支持时自动回退 VNC)
@@ -2480,7 +2480,7 @@ $('set-padh').value = S.padH;
 $('set-hints').checked = S.hints;
 $('set-smartkb').checked = S.smartKb !== false;
 $('set-awake').checked = S.keepAwake;
-$('set-sharpen').checked = S.sharpen !== false;
+$('set-sharpen').checked = S.sharpen === true;
 applySharpen();
 $('set-bgkeep').checked = S.bgKeep;
 applyTypeUI();
@@ -2866,7 +2866,7 @@ async function applyAwake(notify = false) {
 applyAwake();
 // 画面锐化(合成阶段 3x3 反锐化, 见 vnc.html 的 #meow-usm)
 function applySharpen() {
-  document.body.classList.toggle('no-sharpen', S.sharpen === false);
+  document.body.classList.toggle('sharpen', S.sharpen === true);
 }
 $('set-sharpen').addEventListener('change', (e) => {
   S.sharpen = !!e.target.checked;

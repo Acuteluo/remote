@@ -5,9 +5,11 @@
 // 离线标定(2880→1236, 双线性 vs 理想 lanczos): SSIM 0.9935→0.9967, 边缘能量 26.5→27.9
 // (理想 27.5), 所以强度取 a≈0.5。
 //
-// 必须守住两点:
+// 必须守住三点:
 //   1. 核权重之和 = 1 —— 否则整体亮度/偏色会变(这是最容易写错的地方);
-//   2. 滤镜真的被 CSS 引用, 且有关闭开关(性能敏感设备要能退)。
+//   2. 滤镜只在 body.sharpen 时生效(**默认关闭**): 实测这个合成阶段滤镜会让手机
+//      合成器对大画布走软件路径, 120fps 下掉帧, "变卡"比"锐一点"更难受;
+//   3. 设置面板必须有开关, 打开才挂 filter。
 const fs = require('fs');
 const assert = require('assert');
 const path = require('path');
@@ -35,12 +37,14 @@ assert(Math.abs(w[0] - w[1] / 2) < 1e-9, '对角权重应约为四邻的一半(3
 assert(Math.abs(c - 1.375) < 0.05, `中心权重 ${c} 偏离标定好的 1.375 太多`);
 
 // 4) CSS 真的引用了它, 并且有关闭开关
-assert(/#screen \.stream-media \{ filter: url\(#meow-usm\); \}/.test(html), 'CSS 没引用锐化滤镜');
-assert(/body\.no-sharpen #screen \.stream-media \{ filter: none; \}/.test(html), '缺少关闭锐化的 CSS 开关');
+assert(/body\.sharpen #screen \.stream-media \{ filter: url\(#meow-usm\); \}/.test(html),
+  '锐化必须是 body.sharpen 才生效(默认关)');
+assert(!/^\s*#screen \.stream-media \{[^}]*filter: url\(#meow-usm\)/m.test(html),
+  '不能无条件给 .stream-media 挂 filter —— 那会在手机上掉帧');
 
 // 5) 默认开启 + 有关闭入口(性能敏感的机器要能退)
-assert(/sharpen: true/.test(js), '默认应开启锐化');
-assert(/set-sharpen/.test(js) && /no-sharpen/.test(js), '缺少设置项与开关实现');
+assert(/sharpen: false/.test(js), '锐化默认必须关闭(掉帧风险)');
+assert(/set-sharpen/.test(js) && /classList\.toggle\('sharpen'/.test(js), '缺少设置项与开关实现');
 assert(/id="set-sharpen"/.test(html), '设置面板缺少锐化复选框');
 
 console.log(`PASS: sharpen_filter_check (核和=${sum}, 中心=${c}, 强度 a≈0.5)`);
