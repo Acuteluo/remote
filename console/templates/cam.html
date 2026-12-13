@@ -101,7 +101,7 @@
   body.cam-fs .cam-wrap.portrait.showui .cam-rotate,
   .cam-wrap:fullscreen.portrait.showui .cam-rotate{opacity:1}
   .cam-hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
-            color:#8b98a5;font-size:14px;text-align:center;padding:20px;line-height:1.7}
+            color:var(--dim);font-size:14px;text-align:center;padding:20px;line-height:1.7}
 
   /* ---- 控制面板 ----
      开关用和设置面板同一种(原生 checkbox + accent-color), 但大一号好点。
@@ -133,7 +133,7 @@
   .cam-level.warm i{background:var(--warn)}
   .cam-level.hot i{background:var(--bad)}
   .cam-level.dead i{background:#64748b}
-  .cam-db{font:12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#9fb3c8;
+  .cam-db{font:12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dim);
     min-width:64px;text-align:right;font-variant-numeric:tabular-nums}
   /* "画面/声音是多少秒以前的" —— 实时读数 */
   .cam-lag{color:var(--dim);font-size:12.5px;gap:16px}
@@ -152,7 +152,7 @@
   .cam-row button:active{background:#1e2833}
   .rec-dot{color:#ff6b6b;font-size:12px;white-space:nowrap;animation:cam-blink 1.5s infinite}
   @keyframes cam-blink{50%{opacity:.3}}
-  .cam-note{margin-top:10px;font-size:12.5px;color:#7d8894;line-height:1.75}
+  .cam-note{margin-top:10px;font-size:12.5px;color:var(--dim);line-height:1.75}
   .cam-err{color:#ff8a8a}
 </style>
 </head>

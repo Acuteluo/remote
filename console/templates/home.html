@@ -94,6 +94,36 @@
     </div>
   </div>
 
+  <section class="card traffic" data-card="traffic" id="traffic" hidden>
+    <h3>服务器流量 <span class="h3r" id="tr-status"></span></h3>
+    <div class="tr-body">
+      <div class="tr-tabs" role="group" aria-label="流量范围">
+        <button data-view="minutes">近一小时</button>
+        <button data-view="hours">按小时</button>
+        <button data-view="days">近七天</button>
+      </div>
+      <div class="tr-range">
+        <button id="tr-prev" aria-label="上一时段">‹</button>
+        <strong id="tr-period"></strong>
+        <button id="tr-next" aria-label="下一时段">›</button>
+      </div>
+      <div class="tr-totals" role="group" aria-label="选择流量方向">
+        <button id="tr-tx" aria-pressed="true">↑ 出站 <b>—</b></button>
+        <button id="tr-rx" aria-pressed="false">↓ 入站 <b>—</b></button>
+      </div>
+      <div class="tr-caption"><span id="tr-kind"></span><span id="tr-cost"></span></div>
+      <div id="tr-plot">
+        <svg id="tr-svg" width="100%" height="155" aria-hidden="true"></svg>
+        <input id="tr-select" type="range" min="0" max="59" aria-label="查看时段明细">
+      </div>
+      <div id="tr-detail">
+        <span id="tr-value"></span>
+        <button id="tr-open">查看分时 ›</button>
+      </div>
+      <div class="note" id="tr-note"></div>
+    </div>
+  </section>
+
   <div class="card" data-card="power" style="margin-top:10px">
     <h3>电源控制</h3>
     <div class="power">
@@ -146,5 +176,6 @@
 
 <script src="/static/link-state.js"></script>
 <script src="/static/home.js"></script>
+<script src="/static/traffic.js"></script>
 </body>
 </html>

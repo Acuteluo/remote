@@ -42,6 +42,7 @@ function connect() {
     ws.onclose = null;
     try { ws.close(); } catch (e) {}
   }
+  statusEl.className = 'host';
   statusEl.textContent = '连接中…';
   const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/term`);
   ws = socket;
@@ -50,6 +51,7 @@ function connect() {
     if (ws !== socket) return;
     connect._retry = 0;
     // 不写死家目录: 换台机器/换个用户就错了。bash 起来后自己会打印提示符, 这里不用多说。
+    statusEl.className = 'host ok';
     statusEl.textContent = '已连接';
     doFit(true);
     term.focus();
@@ -66,6 +68,7 @@ function connect() {
         const msg = JSON.parse(e.data);
         if (msg.t === 'err') {
           if (window.LoadTip) LoadTip.fail('终端就绪', msg.d || '终端启动失败');
+          statusEl.className = 'host bad';
           statusEl.textContent = msg.d || '终端启动失败';
           term.write('\r\n' + statusEl.textContent + '\r\n');
           return;
@@ -78,6 +81,7 @@ function connect() {
     if (ws !== socket) return;
     ws = null;
     if (connect._leaving) return;
+    statusEl.className = 'host bad';
     statusEl.textContent = '连接断开';
     if (!document.hidden) {
       const n = connect._retry || 0;
@@ -87,7 +91,9 @@ function connect() {
     }
   };
   socket.onerror = () => {
-    if (ws === socket) statusEl.textContent = '连接出错';
+    if (ws !== socket) return;
+    statusEl.className = 'host bad';
+    statusEl.textContent = '连接出错';
   };
 }
 

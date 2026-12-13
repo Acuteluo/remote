@@ -157,8 +157,16 @@ def traffic_snapshot():
                "total_tx": st["total_tx"], "total_rx": st["total_rx"],
                "rate_kbps": round(rate, 1), "price": cfg["price"],
                "today_cost": round(st["day_tx"] / (1024 ** 3) * cfg["price"], 3)}
-        _TRAFFIC_CACHE.update({"at": now, "val": val})
+        _TRAFFIC_CACHE.update(at=now, val=val, raw=cur)
         return val
+
+
+def sample_traffic():
+    """采样线程独占计数读取。原始计数和配置仅在本机用于区分服务器与重置。"""
+    snapshot = traffic_snapshot()
+    if not snapshot.get("ok"):
+        return None, snapshot, None
+    return _TRAFFIC_CACHE["cfg"], snapshot, _TRAFFIC_CACHE["raw"]
 
 
 def configure(old, deploy):

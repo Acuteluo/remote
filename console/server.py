@@ -39,7 +39,7 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 TEMPLATE_DIR = os.path.join(BASE_DIR, "templates")
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
-from meow_relay import traffic_snapshot
+import traffic_history
 try:
     import stream_engine as STREAM_ENGINE
 except Exception:
@@ -5632,10 +5632,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- GET
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
-        if path == "/api/traffic":
-            # 服务器公网流量(只读 SSH 计数, 不走云 API)
-            self._json(traffic_snapshot())
-            return
         if path == "/api/path":
             # 这条连接是直连 / peer relay / DERP —— 前端用它选默认档位与缓冲
             self._json(link_path_info(self))
@@ -5668,6 +5664,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if not user:
             self._redirect("/login")
+            return
+        if path in ("/api/traffic", "/api/traffic/history"):
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query) if path.endswith("/history") else None
+            self._json(traffic_history.response(params), extra={"Cache-Control": "no-store"})
             return
         # 本地扩展的私有路由(比如 /dsh)先接; 没扩展时这里等于不存在。
         if LOCAL_EXTRAS and LOCAL_EXTRAS.handle_route(path, self):
@@ -6494,6 +6494,7 @@ def main():
         except Exception:
             pass
     threading.Thread(target=_warm, daemon=True).start()
+    traffic_history.start(audit)
     # 后台巡检 x11vnc 的遗留客户端(手机锁屏/切网留下的半死连接会拖慢所有人)。
     # **只在正式实例里跑**: 巡检读的是全局的 `ss -tn`(看到的是真实 x11vnc 的客户端),
     # 而隔离测试实例只登记自己的桥接 —— 两边一对比必然"多出来", 会误判成遗留连接

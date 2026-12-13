@@ -30,11 +30,12 @@ function isCollapsedEl(el) {
 // (config.json 的 collapsed), 和主题色/背景一样属于"这台电脑的偏好" ——
 // 换台设备打开也一致, 不会每次都重置。
 const COLLAPSED = {};              // 卡片 id -> true(已折叠)
-let collapsedLoaded = false;
 
 function applyCollapsed() {
   document.querySelectorAll('.card[data-card]').forEach((card) => {
-    card.classList.toggle('collapsed', !!COLLAPSED[card.dataset.card]);
+    const folded = !!COLLAPSED[card.dataset.card];
+    card.classList.toggle('collapsed', folded);
+    card.querySelector('.fold')?.setAttribute('aria-expanded', String(!folded));
   });
 }
 function saveCollapsed() {
@@ -57,13 +58,15 @@ function initFold() {
     // SVG 的盒子边界就是墨迹边界, 居中 = 所见即所得。
     b.innerHTML = '<svg width="10" height="6" viewBox="0 0 10 6" aria-hidden="true">' +
       '<path d="M0 0h10L5 6z" fill="currentColor"/></svg>';
+    b.setAttribute('aria-expanded', 'true');
     const toggle = () => {
       const id = card.dataset.card;
       const now = !card.classList.contains('collapsed');
       card.classList.toggle('collapsed', now);
+      b.setAttribute('aria-expanded', String(!now));
       if (now) COLLAPSED[id] = true; else delete COLLAPSED[id];
       saveCollapsed();
-      if (!now && lastSnap) render(lastSnap);
+      if (!now && lastSnap) render(lastSnap, false);
     };
     b.addEventListener('click', (e) => { e.stopPropagation(); toggle(); });
     // 整行都能点 —— 手机上 18px 的三角太小了。标题里没有别的可点元素, 不会误触。
@@ -83,10 +86,9 @@ fetch('/api/config', { cache: 'no-store' })
     if (c && typeof c === 'object') {
       for (const k of Object.keys(c)) if (c[k]) COLLAPSED[k] = true;
     }
-    collapsedLoaded = true;
     applyCollapsed();
   })
-  .catch(() => { collapsedLoaded = true; });
+  .catch(() => {});
 // 进主页的加载进度: 页面 -> 状态通道 -> 首屏数据(见 loadtip.js)
 if (window.LoadTip) LoadTip.start(['页面', '样式', '状态通道', '首屏数据', '曲线']);
 
@@ -108,6 +110,7 @@ function connect() {
     if (ws !== socket) return;
     ws = null;
     if (connect._leaving) return;
+    delete $('clock').dataset.host;
     $('clock').textContent = '连接断开, 重连中…';
     if (!document.hidden) {
       const n = connect._retry || 0;
@@ -136,15 +139,26 @@ window.addEventListener('pagehide', () => {
   if (ws) { const old = ws; ws = null; try { old.onclose = null; old.close(); } catch (e) {} }
 });
 
+// 手机从浏览器前进/后退缓存恢复时，脚本不会重新执行。
+window.addEventListener('pageshow', (e) => {
+  if (!e.persisted) return;
+  connect._leaving = false;
+  connect._retry = 0;
+  connect();
+});
+
 function barClass(p) { return p > 90 ? 'crit' : p > 70 ? 'hot' : ''; }
 
 let firstPaint = false;
-function render(s) {
+function render(s, newSample = true) {
   lastSnap = s;
   if (!firstPaint) { firstPaint = true; if (window.LoadTip) LoadTip.step('首屏数据'); }
   // Peer Relay 标签较宽，优先留出完整的时分秒。
   const peerRelay = $('link-state')?.dataset.path === 'peer-relay';
-  $('clock').textContent = peerRelay ? `${s.time} · 在线` : `${s.host} · ${s.time} · 在线`;
+  const clock = $('clock');
+  const host = peerRelay ? '' : (s.host || '');
+  if (clock.dataset.host !== host) clock.dataset.host = host;
+  clock.textContent = s.time;
 
   // 异常告警: 阈值判断在服务端(Collector.alerts), 这里只管显示。
   // 没告警时也渲染一条绿色的 —— 否则"一切正常"和"功能坏了"分不清。
@@ -184,63 +198,20 @@ function render(s) {
       s.vnc_clients > 2 ? 'bad' : s.vnc_clients > 1 ? 'warn' : 'ok']);
   }
   chips.push(['在线时长', fmtUp(s.uptime || 0), '']);
-  setHtml($('chips'), chips.map(([k, v, c]) =>
-    `<span class="chip ${c}">${k} <b>${v}</b></span>`).join(''));
+  renderChips(chips);
 
-  // CPU
-  if (s.cpu) {
-    $('cpu-total').textContent = s.cpu.total.toFixed(1);
-    $('cpu-bar').style.width = Math.min(100, s.cpu.total) + '%';
-    $('cpu-bar').className = barClass(s.cpu.total);
-    const cores = $('cpu-cores');
-    const list = s.cpu.cores || [];
-    const ci = s.cpu_info || {};
-    // 大小核分组: 内核在 /sys/devices/cpu_core|cpu_atom 里给了划分(P 核在前)。
-    // 分成两段画, 上面标一行小字, 一眼能看出"是哪个核在忙"。
-    const pn = ci.p || 0, en = ci.e || 0;
-    if (cores.childElementCount !== list.length + (pn && en ? 2 : 0)) {
-      let html = '';
-      if (pn && en) {
-        html += '<div class="grp">P 核（性能核）× ' + pn + '</div>';
-        html += list.slice(0, pn).map(() => '<div class="c"></div>').join('');
-        html += '<div class="grp">E 核（能效核）× ' + en + '</div>';
-        html += list.slice(pn).map(() => '<div class="c"></div>').join('');
-      } else {
-        html += list.map(() => '<div class="c"></div>').join('');
-      }
-      cores.innerHTML = html;
-    }
-    const cells = [...cores.querySelectorAll('.c')];
-    cells.forEach((el, i) => {
-      const v = Math.max(0, Math.min(100, list[i] || 0));
-      el.textContent = v.toFixed(0);
-      // 热力图: 越忙底色越亮, 80% 以上转黄/红
-      el.style.background = v < 5 ? 'rgba(77,163,255,.07)'
-        : v < 20 ? 'rgba(77,163,255,.22)'
-        : v < 50 ? 'rgba(77,163,255,.40)'
-        : v < 80 ? 'rgba(255,180,84,.48)' : 'rgba(255,107,107,.58)';
-      el.className = 'c' + (v >= 50 ? ' hi' : '');
-      el.title = 'cpu' + i + '  ' + v.toFixed(1) + '%';
-    });
-    hist.push(cpuT); if (hist.length > 120) hist.shift();
-    drawHist();
+  // 折叠时继续采样，展开重绘旧快照时不重复计入历史。
+  if (s.cpu && newSample) {
+    hist.push(cpuT);
+    if (hist.length > 120) hist.shift();
   }
-  if (s.load) $('load').textContent = s.load.join(' / ');
-  // CPU 身份信息: 型号、线程数、大小核划分、当前频率、负载折算
-  const ci = s.cpu_info || {};
-  if (ci.model) $('cpu-model').textContent = ci.model.replace(/Intel\(R\) |Core\(TM\) |CPU /g, '');
-  const topo = [];
-  if (ci.threads) topo.push(ci.threads + ' 线程');
-  if (ci.p && ci.e) topo.push(ci.p + 'P + ' + ci.e + 'E');
-  $('cpu-topo').textContent = topo.join(' · ');
-  if (s.load && s.load.length && ci.threads) {
-    // 负载要除以核数才有意义: 18 核上 11 的负载其实才 6 成
-    const l = s.load[0] / ci.threads * 100;
-    $('load-pct').textContent = l.toFixed(0) + '%（按 ' + ci.threads + ' 线程折算）';
+  const model = $('cpu-model');
+  if (s.cpu_info?.model) {
+    const name = s.cpu_info.model.replace(/Intel\(R\) |Core\(TM\) |CPU /g, '');
+    if (model.textContent !== name) model.textContent = name;
   }
-  if (ci.mhz) {
-    $('cpu-mhz').textContent = ci.mhz + ' MHz' + (ci.mhz_max ? ' / 最高 ' + ci.mhz_max : '');
-  }
+  if (!isCollapsedEl(model)) renderCpu(s);
+  else if (s.cpu) markChartReady();
 
   // 内存
   if (s.mem && s.mem.total) {
@@ -260,7 +231,7 @@ function render(s) {
     const temps = (s.temps || []).slice(0, 8);
     setHtml(tempsEl, temps.map(([n, v]) => {
       const c = v > 85 ? 'bad' : v > 70 ? 'warn' : '';
-      return `<div class="kv"><span class="d">${n}</span><span style="color:var(--${c || 'fg'})">${v}°C</span></div>`;
+      return `<div class="kv"><span class="d">${esc(n)}</span><span style="color:var(--${c || 'fg'})">${v}°C</span></div>`;
     }).join('') || '<div class="kv d">无传感器数据</div>');
   }
 
@@ -278,7 +249,7 @@ function render(s) {
         '</span></div>'
       : '';
     setHtml(netEl, wifiRow + ((s.net || []).slice(0, 6).map(n =>
-      `<div class="kv"><span class="d">${n.if}</span><span>↓${fmtRate(n.rx)} ↑${fmtRate(n.tx)}</span></div>`
+      `<div class="kv"><span class="d">${esc(n.if)}</span><span>↓${fmtRate(n.rx)} ↑${fmtRate(n.tx)}</span></div>`
     ).join('') || '<div class="kv d">无网卡数据</div>'));
   }
 
@@ -287,7 +258,7 @@ function render(s) {
   if (!isCollapsedEl(disksEl)) {
     setHtml(disksEl, (s.disks || []).map(d => {
       const used = d.total - d.free, p = d.total ? 100 * used / d.total : 0;
-      return `<div class="kv"><span class="d">${d.mp}</span><span>${fmtB(used)} / ${fmtB(d.total)} (${p.toFixed(0)}%)</span></div>
+      return `<div class="kv"><span class="d">${esc(d.mp)}</span><span>${fmtB(used)} / ${fmtB(d.total)} (${p.toFixed(0)}%)</span></div>
         <div class="bar"><i class="${barClass(p)}" style="width:${p}%"></i></div>`;
     }).join('') || '<div class="kv d">无挂载</div>');
   }
@@ -300,7 +271,7 @@ function render(s) {
       const bi2 = battInfo(s.battery);
       bg += `<div class="kv"><span class="d">电池</span><span title="内核原始状态: ${
         esc(s.battery.status)}${s.battery.ac == null ? '' : ' · 电源' + (s.battery.ac ? '已接' : '未接')}">` +
-        `${s.battery.cap}% · ${bi2.text}` +
+        `${s.battery.cap}% · ${esc(bi2.text)}` +
         (s.battery.watts != null ? ` · ${s.battery.watts.toFixed(1)}W` : '') + '</span></div>';
     }
     if (s.gpu) bg += `<div class="kv"><span class="d">核显频率</span><span>${s.gpu.cur} / ${s.gpu.max} MHz</span></div>`;
@@ -351,8 +322,84 @@ function render(s) {
   if (!isCollapsedEl(peersEl)) {
     setHtml(peersEl, (s.peers || []).map(p =>
       `<div class="kv"><span><i class="dot ${p.online ? 'on' : 'off'}"></i>${esc(p.host)}${p.self ? ' (本机)' : ''}</span>
-       <span class="d">${p.ip} · ${esc(p.os)}</span></div>`
+       <span class="d">${esc(p.ip)} · ${esc(p.os)}</span></div>`
     ).join('') || '<div class="kv d">tailscale 未运行</div>');
+  }
+}
+
+// 网速每秒变化，只改有变化的文字，保留其他指标节点。
+function renderChips(items) {
+  const box = $('chips');
+  items.forEach(([label, value, level], i) => {
+    let chip = box.children[i];
+    if (!chip) {
+      chip = document.createElement('span');
+      const number = document.createElement('b');
+      number.appendChild(document.createTextNode(''));
+      chip.append(document.createTextNode(''), number);
+      box.appendChild(chip);
+    }
+    const cls = 'chip ' + level;
+    if (chip.className !== cls) chip.className = cls;
+    if (chip.firstChild.data !== label + ' ') chip.firstChild.data = label + ' ';
+    const text = chip.lastChild.firstChild;
+    if (text.data !== value) text.data = value;
+  });
+  while (box.childElementCount > items.length) box.lastElementChild.remove();
+}
+
+function renderCpu(s) {
+  if (s.cpu) {
+    $('cpu-total').textContent = s.cpu.total.toFixed(1);
+    $('cpu-bar').style.width = Math.min(100, s.cpu.total) + '%';
+    $('cpu-bar').className = barClass(s.cpu.total);
+    const cores = $('cpu-cores');
+    const list = s.cpu.cores || [];
+    const ci = s.cpu_info || {};
+    // 大小核分组: 内核在 /sys/devices/cpu_core|cpu_atom 里给了划分(P 核在前)。
+    // 分成两段画, 上面标一行小字, 一眼能看出"是哪个核在忙"。
+    const pn = ci.p || 0, en = ci.e || 0;
+    if (cores.childElementCount !== list.length + (pn && en ? 2 : 0)) {
+      let html = '';
+      if (pn && en) {
+        html += '<div class="grp">P 核（性能核）× ' + pn + '</div>';
+        html += list.slice(0, pn).map(() => '<div class="c"></div>').join('');
+        html += '<div class="grp">E 核（能效核）× ' + en + '</div>';
+        html += list.slice(pn).map(() => '<div class="c"></div>').join('');
+      } else {
+        html += list.map(() => '<div class="c"></div>').join('');
+      }
+      cores.innerHTML = html;
+    }
+    cores.querySelectorAll('.c').forEach((el, i) => {
+      const v = Math.max(0, Math.min(100, list[i] || 0));
+      if (el._load === v) return;
+      el._load = v;
+      el.textContent = v.toFixed(0);
+      // 热力图: 越忙底色越亮, 80% 以上转黄/红
+      el.style.background = v < 5 ? 'rgba(77,163,255,.07)'
+        : v < 20 ? 'rgba(77,163,255,.22)'
+        : v < 50 ? 'rgba(77,163,255,.40)'
+        : v < 80 ? 'rgba(255,180,84,.48)' : 'rgba(255,107,107,.58)';
+      el.className = 'c' + (v >= 50 ? ' hi' : '');
+      el.title = 'cpu' + i + '  ' + v.toFixed(1) + '%';
+    });
+    drawHist();
+  }
+  if (s.load) $('load').textContent = s.load.join(' / ');
+  // CPU 身份信息: 型号、线程数、大小核划分、当前频率、负载折算
+  const ci = s.cpu_info || {};
+  const topo = [];
+  if (ci.threads) topo.push(ci.threads + ' 线程');
+  if (ci.p && ci.e) topo.push(ci.p + 'P + ' + ci.e + 'E');
+  $('cpu-topo').textContent = topo.join(' · ');
+  if (s.load && s.load.length && ci.threads) {
+    // 负载要除以核数才有意义: 18 核上 11 的负载其实才 6 成
+    const l = s.load[0] / ci.threads * 100;
+    $('load-pct').textContent = l.toFixed(0) + '%（按 ' + ci.threads + ' 线程折算）';
+  }
+  if (ci.mhz) {
+    $('cpu-mhz').textContent = ci.mhz + ' MHz' + (ci.mhz_max ? ' / 最高 ' + ci.mhz_max : '');
   }
 }
 
@@ -411,12 +458,16 @@ function battInfo(b) {
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 function esc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, (c) => ESC_MAP[c]); }
 
-let histDrawn = false;
+let chartReady = false;
+function markChartReady() {
+  if (chartReady) return;
+  chartReady = true;
+  if (window.LoadTip) LoadTip.step('曲线');
+}
 function drawHist() {
   const cv = $('cpu-hist');
-  if (!cv || isCollapsedEl(cv)) return;
   const ctx = cv.getContext('2d');
-  if (!histDrawn) { histDrawn = true; if (window.LoadTip) LoadTip.step('曲线'); }
+  markChartReady();
   const W = cv.width, H = cv.height;
   ctx.clearRect(0, 0, W, H);
   if (hist.length < 2) return;
