@@ -50,6 +50,20 @@
 > 关键前提是 `-r` 把输出帧率钉死（kmsgrab 自己的 `-framerate` 对 90 会跑到 428fps），
 > 以及 codec Level 必须跟着抬到 6.1，否则浏览器会拒掉解码配置。
 
+### 摄像头采集：HEVC + Opus（能 265 就 265）
+
+`/cam` 的高清通道（`/ws/cam-stream`）原来固定 H.264，现在跟远程桌面用同一套判断：
+
+- **视频**：前端先 `VideoDecoder.isConfigSupported('hvc1.1.6.L120.90')`（400ms 超时），
+  通过才在 URL 上带 `codec=hevc`；服务端再确认 `probe_hevc` 通过才用 `hevc_vaapi`。
+  回退链 **HEVC(vaapi) → H.264(vaapi) → libx264**，任何一环失败都不会黑屏。
+  软件兜底**不碰 HEVC**——libx265 在 1080p/30 追不上实时，加了只会每轮多等 4 秒超时。
+- **音频**：麦克风同样探测 Opus（64k vs PCM 384k），解不了/服务端没 libopus 自动退回 PCM。
+- fMP4 通道下 HEVC 必须打 `hvc1` 标签，否则浏览器不认；codec Level 复用桌面那条规则。
+
+实测：`hevc_vaapi` 在 `/dev/video0` 上 2 秒出 39 帧（含关键帧），正常。
+`console/tests/cam_codec_check.py` 守住命令构造与前端协商。
+
 ### 音频 Opus（可选通道，默认仍是 PCM）
 
 PCM 是 24kHz 单声道 16bit = **384kbps**；语音用 Opus 64k 就够，弱网下差 5 倍。

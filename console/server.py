@@ -2253,6 +2253,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             ping_every=CAM_PING_EVERY,
                             io_timeout=CAM_IO_TIMEOUT,
                             audit_fn=audit,
+                            # 客户端声明能解 HEVC 才请求("能265就265"); 服务端没硬编或
+                            # 启动失败会自己退回 h264 -> libx264, 不会黑屏。
+                            codec=(g("codec") or "h264"),
                         )
         else:
             self._html(404, "<h1>404</h1>")

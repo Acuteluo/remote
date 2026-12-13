@@ -1845,7 +1845,7 @@ def probe_cam_max_fps(dev, size="1280x720"):
 
 def build_cam_h264_attempts(ffmpeg_bin, dev, size="640x480", fps=15,
                             fmt="annexb", vaapi=True, input_fps=30,
-                            vaapi_dev="/dev/dri/renderD128"):
+                            vaapi_dev="/dev/dri/renderD128", codec="h264"):
     """构建摄像头 H.264 硬件编码命令候选列表(优先 USB MJPEG 输入省带宽, 兜底原生格式)。
 
     复用远程桌面的 Intel VAAPI High Profile VBR / libx264 zerolatency 管线,
@@ -1861,19 +1861,25 @@ def build_cam_h264_attempts(ffmpeg_bin, dev, size="640x480", fps=15,
     buf_br = max(200, br)
     gop = max(fps, min(120, fps * 2))
 
+    # HEVC 只在 VAAPI 分支里做: 软件 libx265 在 1080p/30fps 上追不上实时, 加进来只会
+    # 让每轮尝试多等 4 秒超时才回退 —— 宁可软件兜底直接给 h264。
+    hevc = bool(codec == "hevc" and vaapi)
     if fmt == "fmp4":
         mux = ["-f", "mp4",
                "-movflags", "empty_moov+default_base_moof+frag_every_frame",
-               "-flush_packets", "1", "-"]
+               "-flush_packets", "1"]
+        if hevc:
+            mux += ["-tag:v", "hvc1"]     # HEVC 在 MP4 里必须是 hvc1, 否则浏览器不认
+        mux += ["-"]
     else:
-        mux = ["-f", "h264", "-flush_packets", "1", "-"]
+        mux = ["-f", "hevc" if hevc else "h264", "-flush_packets", "1", "-"]
 
     if vaapi:
         enc = [
             "-vaapi_device", vaapi_dev,
             "-vf", "format=nv12,hwupload",
-            "-c:v", "h264_vaapi",
-            "-profile:v", "high",
+            "-c:v", "hevc_vaapi" if hevc else "h264_vaapi",
+            "-profile:v", "main" if hevc else "high",
             "-rc_mode", "VBR",
             "-quality", "1",
             "-sei", "0",
@@ -1914,7 +1920,7 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
                        cam_lock, cam_session, cam_release_fn,
                        cam_auto_exposure_fn, x_env_fn, page_seen,
                        viewer_timeout=20.0, ping_every=8.0,
-                       io_timeout=10.0, audit_fn=None):
+                       io_timeout=10.0, audit_fn=None, codec="h264"):
     """摄像头 H.264 极速流 (/ws/cam-stream):
     与 /ws/cam (MJPEG) 共享同一把独占摄像头锁(cam_lock/cam_session),
     保证切模式、切分辨率、切摄像头、刷新页面绝不出现 Device or resource busy;
@@ -1940,16 +1946,24 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
         if cam_auto_exposure_fn:
             cam_auto_exposure_fn(dev)
         last_err = ""
-        attempts = build_cam_h264_attempts(
-            ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=vaapi_ok
-        )
-        # 若 VAAPI 启动失败, 自动补一组 libx264 兜底
+        # 回退链: HEVC(VAAPI) -> H.264(VAAPI) -> libx264。
+        # 摄像头是小画面, HEVC 同码率下细节更好, 而且这里不涉及帧率/延迟取舍
+        # (摄像头最高 30~60fps), 属于"能上就上"。
+        hevc_ok, _hevc_msg = probe_hevc(ffmpeg_bin) if vaapi_ok else (False, "")
+        want_hevc = bool(codec == "hevc" and vaapi_ok and hevc_ok)
+        plan = []                                  # [(cmd, codec_name, vaapi)]
+        if want_hevc:
+            plan += [(c, "hevc", True) for c in build_cam_h264_attempts(
+                ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=True, codec="hevc")]
         if vaapi_ok:
-            attempts.extend(build_cam_h264_attempts(
-                ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=False
-            ))
+            plan += [(c, "h264", True) for c in build_cam_h264_attempts(
+                ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=True)]
+        plan += [(c, "h264", False) for c in build_cam_h264_attempts(
+            ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=False)]
+        attempts = [c for c, _n, _v in plan]
 
         used_vaapi = vaapi_ok
+        used_codec = "h264"
         first_item = None
         for idx, cmd in enumerate(attempts):
             try:
@@ -1980,7 +1994,7 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
 
             if first_item is not None:
                 proc = p
-                used_vaapi = ("h264_vaapi" in cmd)
+                _c, used_codec, used_vaapi = plan[idx]
                 # 后台持续排空 stderr, 防止长时间采集写满 64KB 管道导致 ffmpeg 阻塞
                 def _drain_err(pipe=p.stderr):
                     try:
@@ -2035,8 +2049,10 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
             "srcW": w_s,
             "srcH": h_s,
             "fps": fps,
-            "encoder": "h264_vaapi" if used_vaapi else "libx264",
-            "codec": "avc1.64002A",
+            "encoder": ("hevc_vaapi" if used_codec == "hevc"
+                        else "h264_vaapi" if used_vaapi else "libx264"),
+            # Level 按实际分辨率/帧率给(和桌面同一条规则), 摄像头 1080p30 会是 4.2 档
+            "codec": codec_level_string(w_s, h_s, fps, hevc=(used_codec == "hevc")),
         }))
     except OSError:
         stop.set()

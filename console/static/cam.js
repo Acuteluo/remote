@@ -10,6 +10,33 @@
 */
 import { StreamClient, LowLatencyAudioPlayer } from './stream.js';
 
+// 能解码就向服务端要更省带宽的编码(和远程桌面同一套思路):
+//   视频: HEVC(同码率细节更好) —— 只有 WebCodecs 解得了, 解不了就不带参数, 服务端默认 h264;
+//   音频: Opus(64k vs PCM 384k) —— 服务端没有 libopus 会自己退回 PCM。
+// 探测都带超时: 宁可要老的 h264/PCM, 也不能因为探测卡住而没有画面/声音。
+const camCaps = { hevc: '', opus: '' };
+function probeHevc() {
+  if (typeof window === 'undefined' || !window.VideoDecoder ||
+      !window.VideoDecoder.isConfigSupported) return Promise.resolve(false);
+  // 摄像头最大 1080p30, L120(4.0) 足够
+  return Promise.race([
+    window.VideoDecoder.isConfigSupported({ codec: 'hvc1.1.6.L120.90' })
+      .then((r) => !!(r && r.supported)).catch(() => false),
+    new Promise((r) => setTimeout(() => r(false), 400)),
+  ]);
+}
+function probeOpus() {
+  if (typeof window === 'undefined' || !window.AudioDecoder ||
+      !window.AudioDecoder.isConfigSupported) return Promise.resolve(false);
+  return Promise.race([
+    window.AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 })
+      .then((r) => !!(r && r.supported)).catch(() => false),
+    new Promise((r) => setTimeout(() => r(false), 400)),
+  ]);
+}
+probeHevc().then((ok) => { camCaps.hevc = ok ? 'yes' : 'no'; });
+probeOpus().then((ok) => { camCaps.opus = ok ? 'yes' : 'no'; });
+
 (() => {
   const $ = (id) => document.getElementById(id);
   const mediaWrap = $('cam-media'), img = $('cam-img'), h264Box = $('cam-h264-box');
@@ -269,6 +296,8 @@ import { StreamClient, LowLatencyAudioPlayer } from './stream.js';
       streamClient = sc;
       const ok = sc.connect('', '', (cap, proto) => {
         const p = new URLSearchParams({ dev, size, fps, fmt: cap.fmt });
+        // 只有 WebCodecs 通道 + 设备真能解 HEVC 才要它; 其余情况保持 h264(现状)
+        if (cap.mode === 'webcodecs' && camCaps.hevc === 'yes') p.set('codec', 'hevc');
         return `${proto}://${location.host}/ws/cam-stream?${p}`;
       });
       if (ok) return;
@@ -657,7 +686,12 @@ import { StreamClient, LowLatencyAudioPlayer } from './stream.js';
       });
       lowAudio = player;
       const sel = selectedMic();
-      const extra = sel && sel.src ? { dev: sel.src, kind: sel.kind || 'pulse' } : null;
+      let extra = sel && sel.src ? { dev: sel.src, kind: sel.kind || 'pulse' } : null;
+      if (camCaps.opus === 'yes') {
+        // Opus 64k vs PCM 384k; 解不了/服务端没 libopus 会自动退回 PCM
+        if (extra) extra.codec = 'opus';
+        else extra = { codec: 'opus' };
+      }
       if (player.start('mic', extra)) {
         syncSwitches();
         return;
