@@ -1949,8 +1949,12 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
         # 回退链: HEVC(VAAPI) -> H.264(VAAPI) -> libx264。
         # 摄像头是小画面, HEVC 同码率下细节更好, 而且这里不涉及帧率/延迟取舍
         # (摄像头最高 30~60fps), 属于"能上就上"。
-        hevc_ok, _hevc_msg = probe_hevc(ffmpeg_bin) if vaapi_ok else (False, "")
-        want_hevc = bool(codec == "hevc" and vaapi_ok and hevc_ok)
+        # 注意顺序: **只有客户端明确要 HEVC 才去 probe**。probe_hevc 会 spawn 一个
+        # ffmpeg(约 0.3~1s), 无条件调用等于给每一路摄像头首帧凭空加几百毫秒 —— 之前
+        # 就是这么变慢的。
+        want_hevc = bool(codec == "hevc" and vaapi_ok)
+        if want_hevc:
+            want_hevc = bool(probe_hevc(ffmpeg_bin)[0])
         plan = []                                  # [(cmd, codec_name, vaapi)]
         if want_hevc:
             plan += [(c, "hevc", True) for c in build_cam_h264_attempts(
@@ -2033,8 +2037,10 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
         cam_session["stop"] = stop
 
     if audit_fn:
-        audit_fn("cam", f"摄像头 H.264 开始采集 {dev} {size}@{fps}fps "
-                        f"({fmt}, {'h264_vaapi' if used_vaapi else 'libx264'}, pid={proc.pid})")
+        _enc_name = ("hevc_vaapi" if used_codec == "hevc"
+                     else "h264_vaapi" if used_vaapi else "libx264")
+        audit_fn("cam", f"摄像头 {used_codec.upper()} 开始采集 {dev} {size}@{fps}fps "
+                        f"({fmt}, {_enc_name}, pid={proc.pid})")
 
     try:
         ws.sock.settimeout(io_timeout)
@@ -2154,7 +2160,7 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
             idle = time.time() - last_viewer
             if idle > viewer_timeout:
                 if audit_fn:
-                    audit_fn("cam", f"{idle:.0f}s 没收到前端心跳, 停 H.264 采集")
+                    audit_fn("cam", f"{idle:.0f}s 没收到前端心跳, 停采集(pid={proc.pid})")
                 break
         stop.set()
 
@@ -2191,4 +2197,4 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
         except OSError:
             pass
     if audit_fn:
-        audit_fn("cam", f"摄像头 H.264 停止 {dev} (pid={proc.pid}, 共 {time.time() - t0:.0f}s)")
+        audit_fn("cam", f"摄像头停止 {dev} (pid={proc.pid}, 共 {time.time() - t0:.0f}s)")

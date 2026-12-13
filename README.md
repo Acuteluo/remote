@@ -33,7 +33,7 @@
 | **远程桌面帧率 / 编码** | noVNC CPU 抓屏 ~15–25fps | **VAAPI H.264 稳定 60fps**（单帧编码 ~9.3ms） | 帧率 2.5~4×，画质更清晰 |
 | **音频延迟（系统/麦克风）** | `<audio>` HTTP MP3 ~5,000ms | **WebAudio PCM ~80ms**（20ms 分包，48KB/s） | 延迟降低 **~60×** |
 | **音频带宽（Opus 可选）** | PCM 24kHz 单声道 16bit = 384kbps | **Opus 64k ≈ 实测 72kbps**（48kHz，20ms/帧） | 带宽省 **~5×** |
-| **摄像头视频带宽** | CPU MJPEG（720p@30fps ~8–12Mbps） | **VAAPI H.264 ~1.5Mbps**（支持 1080p/60fps） | 带宽节省 **5~8×** |
+| **摄像头视频带宽** | CPU MJPEG（720p@30fps ~8–12Mbps） | **VAAPI H.264 ~1.5Mbps**（HEVC 可选，见下） | 带宽节省 **5~8×** |
 | **弱网抗缓冲膨胀** | 内核缓冲积压数秒旧帧 | `TCP_NOTSENT_LOWAT` + GOP 安全丢帧 | 卡顿后秒追最新帧 |
 | **WebSocket 解码性能** | Python 逐字节 XOR | 大整数 C 速掩码解码 + `sendmsg` 零拷贝 | 解包提速 **50×** |
 | **首帧延迟（切档/重连）** | kmsgrab 要等 400ms（24fps 档 1 秒） | **~90ms**（`-probesize 32` + 显式 `-r`） | 快 **4~10×** |
@@ -54,8 +54,10 @@
 
 `/cam` 的高清通道（`/ws/cam-stream`）原来固定 H.264，现在跟远程桌面用同一套判断：
 
-- **视频**：前端先 `VideoDecoder.isConfigSupported('hvc1.1.6.L120.90')`（400ms 超时），
-  通过才在 URL 上带 `codec=hevc`；服务端再确认 `probe_hevc` 通过才用 `hevc_vaapi`。
+- **视频**：服务端支持完整的 HEVC 链路（`codec=hevc` → `hevc_vaapi` → 失败退回 h264），
+  但客户端**默认不请求**（`CAM_TRY_HEVC = false`）：实测 Android Chrome 上
+  `isConfigSupported` 可能返回 true，真播却解不出来，结果比 h264 更慢。摄像头
+  1280×720@30 只要 ~2.6Mbps，本来不缺带宽。想试就把那个常量改成 true 看日志确认。
   回退链 **HEVC(vaapi) → H.264(vaapi) → libx264**，任何一环失败都不会黑屏。
   软件兜底**不碰 HEVC**——libx265 在 1080p/30 追不上实时，加了只会每轮多等 4 秒超时。
 - **音频**：麦克风同样探测 Opus（64k vs PCM 384k），解不了/服务端没 libopus 自动退回 PCM。

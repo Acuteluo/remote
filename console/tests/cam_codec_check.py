@@ -73,8 +73,14 @@ def main():
     # 5) 前端协商真的接上了(只在能解时才要 hevc/opus)
     js = open(os.path.join(CONSOLE, "static", "cam.js"), encoding="utf-8").read()
     assert "isConfigSupported" in js and "camCaps.hevc" in js, "cam.js 缺 HEVC 能力探测"
-    assert "camCaps.hevc === 'yes'" in js and "p.set('codec', 'hevc')" in js, \
-        "cam.js 没有把 hevc 作为查询参数传给服务端"
+    assert "p.set('codec', 'hevc')" in js, "cam.js 没有把 hevc 作为查询参数传给服务端"
+    # 默认必须**不请求**(实测 Android Chrome 上探测可能通过但解不出来, 反而更慢)
+    assert "const CAM_TRY_HEVC = false" in js, \
+        "摄像头 HEVC 默认应关闭: 探测通过也可能解不出来, 会拖慢首帧"
+    assert "if (CAM_TRY_HEVC && cap.mode === 'webcodecs'" in js, \
+        "HEVC 请求必须受 CAM_TRY_HEVC 开关控制"
+    # 界面要显示真实编码, 不能写死 H.264
+    assert "hevc_vaapi" in js and "HEVC 核显" in js, "界面标签没跟上真实编码"
     assert "camCaps.opus" in js and "codec = 'opus'" in js, "cam.js 缺 Opus 协商"
     print("  cam.js: HEVC/Opus 都是探测通过才请求 OK")
 

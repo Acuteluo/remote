@@ -14,6 +14,10 @@ import { StreamClient, LowLatencyAudioPlayer } from './stream.js';
 //   视频: HEVC(同码率细节更好) —— 只有 WebCodecs 解得了, 解不了就不带参数, 服务端默认 h264;
 //   音频: Opus(64k vs PCM 384k) —— 服务端没有 libopus 会自己退回 PCM。
 // 探测都带超时: 宁可要老的 h264/PCM, 也不能因为探测卡住而没有画面/声音。
+// 摄像头 HEVC 默认**不请求**: 实测在 Android Chrome 上探测可能通过, 但真播时解不出来,
+// 反而比 h264 慢(要等失败才发现); 而摄像头 1280x720@30 只要 ~2.6Mbps, 本来不缺带宽。
+// 想试就把它改成 true(服务端已支持完整回退链), 但请先看日志里实际用的编码。
+const CAM_TRY_HEVC = false;
 const camCaps = { hevc: '', opus: '' };
 function probeHevc() {
   if (typeof window === 'undefined' || !window.VideoDecoder ||
@@ -34,7 +38,7 @@ function probeOpus() {
     new Promise((r) => setTimeout(() => r(false), 400)),
   ]);
 }
-probeHevc().then((ok) => { camCaps.hevc = ok ? 'yes' : 'no'; });
+if (CAM_TRY_HEVC) probeHevc().then((ok) => { camCaps.hevc = ok ? 'yes' : 'no'; });
 probeOpus().then((ok) => { camCaps.opus = ok ? 'yes' : 'no'; });
 
 (() => {
@@ -259,7 +263,11 @@ probeOpus().then((ok) => { camCaps.opus = ok ? 'yes' : 'no'; });
           curDev = m.dev || dev;
           curSize = (m.w && m.h) ? `${m.w}x${m.h}` : size;
           curSetFps = String(m.fps || fps);
-          curEncLabel = m.encoder === 'h264_vaapi' ? 'H.264 核显' : 'H.264';
+          // 显示**服务端实际用的编码**(加了 HEVC 之后不能再写死 H.264, 否则界面骗人)
+          curEncLabel = m.encoder === 'hevc_vaapi' ? 'HEVC 核显'
+            : m.encoder === 'h264_vaapi' ? 'H.264 核显'
+            : m.encoder === 'libx264' ? 'H.264 软编'
+            : (m.encoder || 'H.264');
           startedAt = Date.now(); frames = 0; bytes = 0; tickAt = Date.now();
           st.textContent = `${curDev} · ${curSize} @ ${curSetFps}fps · ${curEncLabel}`;
           sc.sendHeartbeat();
@@ -297,7 +305,7 @@ probeOpus().then((ok) => { camCaps.opus = ok ? 'yes' : 'no'; });
       const ok = sc.connect('', '', (cap, proto) => {
         const p = new URLSearchParams({ dev, size, fps, fmt: cap.fmt });
         // 只有 WebCodecs 通道 + 设备真能解 HEVC 才要它; 其余情况保持 h264(现状)
-        if (cap.mode === 'webcodecs' && camCaps.hevc === 'yes') p.set('codec', 'hevc');
+        if (CAM_TRY_HEVC && cap.mode === 'webcodecs' && camCaps.hevc === 'yes') p.set('codec', 'hevc');
         return `${proto}://${location.host}/ws/cam-stream?${p}`;
       });
       if (ok) return;
