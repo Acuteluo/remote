@@ -595,6 +595,12 @@
     <p class="setnote">开启时：点一次聚焦输入框，停顿约 0.5 秒再点同一处自动弹出手机键盘，再点一次收回；关闭后只通过工具栏或全屏菜单的「键盘」按钮开关。</p>
     <label class="setrow"><span>触控板提示文字</span>
       <input type="checkbox" id="set-hints"></label>
+    <label class="setrow"><span>按屏幕尺寸绘制（更清晰）</span>
+      <input type="checkbox" id="set-fitdraw"></label>
+    <p class="setnote">默认是「画布留原始尺寸、交给浏览器缩」，浏览器对大画布的缩放偏软，细笔画会被
+      平均掉。打开后改成按你手机的物理像素重画一次（高质量平滑），缩小显示时文字更利落；切换会重连
+      一次视频流。也可以在网址后加 <code>?fit=1</code> 临时试（<code>?fit=0</code> 强制关）。
+      开销是每帧一次 GPU 缩放，通常比浏览器缩整张大画布还省。</p>
     <label class="setrow"><span>Dock 贴到底边就弹出(推荐开)</span>
       <input type="checkbox" id="set-dock"></label>
     <div class="setrow"><span>Dock 弹出延迟</span>

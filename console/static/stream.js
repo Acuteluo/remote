@@ -74,6 +74,11 @@ export class StreamClient {
     // 会话开始的时刻: 高刷兜底用它判断"本次连接". 以前用全局 connectedAt, 换档后可能
     // 还是上一轮的时间, 于是刚连上就立刻判"解不了高刷"-> 退档 -> 再连, 形成抖动.
     this.createdAt = Date.now();
+    // "按屏幕物理像素绘制": 画布不留码流尺寸, 而是按**最终显示尺寸**重画, 由我们用
+    // imageSmoothingQuality='high' 做那一次缩小 —— 浏览器对大画布的 CSS 缩放质量一般
+    // (双线性, 细笔画会被平均掉), 这是"缩小后发糊"的最后一段。
+    this.fitToScreen = !!opts.fitToScreen;
+    this._fitW = 0; this._fitH = 0;
     this.meta = null;
     this.el = null;
     this.ctx = null;
@@ -339,6 +344,44 @@ export class StreamClient {
     }
   }
 
+  // 重算背板尺寸 = 画布**实际占的设备像素**(含 #screen 的缩放和 DPR), 上限是码流尺寸。
+  // 注意: getBoundingClientRect() 已经是"变换后"的尺寸, 不能再乘一遍 zoom。
+  refit() {
+    if (!this.fitToScreen || !this.el) return;
+    let w = 0, h = 0, dpr = 1;
+    try {
+      const r = this.el.getBoundingClientRect();
+      dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
+      w = Math.round(r.width * dpr);
+      h = Math.round(r.height * dpr);
+    } catch (e) { return; }
+    const W = (this.meta && this.meta.w) || 2880;
+    const H = (this.meta && this.meta.h) || 1920;
+    w = Math.max(16, Math.min(W, w));
+    h = Math.max(16, Math.min(H, h));
+    if (Math.abs(w - this._fitW) < 2 && Math.abs(h - this._fitH) < 2) return;
+    this._fitW = w; this._fitH = h;
+    // 改 canvas 尺寸会清空内容, 下一帧(120fps 下 ~8ms)就会重新画上, 不需要缓存旧帧
+    if (this.el.width !== w || this.el.height !== h) { this.el.width = w; this.el.height = h; }
+  }
+
+  // 按显示尺寸绘制: 自己算 contain 的留边, 让内容正好铺满背板
+  _paintFit(f) {
+    if (!this._fitW) this.refit();
+    const cv = this.el, ctx = this.ctx;
+    if (!this._fitW || cv.width !== this._fitW || cv.height !== this._fitH) {
+      if (this._fitW) { cv.width = this._fitW; cv.height = this._fitH; }
+      else { cv.width = f.displayWidth; cv.height = f.displayHeight; }
+    }
+    const W = f.displayWidth || 1, H = f.displayHeight || 1;
+    const sc = Math.min(cv.width / W, cv.height / H);
+    const w = Math.max(1, Math.round(W * sc)), h = Math.max(1, Math.round(H * sc));
+    const x = Math.round((cv.width - w) / 2), y = Math.round((cv.height - h) / 2);
+    if (x > 0 || y > 0) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height); }
+    try { ctx.imageSmoothingQuality = 'high'; } catch (e) { /* 老浏览器 */ }
+    ctx.drawImage(f, x, y, w, h);
+  }
+
   _pumpFrame() {
     this.drawRaf = 0;
     const q = this.frameQ;
@@ -346,11 +389,15 @@ export class StreamClient {
     const f = q.shift();
     try {
       if (this.ctx && this.el) {
-        if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
-          this.el.width = f.displayWidth;
-          this.el.height = f.displayHeight;
+        if (this.fitToScreen) {
+          this._paintFit(f);
+        } else {
+          if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
+            this.el.width = f.displayWidth;
+            this.el.height = f.displayHeight;
+          }
+          this.ctx.drawImage(f, 0, 0);
         }
-        this.ctx.drawImage(f, 0, 0);
         if (this.counts) this.counts.drawn++;
         this._displayed();
       }

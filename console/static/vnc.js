@@ -52,6 +52,9 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    typeMode: 'auto', typeBatch: 80,
                    speed: 1,          // 触控板指针速度档位
                    keepAwake: true,   // 手机端屏幕常亮
+                   // 按屏幕物理像素绘制(默认关): 开= 我们自己按显示尺寸重画一次, 用高质量
+                   // 平滑; 关= 画布留码流尺寸, 交给浏览器缩。实测过再决定要不要默认开。
+                   fitDraw: false,
                    bgKeep: false,     // 切后台时保持连接
                    fsWheel: false,    // 全屏右侧的半透明滚轮钮(下次进全屏自动恢复)
                    engine: 'stream',  // 默认硬件加速 H.264 极速流(不支持时自动回退 VNC)
@@ -225,6 +228,12 @@ let rateAt = 0, rateBytes0 = 0, rateFrames0 = 0;
 // 服务端就重启一次 ffmpeg, 码控缓冲重新充能 + 分辨率也变了(1920 vs 2880) —— 用户看到的
 // 就是"一时清楚一时糊"。所有**非用户触发**的重连(看门狗/高刷兜底/链路刷新)都要过这道闸;
 // 用户手点档位用 connect(true) 直接放行, 保持"点了就换"的手感。
+// "按屏幕物理像素绘制"可以在 URL 上一键试: ?fit=1 开 / ?fit=0 关(覆盖本地设置)。
+// 目的是让用户不改进面板也能立刻对比两种渲染的清晰度。
+const FIT_PARAM = (() => {
+  try { return new URLSearchParams(location.search).get('fit'); } catch (e) { return null; }
+})();
+const FIT_FORCE = FIT_PARAM === '1' ? true : (FIT_PARAM === '0' ? false : null);
 const CONNECT_COOLDOWN_MS = 1500;
 let lastConnectAt = 0;
 function connectAllowed(now, lastAt, force) {
@@ -419,11 +428,13 @@ function connectStream() {
   const ClientCtor = useWebrtc ? WebRTCClient : StreamClient;
   const cli = new ClientCtor($('screen'), {
     watchDisplay: !useWebrtc,
+    fitToScreen: useWebrtc ? false : (FIT_FORCE !== null ? FIT_FORCE : S.fitDraw === true),
     bufferMs: linkBufferMs,   // 播放缓冲按链路固定: 直连 60ms / 中继 160ms / DERP 220ms
     onConnect(meta, cap) {
       if (streamCli !== cli) return;
       const firstConnect = !connected;
       streamMeta = meta;
+      try { cli.refit?.(); } catch (e) {}
       if (wantHevc && meta && meta.encoder && meta.encoder !== 'hevc_vaapi') {
         // 服务端没切成 HEVC(没探测到硬编/参数不对) —— 按 H.264 继续, 不用重连。
         hevcFailed = true;
@@ -1750,12 +1761,18 @@ function applyCursorSize() {
 //   3. 按新显示比例重算光标大小;
 //   4. 重新摆放光标。
 // 以前 zApply 只做了第 3 步, 所以缩放后指针一直停在缩放前的像素位置 —— 看起来就是"跑偏"。
+let refitRaf = 0;
 function syncViewport(clamp) {
   invalidateRect();
   virtRescale();
   if (clamp) virtClamp();
   applyCursorSize();
   placeCursor();
+  // "按屏幕尺寸绘制"模式下, 缩放/旋转/地址栏收放都会改变该用多大的背板
+  if (streamCli && typeof streamCli.refit === 'function') {
+    if (refitRaf) cancelAnimationFrame(refitRaf);
+    refitRaf = requestAnimationFrame(() => { refitRaf = 0; streamCli?.refit?.(); });
+  }
 }
 
 // 画面矩形变了(全屏/旋转/地址栏收放): 按归一化位置把虚拟光标摆回去。
@@ -2370,6 +2387,7 @@ $('set-padh').value = S.padH;
 $('set-hints').checked = S.hints;
 $('set-smartkb').checked = S.smartKb !== false;
 $('set-awake').checked = S.keepAwake;
+if ($('set-fitdraw')) $('set-fitdraw').checked = S.fitDraw === true;
 $('set-bgkeep').checked = S.bgKeep;
 applyTypeUI();
 
@@ -2763,6 +2781,12 @@ async function applyAwake(notify = false) {
   }
 }
 applyAwake();
+if ($('set-fitdraw')) $('set-fitdraw').addEventListener('change', (e) => {
+  S.fitDraw = !!e.target.checked;
+  saveS();
+  // 渲染路径在客户端构造时就定了, 所以要重建一次流; 这是用户主动操作, 走 force 绕过冷却
+  if (streamMode && streamCli) { showPadToast('正在切换渲染方式…'); connect(true); }
+});
 $('set-awake').addEventListener('change', (e) => {
   S.keepAwake = e.target.checked; saveS(); applyAwake(true);
 });
