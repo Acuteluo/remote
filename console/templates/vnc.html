@@ -181,6 +181,101 @@
   #set-stream-preset button { padding: 8px 10px; text-align: left; width: 100%;
     font-variant-numeric: tabular-nums; }
   .setrow .seg button.on { background: var(--acc); color: #04121f; font-weight: 700; }
+  /* ================= 画质档位「稀有度」动效 =================
+     档位越高(码率越大)越炫, 像"模型思考强度"那种分级。
+     纯 CSS: conic-gradient 描边 + @property 角度动画 + mask 抠边框, 无依赖
+     (参考 community 的 halogrid 做法: https://github.com/paulwritescode/halogrid)。
+     两条硬性约束:
+       1. 动画**只挂在选中(.on)的那一颗**上 —— 8 个按钮同时转会白烧 GPU;
+       2. prefers-reduced-motion 下全部静止。
+     分级(按码率从高到低): 7 原画120 · 6 原画60 · 5 极速90 · 4 极速60
+                          3 移动60 · 2 省流60 · 1 省流24 · 0 极弱20 */
+  @property --sp-angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
+
+  #set-stream-preset button { position: relative; isolation: isolate; overflow: hidden;
+    transition: transform .18s ease, background-color .25s ease, box-shadow .25s ease; }
+  #set-stream-preset .sp-label { position: relative; z-index: 2; }
+  #set-stream-preset button:not(.on):hover { transform: translateY(-1px); }
+
+  /* 描边流光: 用 mask 把 conic 渐变抠成"只剩边框" */
+  #set-stream-preset button::before {
+    content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px;
+    pointer-events: none; z-index: 3; opacity: 0;
+    background: conic-gradient(from var(--sp-angle),
+      transparent 0deg, var(--fx-c1, #4da3ff) 70deg,
+      var(--fx-c2, #4da3ff) 160deg, transparent 250deg, transparent 360deg);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor; mask-composite: exclude;
+    transition: opacity .35s ease;
+  }
+  #set-stream-preset button.on::before {
+    opacity: 1; animation: sp-spin var(--fx-spin, 9s) linear infinite;
+  }
+  @keyframes sp-spin { to { --sp-angle: 360deg; } }
+
+  /* 高档: 换成深色玻璃底 + 彩色内发光(不然原来的高亮块会和流光打架) */
+  #set-stream-preset button.on[data-tier="4"],
+  #set-stream-preset button.on[data-tier="5"],
+  #set-stream-preset button.on[data-tier="6"],
+  #set-stream-preset button.on[data-tier="7"] {
+    background: #0a121c; color: var(--fg);
+    box-shadow: inset 0 0 26px -14px var(--fx-c1, #4da3ff);
+  }
+  /* 顶档再加一口"呼吸"外发光 */
+  #set-stream-preset button.on[data-tier="7"] { animation: sp-breathe 2.8s ease-in-out infinite; }
+  @keyframes sp-breathe {
+    0%, 100% { box-shadow: inset 0 0 26px -14px #22d3ee, 0 0 0 0 rgba(34, 211, 238, 0); }
+    50%      { box-shadow: inset 0 0 34px -8px #a855f7, 0 0 16px -2px rgba(34, 211, 238, .45); }
+  }
+
+  /* 高档文字扫光(金属感) */
+  #set-stream-preset button.on[data-tier="5"] .sp-label,
+  #set-stream-preset button.on[data-tier="6"] .sp-label,
+  #set-stream-preset button.on[data-tier="7"] .sp-label {
+    background-image: linear-gradient(100deg,
+      var(--fg) 0 36%, var(--fx-c3, #fff) 50%, var(--fg) 64% 100%);
+    background-size: 240% 100%; -webkit-background-clip: text; background-clip: text;
+    color: transparent; animation: sp-sweep var(--fx-sweep, 3.4s) linear infinite;
+  }
+  @keyframes sp-sweep { from { background-position: 130% 0; } to { background-position: -30% 0; } }
+
+  /* 顶档: 细碎星点缓慢旋转(传说级) */
+  #set-stream-preset button.on[data-tier="7"]::after {
+    content: ""; position: absolute; inset: -45%; z-index: 1; pointer-events: none; opacity: .55;
+    background-image:
+      radial-gradient(circle at 22% 32%, #fff 0 1px, transparent 1.6px),
+      radial-gradient(circle at 68% 58%, #7dd3fc 0 1px, transparent 1.6px),
+      radial-gradient(circle at 41% 78%, #fbbf24 0 1px, transparent 1.6px),
+      radial-gradient(circle at 84% 22%, #fff 0 1px, transparent 1.6px);
+    animation: sp-drift 7s linear infinite;
+  }
+  @keyframes sp-drift { to { transform: rotate(360deg); } }
+
+  /* ---- 每级配色/速度: 越高越快越彩 ---- */
+  #set-stream-preset button[data-tier="0"] { --fx-c1: #33455a; --fx-c2: #33455a; --fx-spin: 22s; }
+  #set-stream-preset button[data-tier="1"] { --fx-c1: #3b7ea1; --fx-c2: #4a5b7a; --fx-spin: 18s; }
+  #set-stream-preset button[data-tier="2"] { --fx-c1: #38bdf8; --fx-c2: #6366f1; --fx-spin: 14s; }
+  #set-stream-preset button[data-tier="3"] { --fx-c1: #22d3ee; --fx-c2: #818cf8; --fx-spin: 11s; }
+  #set-stream-preset button[data-tier="4"] { --fx-c1: #22d3ee; --fx-c2: #60a5fa; --fx-spin: 8s; }
+  #set-stream-preset button[data-tier="5"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #e0f2fe;
+    --fx-spin: 6s; --fx-sweep: 3.4s; }
+  #set-stream-preset button[data-tier="6"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #fde68a;
+    --fx-spin: 4s; --fx-sweep: 2.8s; }
+  #set-stream-preset button[data-tier="7"] { --fx-c1: #22d3ee; --fx-c2: #a855f7; --fx-c3: #fbbf24;
+    --fx-spin: 2.4s; --fx-sweep: 2.2s; }
+
+  /* 低档(0~1)不要流光: 越弱越安静, 免得抢眼 */
+  #set-stream-preset button[data-tier="0"].on::before,
+  #set-stream-preset button[data-tier="1"].on::before { animation: none; opacity: .5; }
+
+  @media (prefers-reduced-motion: reduce) {
+    #set-stream-preset button,
+    #set-stream-preset button::before,
+    #set-stream-preset button::after,
+    #set-stream-preset .sp-label { animation: none !important; transition: none !important; }
+    #set-stream-preset button.on .sp-label { color: inherit; -webkit-text-fill-color: currentColor;
+      background: none; }
+  }
   .setrow input[type="range"] { accent-color: var(--acc); }
   .setrow input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--acc); }
   .setnote { color: var(--dim); font-size: 12px; margin: 4px 0 0; line-height: 1.6; }
@@ -376,14 +471,14 @@
        background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;z-index:70">
     <div class="setrow" style="display:block"><span>画质档位（名称 · 码率 · 画面宽度，按码率从高到低）</span>
       <div class="seg sp" id="set-stream-preset">
-        <button data-sp="native120" data-hi title="120fps · 32Mbps · 2880×1920（跑满 120Hz 面板；解不了会自动退回原画60）" hidden>原画120 · 32M · 2880×1920</button>
-        <button data-sp="native" title="60fps · 24Mbps · 2880×1920（原始分辨率，锐度已提高）">原画60 · 24M · 2880×1920</button>
-        <button data-sp="ultra90" data-hi title="90fps · 16Mbps · 1920×1280（高刷；解不了会自动退回极速60）" hidden>极速90 · 16M · 1920×1280</button>
-        <button data-sp="ultra" title="60fps · 14Mbps · 1920×1280（宽上限 1920）">极速60 · 14M · 1920×1280</button>
-        <button data-sp="mobile60" title="60fps · 5Mbps · 1600×1066（宽上限 1600，中继默认档）">移动60 · 5M · 1600×1066</button>
-        <button data-sp="lite60" title="60fps · 2.4Mbps · 960×640（宽上限 960）">省流60 · 2.4M · 960×640</button>
-        <button data-sp="cellular" title="24fps · 900kbps · 1152×768（宽上限 1152）">省流24 · 900k · 1152×768</button>
-        <button data-sp="eco" title="20fps · 250kbps · 720×480（宽上限 720）">极弱20 · 250k · 720×480</button>
+        <button data-sp="native120" data-hi title="120fps · 32Mbps · 2880×1920（跑满 120Hz 面板；解不了会自动退回原画60）" hidden><span class="sp-label">原画120 · 32M · 2880×1920</span></button>
+        <button data-sp="native" title="60fps · 24Mbps · 2880×1920（原始分辨率，锐度已提高）"><span class="sp-label">原画60 · 24M · 2880×1920</span></button>
+        <button data-sp="ultra90" data-hi title="90fps · 16Mbps · 1920×1280（高刷；解不了会自动退回极速60）" hidden><span class="sp-label">极速90 · 16M · 1920×1280</span></button>
+        <button data-sp="ultra" title="60fps · 14Mbps · 1920×1280（宽上限 1920）"><span class="sp-label">极速60 · 14M · 1920×1280</span></button>
+        <button data-sp="mobile60" title="60fps · 5Mbps · 1600×1066（宽上限 1600，中继默认档）"><span class="sp-label">移动60 · 5M · 1600×1066</span></button>
+        <button data-sp="lite60" title="60fps · 2.4Mbps · 960×640（宽上限 960）"><span class="sp-label">省流60 · 2.4M · 960×640</span></button>
+        <button data-sp="cellular" title="24fps · 900kbps · 1152×768（宽上限 1152）"><span class="sp-label">省流24 · 900k · 1152×768</span></button>
+        <button data-sp="eco" title="20fps · 250kbps · 720×480（宽上限 720）"><span class="sp-label">极弱20 · 250k · 720×480</span></button>
       </div>
     </div>
     <div class="setrow"><span>光标大小</span>

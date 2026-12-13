@@ -2449,6 +2449,18 @@ function syncHiPresets() {
   if (!ok && HI_FALLBACK[S.streamPreset]) S.streamPreset = HI_FALLBACK[S.streamPreset];
 }
 
+// ---- 画质档位的"稀有度"分级(纯视觉) ----
+// HTML 里按钮已按码率从高到低排好(有 preset_ladder_check 守着), 这里直接按位置分级:
+// 第一颗(原画120)= 最高级。这样不用在 HTML 里重复写一遍等级, 加档位也不用改两处。
+// 只在**选中**的那颗上跑动画(见 vnc.html 的 CSS), 低档刻意保持安静。
+function initPresetFx() {
+  const box = $('set-stream-preset');
+  if (!box) return;
+  const btns = [...box.querySelectorAll('button[data-sp]')];
+  const top = btns.length - 1;
+  btns.forEach((b, i) => { b.dataset.tier = String(Math.max(0, top - i)); });
+}
+
 function syncEngineUI() {
   syncHiPresets();
   const btn = $('vnc-engine');
@@ -2543,6 +2555,7 @@ function refreshStreamInfo() {
     return j.presets;
   }).catch(() => null);
 }
+initPresetFx();
 syncEngineUI();
 const initialPresets = refreshStreamInfo();
 
