@@ -98,8 +98,6 @@ let rfb = null;
 let streamCli = null;
 let retryPreset = '';
 let streamRates = null;
-let streamPresets = null;   // 服务端档位表(/api/stream/info 的 presets), 用于按屏幕选档
-let lastLinkPath = '';      // 最近一次判定的链路类型(direct/peer-relay/derp/local)
 // 高刷档解不了/降档时退回的同族 60fps 档
 const HI_FALLBACK = { native120: 'native', ultra90: 'ultra' };
 // 停帧/积压时的降档目标。
@@ -163,52 +161,19 @@ function presetNetAge(ageMs, bufMs) {
   return Math.max(0, ageMs - (bufMs || 0));
 }
 
-// ---- 按"屏幕物理像素"选档: 解决"缩小就糊" ----
-// 手机上把 2880 宽的桌面缩到 ~1200 物理像素再显示, 浏览器会做一次双线性缩小:
-// 细笔画被和背景平均掉, 就"莫名很糊"。而且 120fps 会把每帧比特摊薄(同样 32M,
-// 120fps 每帧 33KB vs 60fps 49KB), 文字更软。
-// 所以默认档位应该让「画面像素 ≈ 屏幕物理像素」: 缩小比例越小, 字越清楚;
-// 同样缩小比例下, 选每像素比特最高的那档。
-//   实测(2880x1920 源): 极速60 0.095 bit/px > 原画60 0.072 > 移动60 0.049 > 原画120 0.048
-// 注意: 原画/原画120 没有 max_w(等于整屏), 这里不参与自动选择 —— 大屏想要它请手选。
-function pickPresetForScreen(presets, linkPath) {
-  if (!presets) return null;
-  const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
-  const cssW = Math.min(window.innerWidth || 0, document.documentElement?.clientWidth || 1e9);
-  const physW = Math.round(cssW * dpr);
-  if (!physW) return null;
-  const DOWNSCALE_OK = 1.7;          // 允许最多缩 1.7 倍; 再大就明显糊
-  // 链路给一个码率上限: DERP/中继别自动跳到高码率档, 否则弱网更糟
-  const linkId = PATH_PRESET[linkPath];
-  const linkKbps = (linkId && presets[linkId] && presets[linkId].kbps) || 0;
-  const maxKbps = Math.max(5000, linkKbps * 2);
-  const rows = Object.entries(presets).map(([id, p]) => {
-    const w = p.max_w || null;                       // null = 整屏(不自动选)
-    const h = w ? Math.round(w * 0.6667) : null;
-    const bpp = w ? (p.kbps * 1000) / (w * h * p.fps) : 0;
-    return { id, p, w, bpp };
-  }).filter((x) => x.w && x.w <= physW * DOWNSCALE_OK && x.p.kbps <= maxKbps);
-  if (!rows.length) return null;
-  rows.sort((a, b) => (b.bpp - a.bpp) || (b.p.kbps - a.p.kbps));
-  return rows[0].id;
-}
-
 // ---- 链路类型: 直连 / peer relay / DERP ----
 // 由服务端读 tailscale status 判定, 决定默认档位与播放缓冲。
 let linkBufferMs = 60;
-// 直连/本机默认走**原画**(2880×1920): 实测在真实文字上, 原画明显比 1920 档清楚 ——
-// 原因是 1920 档要被 scale_vaapi 预缩放一次(双线性), 笔画在编码前就已经糊了, 之后
-// 浏览器再缩一次, 等于两次重采样; 原画只在浏览器缩一次(甚至 1:1 不缩)。
+// 直连/本机默认**原画120**(2880×1920@120, 32M): 这台机器实测能稳跑 118~121fps,
+// 手机端画到 ~90fps(客户端绘制瓶颈, 不影响观感), 描述见 README 的「高刷档」。
 // 中继默认移动60; DERP 走省流24。手选过档位(presetManual)就不再被链路覆盖。
-// 高刷(原画120/极速90)仍按需手动选: 它把每帧比特摊薄, 静态文字不划算。
-const PATH_PRESET = { direct: 'native', 'peer-relay': 'mobile60', derp: 'cellular', local: 'native' };
+const PATH_PRESET = { direct: 'native120', 'peer-relay': 'mobile60', derp: 'cellular', local: 'native120' };
 const PATH_BUFFER = { direct: 60, 'peer-relay': 160, derp: 220, local: 60 };
 function fetchLinkPath() {
   return fetchAbort('/api/path', 6000).then((r) => r.json()).then((j) => {
     window.showLinkState?.(j?.path);
     const p = (j && j.path) || 'local';
     linkBufferMs = PATH_BUFFER[p] || 80;
-    lastLinkPath = p;
     // 判定不出来(服务端刚起来/读不到 tailscale)时保留原档位: 以前会兜底成
     // 移动60 并写进本地存储, 下次进来就一直是低档。
     if (!S.presetManual && PATH_PRESET[p]) {
@@ -222,22 +187,6 @@ function fetchLinkPath() {
     return 'local';
   });
 }
-// 按屏幕物理像素选档 —— **默认关闭**。
-// 曾经以为"降分辨率能提高清晰度"(小屏上每像素比特更多), 实测在真实文字上不成立:
-// 1920 档要经过 scale_vaapi 预缩放一次, 笔画在编码前就软了, 浏览器再缩一次, 两次重采样
-// 反而更糊。函数和测试保留下来, 想再试(比如给低码率弱网用)把开关打开即可。
-const AUTO_PRESET_BY_SCREEN = false;
-// 首次进页面/换链路时按屏幕选一次档; 用户手选过就再也不自动改。
-function applyAutoPreset() {
-  if (!AUTO_PRESET_BY_SCREEN || S.presetManual || !streamPresets) return;
-  const pick = pickPresetForScreen(streamPresets, lastLinkPath);
-  if (pick && pick !== S.streamPreset) {
-    S.streamPreset = pick;
-    saveS();
-    syncEngineUI();
-  }
-}
-
 let recoverySamples = 0;
 let delayedSamples = 0;
 let lastResyncAt = 0;      // 帧龄异常时重对时钟的节流时间戳
@@ -710,7 +659,7 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('online', () => {
   if (!wantConnected || document.hidden) return;
-  fetchLinkPath().then(applyAutoPreset);
+  fetchLinkPath();
   retryPreset = '';
   // 切网后旧 TCP 可能仍显示 OPEN；直接重建，避免等待服务端超时。
   reconnectDelay = 1000;
@@ -2591,8 +2540,7 @@ function refreshStreamInfo() {
       note.textContent = `编码: ${enc}${hevc}（${src}） · 解码: ${cap ? cap.label : 'VNC'}`
         + ` · 活跃流 ${ss} / 编码进程 ${ff}${warn ? '（异常偏多，可点底部重启控制台清理）' : ''}`;
     }
-    streamPresets = j.presets || null;
-    return streamPresets;
+    return j.presets;
   }).catch(() => null);
 }
 syncEngineUI();
@@ -2984,7 +2932,6 @@ Promise.race([
   Promise.all([initialPresets, fetchLinkPath()]),
   new Promise((r) => setTimeout(r, 2500)),
 ]).then(() => {
-  applyAutoPreset();      // 按屏幕物理像素选档(缩小比例越小, 字越清楚)
   if (!rfb && wantConnected && !document.hidden) connect();
 });
 

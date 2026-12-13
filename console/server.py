@@ -6,6 +6,13 @@
 #   浏览器 noVNC --WebSocket(/ws/vnc)--> 本进程 --原始RFB--> x11vnc(仅回环:5900) --> X11 :0
 # 依赖: 仅 Python3 标准库; 前端资源已本地化在 static/vendor/。
 #
+# 对外接口: 这几个名字会被 server 之外用到(extras_local.py 读 BASE_DIR/DATA_DIR 并调
+# x_env()/audit(); 历史脚本可能读 clip_set)。在这里显式声明, 既让 pyflakes 不再报
+# "imported but unused"(免得真问题被噪音盖住), 也等于文档化"这些符号别随便改名"。
+__all__ = [
+    "BASE_DIR", "DATA_DIR", "x_env", "audit", "clip_set",
+]
+
 # ---------------------------------------------------------------- 模块划分
 # 这个文件原来是 6500 行的单体, 已按"领域库 / 应用核心"拆开。**改代码前先看这里**:
 #
