@@ -867,9 +867,10 @@ async function pingOnce() {
     if (!response.ok) throw new Error(`连接检测失败（HTTP ${response.status}）`);
     const channel = await response.json();
     if (viewer !== viewerId) return;
-    const peers = channel.tailnetPath?.peers || [];
-    const direct = peers.some((p) => p.path === 'direct');
-    const relay = peers.some((p) => p.path.startsWith('DERP relay'));
+    // 服务端只回"有几台活跃设备在直连/中继"(不回设备名/系统/DERP 区域), 这里只判有无。
+    const tp = channel.tailnetPath || {};
+    const direct = (tp.direct || 0) > 0;
+    const relay = (tp.relay || 0) > 0;
     tailnetHint = direct || relay ? '活跃设备路径：' + (direct && relay ? '直连/中继' : direct ? '直连' : '中继') : '';
     const ms = performance.now() - t0;
     pingEma = pingEma ? pingEma * 0.6 + ms * 0.4 : ms;

@@ -19,8 +19,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _auth import login_body, wait_ready          # noqa: E402
 
-HOST = os.environ.get("LUO_HOST", "127.0.0.1")
-PORT = int(sys.argv[1] if len(sys.argv) > 1 else (os.environ.get("LUO_PORT") or 8390))
+HOST = os.environ.get("MEOW_HOST", "127.0.0.1")
+PORT = int(sys.argv[1] if len(sys.argv) > 1 else (os.environ.get("MEOW_PORT") or 8390))
 CONSOLE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 OK, BAD = [], []

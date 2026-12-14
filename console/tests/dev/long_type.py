@@ -58,14 +58,14 @@ def presses():
 
 
 saved = xdo("getwindowfocus")
-subprocess.run(["pkill", "-f", "xev -name LUO_LONG"], capture_output=True)
+subprocess.run(["pkill", "-f", "xev -name MEOW_LONG"], capture_output=True)
 if os.path.exists(XEVLOG):
     os.remove(XEVLOG)
-xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "LUO_LONG"], env=ENV,
+xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "MEOW_LONG"], env=ENV,
                        stdout=open(XEVLOG, "w"), stderr=subprocess.DEVNULL)
 wid = ""
 for _ in range(40):
-    parts = xdo("search", "--name", "LUO_LONG").split()
+    parts = xdo("search", "--name", "MEOW_LONG").split()
     if parts:
         wid = parts[0]
         break

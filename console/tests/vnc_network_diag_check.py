@@ -10,20 +10,23 @@ from types import SimpleNamespace
 
 
 def main():
-    source = Path(__file__).resolve().parents[1].joinpath("server.py").read_text()
-    tree = ast.parse(source)
+    # 2026-12-14: server.py 拆分后这段逻辑在 netinfo.py / vncproxy.py, 这里跟着改,
+    # 否则测试会一直读一个已经不存在的定义(之前就是这么静默失效的)。
+    base = Path(__file__).resolve().parents[1]
     selected = []
     ttl_value = None
-    for node in tree.body:
+    for node in ast.parse(base.joinpath("netinfo.py").read_text()).body:
         if isinstance(node, ast.FunctionDef) and node.name in (
-                "_refresh_tailscale_path", "_tailscale_path_summary",
-                "vnc_network_stats"):
+                "_refresh_tailscale_path", "_tailscale_path_summary"):
             selected.append(node)
         elif isinstance(node, ast.Assign) and any(
                 isinstance(target, ast.Name) and target.id == "_TAILSCALE_PATH_TTL"
                 for target in node.targets):
             selected.append(node)
             ttl_value = ast.literal_eval(node.value)
+    for node in ast.parse(base.joinpath("vncproxy.py").read_text()).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "vnc_network_stats":
+            selected.append(node)
     assert ttl_value is not None and ttl_value >= 30, ttl_value
 
     status = {
@@ -97,14 +100,16 @@ def main():
         time.sleep(0.005)
     resolved = namespace["vnc_network_stats"]("viewer")["tailnetPath"]
     assert resolved["state"] == "ok", resolved
-    paths = {p["device"]: p["path"] for p in resolved["peers"]}
-    assert paths == {"phone-direct": "direct", "phone-relay": "DERP relay (hkg)"}, paths
+    # 只回链路类型计数: CurAddr 非空算直连, 有 Relay 没 CurAddr 算中继。
+    assert (resolved["direct"], resolved["relay"]) == (1, 1), resolved
     assert "not a confirmed route for this viewer" in resolved["scope"], resolved
     serialized = json.dumps(result_box + [resolved])
-    assert "203.0.113.8" not in serialized and "100.64.0." not in serialized
+    # 个人信息的硬约束: 设备名/系统/DERP 区域/地址一个都不许出服务端。
+    for leaked in ("203.0.113.8", "100.64.0.", "phone-direct", "phone-relay", "android", "hkg"):
+        assert leaked not in serialized, (leaked, serialized)
     assert len(run_calls) == 1, run_calls
     assert run_calls[0][1]["timeout"] == 2, run_calls
-    print("PASS: diagnostics return without waiting, cache one refresh, and prioritize CurAddr")
+    print("PASS: diagnostics return without waiting, cache one refresh, never leak device details")
 
     # Let no background work escape the test even when an assertion fails later.
     release_command.set()

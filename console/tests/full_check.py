@@ -13,8 +13,8 @@ import base64, http.client, json, os, socket, time
 
 # 可用环境变量覆盖 —— 在隔离环境里跑"新机器模拟"时, 8390 已被本机真实服务占着,
 # 必须能把实例起在别的端口上来体检。
-HOST = os.environ.get("LUO_HOST") or "127.0.0.1"
-PORT = int(os.environ.get("LUO_PORT") or 8390)
+HOST = os.environ.get("MEOW_HOST") or "127.0.0.1"
+PORT = int(os.environ.get("MEOW_PORT") or 8390)
 OK, BAD = [], []
 
 
@@ -169,13 +169,13 @@ ok, buf = ws("/ws/term", timeout=8,
              send='{"t":"r","c":80,"r":24}')
 if ok:
     ok2, buf2 = ws("/ws/term", timeout=8,
-                   send='{"t":"i","d":"echo LUO_SELFTEST_OK\\n"}')
+                   send='{"t":"i","d":"echo MEOW_SELFTEST_OK\\n"}')
     buf = buf + buf2
     ok = ok2
-chk("/ws/term 终端可回显", ok and b"LUO_SELFTEST_OK" in buf, f"{len(buf)}B")
+chk("/ws/term 终端可回显", ok and b"MEOW_SELFTEST_OK" in buf, f"{len(buf)}B")
 
 print("\n【5】其它服务端口")
-for p, name in ((5900, "x11vnc"), (8330, "RAKU Drive"), (3080, "dsh web")):
+for p, name in ((5900, "x11vnc"), (8330, "文件管理"), (3080, "DSH 助手")):
     s = socket.socket(); s.settimeout(2)
     try:
         s.connect((HOST, p)); chk(f"{name} {p}", True)

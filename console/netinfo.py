@@ -117,7 +117,7 @@ def _tailscale_path_summary():
                 _tailscale_path_cache["refreshing"] = False
         if cached is not None:
             return cached
-        return {"state": "unknown", "peers": [],
+        return {"state": "unknown", "direct": 0, "relay": 0, "other": 0,
                 "scope": "tailnet active peers; not a confirmed route for this viewer"}
 
 
@@ -132,28 +132,25 @@ def _refresh_tailscale_path():
             status = {}
         peers = status.get("Peer") if isinstance(status, dict) else None
         if not isinstance(peers, dict):
-            summary = {"state": "unknown", "peers": []}
+            summary = {"state": "unknown", "direct": 0, "relay": 0, "other": 0}
         else:
-            active = []
+            # 只回"有几台活跃设备在直连/中继/其它", 不回设备名、系统、DERP 区域。
+            # 这些是个人信息(设备名往往带真名), 前端只需要判断该显示"直连"还是"中继"。
+            direct = relay = other = 0
             for peer in peers.values():
                 if not isinstance(peer, dict) or not peer.get("Active"):
                     continue
-                relay = str(peer.get("Relay") or "").strip()
-                cur_addr = str(peer.get("CurAddr") or "").strip()
-                # CurAddr means a direct endpoint is currently selected. Relay can
-                # still name the peer's preferred DERP region, so check it second.
-                route = ("direct" if cur_addr else
-                         f"DERP relay ({relay})" if relay else
-                         "active; route unavailable")
-                active.append({
-                    "device": str(peer.get("HostName") or "unknown device"),
-                    "os": str(peer.get("OS") or "unknown"),
-                    "path": route,
-                })
-            summary = {"state": "ok" if active else "no_active_peer",
-                       "peers": active}
+                # CurAddr 非空 = 当前走直连; Relay 只是首选 DERP 区域, 不能据此判中继。
+                if str(peer.get("CurAddr") or "").strip():
+                    direct += 1
+                elif str(peer.get("Relay") or "").strip():
+                    relay += 1
+                else:
+                    other += 1
+            summary = {"state": "ok" if (direct or relay or other) else "no_active_peer",
+                       "direct": direct, "relay": relay, "other": other}
     except (OSError, subprocess.SubprocessError):
-        summary = {"state": "unknown", "peers": []}
+        summary = {"state": "unknown", "direct": 0, "relay": 0, "other": 0}
     summary["scope"] = "tailnet active peers; not a confirmed route for this viewer"
     with _tailscale_path_lock:
         _tailscale_path_cache.update(at=time.monotonic(), value=summary,

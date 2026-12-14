@@ -12,12 +12,12 @@ def xdo(*a):
 
 print("初始: focus=%s active=%s" % (xdo("getwindowfocus"), xdo("getactivewindow")))
 
-p = subprocess.Popen(["xev", "-name", "LUO_FD"], env=ENV,
+p = subprocess.Popen(["xev", "-name", "MEOW_FD"], env=ENV,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     time.sleep(2)
-    ids = xdo("search", "--name", "LUO_FD").split()
-    print("search LUO_FD ->", ids)
+    ids = xdo("search", "--name", "MEOW_FD").split()
+    print("search MEOW_FD ->", ids)
     if not ids:
         raise SystemExit("没找到窗口")
     wid = ids[0]

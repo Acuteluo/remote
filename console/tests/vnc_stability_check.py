@@ -29,7 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from _auth import login_body                      # noqa: E402
 
-PORT = int(os.environ.get("LUO_PORT", "8390"))
+PORT = int(os.environ.get("MEOW_PORT", "8390"))
 HOST = "127.0.0.1"
 LONG = "--long" in sys.argv
 D_SECS = 180 if LONG else 60

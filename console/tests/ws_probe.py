@@ -134,18 +134,18 @@ ws.close()
 ws = WS("/ws/term")
 ws.send_text(json.dumps({"t": "r", "c": 120, "r": 30}))
 time.sleep(1.5)
-ws.send_text(json.dumps({"t": "i", "d": "echo LUO_TERM_$((21*2))_OK\r"}))
+ws.send_text(json.dumps({"t": "i", "d": "echo MEOW_TERM_$((21*2))_OK\r"}))
 out = b""
 ws.sock.settimeout(8)
 try:
-    while b"LUO_TERM_42_OK" not in out:
+    while b"MEOW_TERM_42_OK" not in out:
         d = ws.sock.recv(65536)
         if not d:
             break
         out += d
 except Exception as e:
     print("  term recv exception:", repr(e))
-ok("ws/term", b"LUO_TERM_42_OK" in out, f"{len(out)}B")
+ok("ws/term", b"MEOW_TERM_42_OK" in out, f"{len(out)}B")
 ws.close()
 
 # 8) WS VNC: 应透传 RFB 握手

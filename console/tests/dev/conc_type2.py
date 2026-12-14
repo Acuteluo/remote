@@ -51,14 +51,14 @@ def hist():
 
 
 saved = xdo("getwindowfocus")
-subprocess.run(["pkill", "-f", "xev -name LUO_CONC2"], capture_output=True)
+subprocess.run(["pkill", "-f", "xev -name MEOW_CONC2"], capture_output=True)
 if os.path.exists(XEVLOG):
     os.remove(XEVLOG)
-xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "LUO_CONC2"], env=ENV,
+xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "MEOW_CONC2"], env=ENV,
                        stdout=open(XEVLOG, "w"), stderr=subprocess.DEVNULL)
 wid = ""
 for _ in range(40):
-    p = xdo("search", "--name", "LUO_CONC2").split()
+    p = xdo("search", "--name", "MEOW_CONC2").split()
     if p:
         wid = p[0]
         break

@@ -27,12 +27,12 @@ def grab(wid):
 
 if os.path.exists(LOG):
     os.remove(LOG)
-xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "LUO_RM"], env=ENV,
+xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "MEOW_RM"], env=ENV,
                        stdout=open(LOG, "w"), stderr=subprocess.DEVNULL)
 try:
     wid = ""
     for _ in range(40):
-        p = xdo("search", "--name", "LUO_RM").split()
+        p = xdo("search", "--name", "MEOW_RM").split()
         if p:
             wid = p[0]
             break

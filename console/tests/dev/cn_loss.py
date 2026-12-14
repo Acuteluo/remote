@@ -22,13 +22,13 @@ c=http.client.HTTPConnection("127.0.0.1",8390,timeout=10)
 c.request("POST","/login",login_body(),{"Content-Type":"application/x-www-form-urlencoded"})
 r=c.getresponse(); r.read(); cookie=(r.getheader("Set-Cookie") or "").split(";")[0]
 name,value=cookie.split("=",1); saved=xdo("getwindowfocus")
-subprocess.run(["pkill","-f","xev -name LUO_CN"],capture_output=True)
+subprocess.run(["pkill","-f","xev -name MEOW_CN"],capture_output=True)
 if os.path.exists(XEVLOG): os.remove(XEVLOG)
-xev=subprocess.Popen(["stdbuf","-o0","xev","-name","LUO_CN"],env=ENV,
+xev=subprocess.Popen(["stdbuf","-o0","xev","-name","MEOW_CN"],env=ENV,
                      stdout=open(XEVLOG,"w"),stderr=subprocess.DEVNULL)
 wid=""
 for _ in range(40):
-    p=xdo("search","--name","LUO_CN").split()
+    p=xdo("search","--name","MEOW_CN").split()
     if p: wid=p[0]; break
     time.sleep(0.25)
 xdo("windowfocus","--sync",wid); time.sleep(0.5)

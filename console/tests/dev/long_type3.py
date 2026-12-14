@@ -27,14 +27,14 @@ c.request("POST", "/login", login_body(),
 r = c.getresponse(); r.read()
 CK = (r.getheader("Set-Cookie") or "").split(";")[0]
 
-subprocess.run(["pkill", "-f", "xev -name LUO_L3"], capture_output=True)
+subprocess.run(["pkill", "-f", "xev -name MEOW_L3"], capture_output=True)
 if os.path.exists(LOG):
     os.remove(LOG)
-xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "LUO_L3"], env=ENV,
+xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "MEOW_L3"], env=ENV,
                        stdout=open(LOG, "w"), stderr=subprocess.DEVNULL)
 wid = ""
 for _ in range(40):
-    p = xdo("search", "--name", "LUO_L3").split()
+    p = xdo("search", "--name", "MEOW_L3").split()
     if p:
         wid = p[0]
         break

@@ -172,11 +172,11 @@ try:
     print("\n== 3/4) 按键类接口(靶子 = xev 窗口) ==")
     if os.path.exists(xevlog):
         os.remove(xevlog)
-    xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "LUO_CLIPTEST"], env=ENV,
+    xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "MEOW_CLIPTEST"], env=ENV,
                            stdout=open(xevlog, "w"), stderr=subprocess.DEVNULL)
     wid = ""
     for _ in range(40):
-        parts = xdo("search", "--name", "LUO_CLIPTEST").split()
+        parts = xdo("search", "--name", "MEOW_CLIPTEST").split()
         if parts:
             wid = parts[0]; break
         time.sleep(0.25)

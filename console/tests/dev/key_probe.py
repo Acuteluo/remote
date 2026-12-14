@@ -75,13 +75,13 @@ def parse_presses(log):
     return seq
 
 def run(label, extra, xevlog):
-    subprocess.run(["pkill", "-f", "xev -name LUO_KEYTEST"], capture_output=True)
+    subprocess.run(["pkill", "-f", "xev -name MEOW_KEYTEST"], capture_output=True)
     if os.path.exists(xevlog): os.remove(xevlog)
-    xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "LUO_KEYTEST"], env=ENV,
+    xev = subprocess.Popen(["stdbuf", "-o0", "xev", "-name", "MEOW_KEYTEST"], env=ENV,
                            stdout=open(xevlog, "w"), stderr=subprocess.DEVNULL)
     wid = ""
     for _ in range(40):
-        parts = subprocess.run(["xdotool", "search", "--name", "LUO_KEYTEST"],
+        parts = subprocess.run(["xdotool", "search", "--name", "MEOW_KEYTEST"],
                                capture_output=True, text=True, env=ENV).stdout.split()
         if parts: wid = parts[0]; break
         time.sleep(0.25)

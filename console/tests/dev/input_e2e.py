@@ -36,13 +36,13 @@ name, value = cookie.split("=",1)
 saved_win = xdo("getwindowfocus")
 
 # 1) X 侧靶子
-subprocess.run(["pkill","-f","xev -name LUO_E2E"], capture_output=True)
+subprocess.run(["pkill","-f","xev -name MEOW_E2E"], capture_output=True)
 if os.path.exists(XEVLOG): os.remove(XEVLOG)
-xev = subprocess.Popen(["stdbuf","-o0","xev","-name","LUO_E2E"], env=ENV,
+xev = subprocess.Popen(["stdbuf","-o0","xev","-name","MEOW_E2E"], env=ENV,
                        stdout=open(XEVLOG,"w"), stderr=subprocess.DEVNULL)
 wid = ""
 for _ in range(40):
-    parts = xdo("search","--name","LUO_E2E").split()
+    parts = xdo("search","--name","MEOW_E2E").split()
     if parts: wid = parts[0]; break
     time.sleep(0.25)
 xdo("windowfocus","--sync",wid); time.sleep(0.5)
