@@ -41,7 +41,7 @@ CONSOLE = os.path.dirname(HERE)
 REPO = os.path.dirname(CONSOLE)
 
 # 遍历时跳过的目录名(任意层级)
-SKIP_DIRS = {"__pycache__", ".git", "artifacts", "vendor", "node_modules", "storage", "dev"}
+SKIP_DIRS = {"__pycache__", ".git", "artifacts", "vendor", "node_modules", "storage", "dev", "tmp"}
 
 # console/tests/ 默认只当开发工具, 但这两个是**运行时入口**(systemd 单元直接调),
 # 所以无论如何都要一起预检

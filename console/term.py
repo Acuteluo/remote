@@ -74,6 +74,7 @@ def ws_term_bridge(ws):
     pid = fd = None
     master = slave = None
     p = pty_thread = None
+    stop_hb = threading.Event()  # 终端断开时立刻唤醒心跳线程退出, 不必傻等 25 秒 sleep
     try:
         env = _term_env()
         senv = session_env()
@@ -150,6 +151,7 @@ def ws_term_bridge(ws):
                 pass
             finally:
                 ws.alive = False
+                stop_hb.set()
                 try:
                     ws.sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -163,7 +165,7 @@ def ws_term_bridge(ws):
 
         pty_thread = threading.Thread(target=pty_reader, daemon=True)
         pty_thread.start()
-        threading.Thread(target=lambda: _hb(ws), daemon=True).start()
+        threading.Thread(target=lambda: _hb(ws, stop_hb), daemon=True).start()
 
         while ws.alive:
             op, payload = ws.recv_message()
@@ -199,6 +201,7 @@ def ws_term_bridge(ws):
                 except OSError:
                     pass
         ws.alive = False
+        stop_hb.set()
         try:
             ws.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -226,9 +229,9 @@ def ws_term_bridge(ws):
 
 MAX_TERMINALS = 4
 
-def _hb(ws):
-    while ws.alive:
-        time.sleep(25)
+def _hb(ws, stop_hb):
+    """Web 终端定时 ping 保活; 收到 stop_hb 后立刻结束线程, 避免残留 25s 僵尸线程。"""
+    while ws.alive and not stop_hb.wait(25):
         if not ws.alive:
             break
         ws.ping()

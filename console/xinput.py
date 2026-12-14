@@ -215,9 +215,28 @@ def _type_delay_ms(text):
         return "20"          # 需要重映射: 留足时间给应用更新 keymap
     return "6" if len(text) <= 60 else "2"
 
-def _type_raw(text):
+def _send_backspaces(n, env=None):
+    """一次 xdotool 调用连续发 n 个退格键(用于和粘贴/键入做原子替换, 如输入法自动配对的 “”)。"""
+    if n <= 0:
+        return True, "ok"
+    try:
+        p = subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "--delay", "8", *(["BackSpace"] * n)],
+            env=env or x_env(), capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    return p.returncode == 0, ("ok" if p.returncode == 0
+                               else p.stderr.decode("utf-8", "replace")[:200])
+
+def _type_raw(text, backspaces=0):
     """真正的键入。调用方必须保证同一时刻只有一个在执行。"""
     env = x_env()
+    if backspaces > 0:
+        ok, msg = _send_backspaces(backspaces, env=env)
+        if not ok:
+            return False, msg
+        if not text:
+            return True, "ok"
     ime_changed = _ime_guard_enter(env)
     # 只在结果变化时记一条, 否则每个字都刷一行日志没法看。
     # "未生效"是关键信号: 说明 fcitx 仍是中文态, 键入会被它截胡。
@@ -304,6 +323,34 @@ def _focus_comm():
     except OSError:
         return ""
 
+def _focus_info():
+    """一次取齐焦点窗口的 (类名, 进程名, 标题), 避免每次打字反复起 5~7 个子进程。"""
+    wid = _focus_wid()
+    if not wid:
+        return "", "", ""
+    cls = comm = name = ""
+    try:
+        r = subprocess.run(
+            ["xprop", "-id", wid, "WM_CLASS", "_NET_WM_PID", "WM_NAME"],
+            env=x_env(), capture_output=True, text=True, timeout=5)
+        out = r.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return "", "", ""
+    m_cls = re.search(r'WM_CLASS\([^)]*\)\s*=\s*"([^"]*)"(?:\s*,\s*"([^"]*)")?', out)
+    if m_cls:
+        cls = (m_cls.group(2) or m_cls.group(1) or "").strip().lower()
+    m_pid = re.search(r'_NET_WM_PID\([^)]*\)\s*=\s*(\d+)', out)
+    if m_pid:
+        try:
+            with open(f"/proc/{int(m_pid.group(1))}/comm") as f:
+                comm = f.read().strip().lower()
+        except (OSError, ValueError):
+            pass
+    m_name = re.search(r'WM_NAME\([^)]*\)\s*=\s*"(.*)"', out)
+    if m_name:
+        name = m_name.group(1).strip().lower()
+    return cls, comm, name
+
 def _focus_key():
     """焦点窗口的稳定标识: 优先类名, 拿不到就退回进程名。
 
@@ -318,15 +365,10 @@ def _focus_is_terminal():
 
     先按标识(类名/进程名)判; 判不出来(有些终端打包后类名很怪)再看窗口标题兜底。
     """
-    cls = _focus_key()
-    if cls and any(h in cls for h in TERMINAL_HINTS):
+    cls, comm, name = _focus_info()
+    key = cls or comm
+    if key and any(h in key for h in TERMINAL_HINTS):
         return True
-    try:
-        r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
-                           env=x_env(), capture_output=True, text=True, timeout=5)
-        name = (r.stdout or "").strip().lower()
-    except (OSError, subprocess.SubprocessError):
-        name = ""
     return bool(name) and any(h in name for h in TERMINAL_NAME_HINTS)
 
 _clip_restore_timer = None
@@ -374,17 +416,32 @@ def _combo_raw(combo):
     return p.returncode == 0, (f"已发送 {combo}" if p.returncode == 0
                                else p.stderr.decode("utf-8", "replace")[:200])
 
-def _paste_job(text, combo="ctrl+v"):
-    """设剪贴板 + 粘贴组合键, 必须作为**一个**队列任务执行。
+# 发出 Ctrl+V 后留一小段窗口给目标 GUI 应用(Chrome/Electron/GTK)读取 X11 选区,
+# 避免下一批快速输入的 clip_set 抢先把剪贴板覆盖掉, 导致前一次粘贴变成后一批内容(重复字)。
+_PASTE_SETTLE_S = 0.05
 
-    分成两个任务的话, 排在后面的"还原剪贴板"任务可能插在两者之间 —— 于是组合键
-    按下去时选区已经被换回旧内容, 粘出来的就是上一批的字(重复)。
+def _paste_job(text, combo="ctrl+v", backspaces=0):
+    """退格(可选) + 设剪贴板 + 粘贴组合键, 必须作为**一个**队列任务原子执行。
+
+    1) 退格与粘贴放进同一个任务: 手机输入法自动配对 “” / () 或英文自动纠错时,
+       需要先删掉右侧配对符号再粘入新内容; 若退格走 WebSocket 而粘贴走 HTTP, 两条通道
+       竞态会把符号顺序打乱。合在同一任务里保证严格先退格、再粘贴。
+    2) 设剪贴板与粘贴放进同一个任务: 防止"还原剪贴板"定时任务插在两者之间。
     """
+    if backspaces > 0:
+        ok, msg = _send_backspaces(backspaces)
+        if not ok:
+            return InputResult(False, f"退格失败: {msg}", retry_safe=False)
+        if not text:
+            return InputResult(True, "ok")
     ok, msg = clip_set(text)
     if not ok:
         return InputResult(False, f"剪贴板写入失败: {msg}", retry_safe=True)
     if combo != "shift+Insert":
-        return InputResult(*_combo_raw(combo))
+        ok_k, msg_k = _combo_raw(combo)
+        if ok_k:
+            time.sleep(_PASTE_SETTLE_S)
+        return InputResult(ok_k, msg_k)
     # xterm 的 Shift+Insert 读 PRIMARY，不读 CLIPBOARD。保留原 PRIMARY，
     # 临时同步过去完成粘贴后再还原，避免覆盖用户当前选中的文本。
     original = clip_get(selection="primary")
@@ -392,18 +449,23 @@ def _paste_job(text, combo="ctrl+v"):
     if not ok:
         return InputResult(False, f"PRIMARY 写入失败: {msg}", retry_safe=True)
     try:
-        return InputResult(*_combo_raw(combo))
+        ok_k, msg_k = _combo_raw(combo)
+        if ok_k:
+            time.sleep(_PASTE_SETTLE_S)
+        return InputResult(ok_k, msg_k)
     finally:
         if original is not None:
             clip_set(original, selection="primary")
 
-def _paste_raw(text, combo="ctrl+v"):
+def _paste_raw(text, combo="ctrl+v", backspaces=0):
     """剪贴板 + 粘贴键。会把用户原有剪贴板暂存起来, 空闲一会儿再还原。
 
     这是往 Chromium/Electron/GTK 应用里送文本**最可靠**的方式: 完全不碰键映射,
     也就绕开了"应用 keymap 缓存没更新 -> 同一个字反复出现"那个坑。
     """
     global _clip_original, _clip_restore_timer, _clip_generation, _clip_session_active
+    if not text and backspaces > 0:
+        return _xin_submit(lambda: _paste_job("", combo, backspaces=backspaces), budget=15.0)
     with _clip_rlock:
         _clip_generation += 1
         generation = _clip_generation
@@ -412,7 +474,7 @@ def _paste_raw(text, combo="ctrl+v"):
             _clip_original = clip_get(timeout=0.5)
         if _clip_restore_timer is not None:
             _clip_restore_timer.cancel()     # 取消上一个待还原, 下面重新排
-    res = _xin_submit(lambda: _paste_job(text, combo), budget=20.0)
+    res = _xin_submit(lambda: _paste_job(text, combo, backspaces=backspaces), budget=20.0)
 
     with _clip_rlock:
         if generation != _clip_generation:
@@ -430,17 +492,18 @@ def _resolve_mode(mode):
     """把 'auto' 解析成具体方式。
 
     优先级: 当前窗口手动选过的 > 全局设置 > 终端识别 > 默认粘贴。
-
-    **按窗口的记忆必须排在全局设置前面**。曾经反过来了, 结果全局设成 term 之后
-    modeByClass 永远轮不上 —— 所有窗口(含浏览器/编辑器)都被拿去按 Ctrl+Shift+V,
-    而这些应用根本不认这个键。越具体的设置越该优先。
+    一次 _focus_info() 取齐类名/进程名/标题, 避免单次打字反复起子进程。
     """
-    saved = (load_config().get("modeByClass") or {}).get(_focus_key())
+    cls, comm, name = _focus_info()
+    key = cls or comm
+    saved = (load_config().get("modeByClass") or {}).get(key)
     if saved in ("type", "paste", "term"):
         return saved
     if mode in ("type", "paste", "term"):
         return mode
-    return "term" if _focus_is_terminal() else "paste"
+    is_term = (bool(key) and any(h in key for h in TERMINAL_HINTS)) or (
+        bool(name) and any(h in name for h in TERMINAL_NAME_HINTS))
+    return "term" if is_term else "paste"
 
 def _paste_combo(mode):
     """按当前窗口选择粘贴键；老 xterm 使用 Shift+Insert。"""

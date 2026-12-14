@@ -1042,19 +1042,28 @@ function flushType() {
     }
     catch (e) { typeBuf = []; showTypeErr(e.message); return; }
   }
+  // 合并本次要发的一批文本(若队首是“原子替换”对象 {bs, text}, 先带上退格数再把后续纯文本并进来)
+  let bs = 0;
   const text = [];
+  if (typeBuf.length && typeBuf[0] && typeof typeBuf[0] === 'object') {
+    const item = typeBuf.shift();
+    bs = item.bs || 0;
+    if (item.text) text.push(item.text);
+  }
   while (typeBuf.length && typeof typeBuf[0] === 'string') text.push(typeBuf.shift());
   const s = text.join('');
-  if (!s) return;
+  if (!s && !bs) return;
   releaseHold();                         // 切窗后再键入时不能仍按着 Alt
   typeBusy = true;
   const ac = new AbortController();
   // 15 秒足够本地 xdotool 敲完 normal 批次(5000 字约 10 秒)。别设太长 ——
   // 一次卡住期间 typeBuf 会一直攒, 攒够了再一次性发出去, 就是"上次的内容"。
   const to = setTimeout(() => ac.abort(), 15e3);
+  const payload = bs ? { text: s, mode: S.typeMode || 'auto', backspaces: bs }
+    : { text: s, mode: S.typeMode || 'auto' };
   fetch('/api/type', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: s, mode: S.typeMode || 'auto' }), signal: ac.signal,
+    body: JSON.stringify(payload), signal: ac.signal,
   }).then((r) => r.json().then((j) => [r.status, j]).catch(() => [r.status, null]))
     .then(([st, j]) => {
       if (j && j.ok) { clearInputAlert(); return; }
@@ -1082,6 +1091,14 @@ function queueType(s) {
   typeBuf.push(s);
   clearTimeout(typeTimer);
   // 攒一下, 一句话一次请求。间隔由设置面板的「输入响应」控制。
+  typeTimer = setTimeout(flushType, Number(S.typeBatch) || 80);
+}
+
+// 原子“退格 + 写入”入队: 专门解决手机输入法自动配对 “” / () / 【】 或英文纠错时
+// 需要删掉右侧符号再写入新字的问题 —— 退格与文本放进同一次 /api/type, 不再跨 WS/HTTP 竞态。
+function queueReplace(bs, s) {
+  typeBuf.push({ bs, text: s || '' });
+  clearTimeout(typeTimer);
   typeTimer = setTimeout(flushType, Number(S.typeBatch) || 80);
 }
 
@@ -1127,11 +1144,13 @@ function kbSync() {
   const removed = prev.length - i;
   const added = chars.slice(i).join('');
   if (!removed && !added) return;
-  // 退格要经 RFB, 断线时发不出去; 此时只补新增, 至少不把已上屏的内容弄乱
-  if (canSend()) {
-    for (let k = 0; k < removed; k++) sendSpecial('backspace');
+  // 若有删字(常见于输入法自动配对 “” 把光标挪进中间后继续打字, 或英文自动纠错):
+  // 退格和新增文本走同一次原子 /api/type, 彻底避免 WS 退格与 HTTP 粘贴乱序导致的引号错位/丢字。
+  if (removed > 0) {
+    queueReplace(removed, added);
+  } else if (added) {
+    sendText(added);
   }
-  if (added) sendText(added);
 }
 
 kb.addEventListener('compositionstart', () => {
@@ -1170,6 +1189,9 @@ kb.addEventListener('keydown', (e) => {
   const name = map[e.key];
   if (name) {
     e.preventDefault();                // 阻止软键盘再插入字符, 否则会发两遍
+    // 这些功能键已由远端接管(光标移动/换行/删字), 但上面 preventDefault 导致本地隐藏输入框
+    // 没跟着变 —— 立刻清零避免下次打字拿过期的 kbLast 做差分把符号删错。
+    if (kb.value) { kb.value = ''; kbLast = ''; }
     sendSpecial(name);
   }
 });
@@ -3261,14 +3283,24 @@ window.addEventListener('beforeunload', sayBye);
 let fsFake = false;        // 浏览器不支持元素全屏时的伪全屏降级
 let fsHideTimer = 0;
 
+const FS_ENTER_UI_MS = 1200; // 进入全屏时顶部栏短留后尽快收起
+const FS_UI_MS = 3500;
+
 function fsOn() { return document.body.classList.contains('vnc-fs'); }
 
-function fsShowUi() {
+function fsHideUi() {
+  const ui = $('vnc-fs-ui');
+  if (ui) ui.classList.remove('show');
+  clearTimeout(fsHideTimer);
+  fsHideTimer = 0;
+}
+
+function fsShowUi(ms = FS_UI_MS) {
   const ui = $('vnc-fs-ui');
   if (!ui) return;
   ui.classList.add('show');
   clearTimeout(fsHideTimer);
-  fsHideTimer = setTimeout(() => ui.classList.remove('show'), 3500);
+  fsHideTimer = setTimeout(() => ui.classList.remove('show'), ms);
 }
 
 // 全屏切换后按实际容器重新适配，并更新放大状态的平移范围。
@@ -3315,7 +3347,7 @@ async function fsEnter() {
       await screen.orientation.lock('landscape');
     }
   } catch (e) { /* 不支持就算了, 用户自己把手机横过来 */ }
-  setTimeout(() => { fsResize(); fsShowUi(); }, 120);
+  setTimeout(() => { fsResize(); fsShowUi(FS_ENTER_UI_MS); }, 120);
   auditFs('进入全屏');
 }
 
@@ -3405,8 +3437,7 @@ if ($('vnc-fs-menu')) {
     e.stopPropagation();
     const ui = $('vnc-fs-ui');
     if (ui && ui.classList.contains('show')) {
-      ui.classList.remove('show');
-      clearTimeout(fsHideTimer);
+      fsHideUi();
     } else {
       fsShowUi();
     }
@@ -3623,6 +3654,7 @@ if ($('vnc-fs-tap')) {
   };
   tapEl.addEventListener('touchstart', (e) => {
     if (S.fsTouch && fsOn()) {
+      if (typeof fsHideUi === 'function') fsHideUi();
       e.preventDefault();
       clearFsLong();
       if (e.touches.length === 1) {
@@ -3895,6 +3927,7 @@ if ($('vnc-fs-tap')) {
       if (!isMouseLike(e) || !ready()) return;
       if (isFsLayer && !fsOn()) return;
       if (!isFsLayer && fsOn()) return;
+      if (isFsLayer && typeof fsHideUi === 'function') fsHideUi();
       if (!streamMode && !isFsLayer) return; // 非全屏 VNC 由 noVNC 自身处理点击
       const pt = fsClientToRemote(e.clientX, e.clientY, false, true);
       if (!pt) return;

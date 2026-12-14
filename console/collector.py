@@ -111,9 +111,26 @@ def x_idle_ms():
                 xss.XScreenSaverQueryInfo.restype = ctypes.c_int
                 xss.XScreenSaverQueryInfo.argtypes = [
                     ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_Info)]
+                x11.XCloseDisplay.restype = ctypes.c_int
+                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                x11.XFree.restype = ctypes.c_int
+                x11.XFree.argtypes = [ctypes.c_void_p]
                 _xss["lib"] = (x11, xss, _Info)
             x11, xss, _Info = _xss["lib"]
             if _xss["dpy"] is None or _xss["disp"] != disp:
+                # DISPLAY 变化时先释放旧连接与结构, 防止长期运行泄露 X11 句柄
+                if _xss.get("info"):
+                    try:
+                        x11.XFree(_xss["info"])
+                    except Exception:
+                        pass
+                    _xss["info"] = None
+                if _xss.get("dpy"):
+                    try:
+                        x11.XCloseDisplay(ctypes.c_void_p(_xss["dpy"]))
+                    except Exception:
+                        pass
+                    _xss["dpy"] = None
                 d = x11.XOpenDisplay(disp.encode())
                 if not d:
                     return None
@@ -201,13 +218,16 @@ class Collector:
             self._cache[key] = (now + ttl, val)
         return val
 
-    # -- CPU
+    # -- CPU: /proc/stat 的 cpu/cpu0..cpuN 严格排在文件最前面,
+    # 遇到第一条非 cpu 行(如很长的 intr 行)即可立刻停读, 省掉无用解析。
     def _cpu_sample(self):
         s = {}
         try:
             with open("/proc/stat") as f:
                 for ln in f:
                     if not ln.startswith("cpu"):
+                        if s:
+                            break
                         continue
                     parts = ln.split()
                     vals = [int(x) for x in parts[1:9]]
@@ -250,14 +270,18 @@ class Collector:
                           "cores": cores}
         return self._cpu_last
 
-    # -- 内存
+    # -- 内存: 只取首页用到的 4 个字段, 找齐就提前结束读取
     def mem(self):
+        need = ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")
         info = {}
         try:
             with open("/proc/meminfo") as f:
                 for ln in f:
                     k, _, v = ln.partition(":")
-                    info[k] = int(v.split()[0]) * 1024
+                    if k in need:
+                        info[k] = int(v.split()[0]) * 1024
+                        if len(info) == 4:
+                            break
         except (OSError, ValueError, IndexError):
             return {}
         return {

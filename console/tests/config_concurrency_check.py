@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def load_config_functions():
-    source = Path(__file__).resolve().parents[1].joinpath("server.py").read_text()
+    source = Path(__file__).resolve().parents[1].joinpath("conf.py").read_text()
     tree = ast.parse(source)
     functions = [node for node in tree.body
                  if isinstance(node, ast.FunctionDef)

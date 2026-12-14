@@ -27,9 +27,11 @@ class WSConn:
         self.last_send_at = 0.0
 
     # ---- 发送
-    def send_frame(self, opcode, payload=b""):
+    def send_frame_parts(self, opcode, parts):
+        """零拷贝分散写多段负载(如 9B 帧头 + 大视频帧), 避免拼接拷贝整帧。"""
+        non_empty = [p for p in parts if p]
+        n = sum(len(p) for p in non_empty)
         header = bytearray([0x80 | opcode])
-        n = len(payload)
         if n < 126:
             header.append(n)
         elif n < 65536:
@@ -39,9 +41,9 @@ class WSConn:
             header.append(127)
             header += struct.pack(">Q", n)
         with self._wlock:
-            # 大帧(如 VNC 画面 8KB~256KB)用 sendmsg 分散写, 避免整块拷贝 payload
             if n >= 1024 and hasattr(self.sock, "sendmsg"):
-                bufs = [memoryview(header), memoryview(payload)]
+                bufs = [memoryview(header)]
+                bufs.extend(memoryview(p) for p in non_empty)
                 while bufs:
                     sent = self.sock.sendmsg(bufs)
                     if sent <= 0:
@@ -52,13 +54,19 @@ class WSConn:
                     if bufs and sent:
                         bufs[0] = bufs[0][sent:]
             else:
-                self.sock.sendall(bytes(header) + payload)
+                self.sock.sendall(bytes(header) + b"".join(non_empty))
+
+    def send_frame(self, opcode, payload=b""):
+        self.send_frame_parts(opcode, (payload,))
 
     def send_text(self, s):
         self.send_frame(0x1, s.encode())
 
     def send_binary(self, b):
         self.send_frame(0x2, b)
+
+    def send_binary_parts(self, *parts):
+        self.send_frame_parts(0x2, parts)
 
     def ping(self):
         try:

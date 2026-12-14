@@ -22,7 +22,7 @@ class FakeWS:
 
 
 def main():
-    source = Path(__file__).resolve().parents[1].joinpath("server.py").read_text()
+    source = Path(__file__).resolve().parents[1].joinpath("term.py").read_text()
     tree = ast.parse(source)
     function = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef)

@@ -403,39 +403,40 @@ def _remember_mode_for_class(mode):
         save_config({"modeByClass": mbc})
 
 
-def deliver_text(text, req_mode=None):
+def deliver_text(text, req_mode=None, backspaces=0):
     """按目标窗口选择投递方式, 返回 (ok, msg, 方式)。
 
-    req_mode 来自前端设置; 给 "auto" 或 None 时才看服务端的 .type_mode 文件,
-    这样前端的设置面板能直接改, 不用去服务器上改文件。
+    backspaces > 0 时表示需要原子地先发 N 个退格再写入 text(用于手机输入法
+    自动配对 “” / () 或英文自动纠错, 避免退格和粘贴走不同通道发生乱序)。
     """
     mode = _resolve_mode(
         req_mode if req_mode in ("type", "paste", "term") else _type_mode())
+    bs_kw = {"backspaces": backspaces} if backspaces > 0 else {}
     if mode == "type":
-        ok, msg = type_text(text)
+        ok, msg = type_text(text, **bs_kw)
         return ok, msg, "键入"
 
     # 终端**不认 Ctrl+V**。VTE(gnome-terminal/kgx/tilix/terminator/xfce4-terminal)、
     # kitty、alacritty、konsole、foot 用 Ctrl+Shift+V; 老 xterm 只能 Shift+Insert。
     if mode == "term":
         combo = _paste_combo(mode)
-        result = _paste_raw(text, combo)
+        result = _paste_raw(text, combo, **bs_kw)
         ok, msg = result
         if ok:
             return True, msg, f"粘贴({combo})"
         if not getattr(result, "retry_safe", False):
             return False, msg, f"粘贴({combo})"
-        ok2, msg2 = type_text(text)
+        ok2, msg2 = type_text(text, **bs_kw)
         return ok2, (msg2 if ok2 else f"{msg} / {msg2}"), "键入(终端粘贴失败)"
 
-    result = _paste_raw(text, "ctrl+v")
+    result = _paste_raw(text, "ctrl+v", **bs_kw)
     ok, msg = result
     if ok:
         return True, msg, "粘贴(Ctrl+V)"
     if not getattr(result, "retry_safe", False):
         return False, msg, "粘贴(Ctrl+V)"
     # 剪贴板这条路走不通(没装 xclip / 选区被占)就退回逐字键入
-    ok2, msg2 = type_text(text)
+    ok2, msg2 = type_text(text, **bs_kw)
     return ok2, (msg2 if ok2 else f"{msg} / {msg2}"), "键入(剪贴板不可用)"
 
 
@@ -459,21 +460,22 @@ def text_shape(s):
     return f"ASCII:{asc} CJK:{cjk} 其它:{other}"
 
 
-def type_text(text):
+def type_text(text, backspaces=0):
     """用 xdotool 直接键入 —— 终端类程序(xterm)不响应 Ctrl+V, 只能这样输。
 
     走串行队列, 并发调用也不会丢字/乱序。
     """
     if not shutil.which("xdotool"):
         return False, "xdotool 未安装"
-    if not text:
+    if not text and backspaces <= 0:
         return True, "ok"
     # 上限保护(稳定优先): 键入是按 delay 逐字敲的, 5000 字约 10 秒。再长不仅
     # 自己慢, 密集按键还会让 x11vnc 疯狂推送整屏更新 —— 实测把桌面拖到卡死、
     # 手机端每秒重连就是这么来的。真有这个量请走剪贴板粘贴。
     if len(text) > TYPE_MAX_LEN:
         return False, f"单次键入上限 {TYPE_MAX_LEN} 字(收到 {len(text)}), 请改用剪贴板粘贴"
-    return _xin_submit(lambda: _type_raw(text), budget=20.0 + len(text) * 0.02)
+    return _xin_submit(lambda: _type_raw(text, backspaces=backspaces),
+                       budget=20.0 + len(text) * 0.02)
 
 
 def send_paste_key(combo):
@@ -2576,7 +2578,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json({"ok": ok, "msg": msg})
         elif path == "/api/type":
             text = data.get("text")
-            if not isinstance(text, str) or not text:
+            if text is None:
+                text = ""
+            try:
+                backspaces = max(0, min(64, int(data.get("backspaces") or 0)))
+            except (TypeError, ValueError):
+                self._json({"ok": False, "err": "参数错误"})
+                return
+            if not isinstance(text, str) or (not text and backspaces == 0):
                 self._json({"ok": False, "err": "参数错误"})
                 return
             # 上限必须在**选投递方式之前**拦。type_text 里那道闸门只能管到逐字键入,
@@ -2593,11 +2602,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # 已打开的旧页面可能仍按回执协议重试，不能当普通输入执行。
                 self._json({"ok": False, "err": "输入确认功能已回退，请刷新页面"}, code=409)
                 return
-            ok, msg, how = deliver_text(text, mode if isinstance(mode, str) else None)
+            ok, msg, how = deliver_text(
+                text, mode if isinstance(mode, str) else None, backspaces=backspaces)
             # 只记首字的码点, 不记整句(可能在输密码)。用来判断"到服务端时字对不对":
             # 手机上打的是"你好", 首字应是 U+4F60; 若对不上就是前端/手机输入法那头错了。
             head = f" 首字U+{ord(text[0]):04X}" if text else ""
-            audit("clip", f"{how} {len(text)} 字 [{text_shape(text)}]{head} "
+            bs_tag = f" 退格{backspaces}" if backspaces else ""
+            audit("clip", f"{how}{bs_tag} {len(text)} 字 [{text_shape(text)}]{head} "
                           f"{'OK' if ok else 'FAIL: ' + str(msg)[:60]}")
             self._json({"ok": ok, "msg": msg})
         elif path == "/api/paste":

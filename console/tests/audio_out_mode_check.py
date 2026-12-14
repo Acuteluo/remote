@@ -39,6 +39,8 @@ def run_case(set_result, readback, save_result=(True, "ok", {}),
         "silent_sink_release": lambda: calls.append(("release",)),
         "_default_sink_name": lambda: default_sink,
         "NULL_SINK": "meow_silent",
+        "_remember_pre_silent_volume": lambda: calls.append(("remember_vol",)),
+        "_restore_pre_silent_volume": lambda: calls.append(("restore_vol",)),
     }
     exec(compile(ast.Module(body=[load_function()], type_ignores=[]),
                  "isolated_audio_out_mode", "exec"), namespace)

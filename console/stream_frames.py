@@ -64,19 +64,13 @@ def iter_annexb_units(stream, codec="h264"):
     cur_is_key = False
     last_sps_pps = bytearray()
 
-    def _nal_type(nalu, sc):
-        if len(nalu) <= sc:
-            return 0
-        b = nalu[sc]
-        return (b >> 1) & 0x3F if hevc else (b & 0x1F)
-
     def _emit():
-        nonlocal cur_au, cur_has_vcl, cur_is_key
+        nonlocal cur_has_vcl, cur_is_key
         if not cur_au or not cur_has_vcl:
             return None
         payload = bytes(cur_au)
         ftype = FRAME_KEY if cur_is_key else FRAME_DELTA
-        cur_au = bytearray()
+        cur_au.clear()
         cur_has_vcl = False
         cur_is_key = False
         return (ftype, payload)
@@ -96,36 +90,43 @@ def iter_annexb_units(stream, codec="h264"):
             del buf[:pos]
             pos = 0
 
-        while True:
-            nxt, nxt_len = _find_start_code(buf, pos + sc_len)
-            if nxt == -1:
-                break
-            nalu = bytes(buf[pos:nxt])
-            nal_type = _nal_type(nalu, sc_len)
-
-            # 当前 AU 已有 VCL 切片, 又来了新的 VCL 或参数集/AUD/SEI -> 新帧边界
-            if cur_has_vcl and (is_vcl(nal_type) or nal_type in prefix):
-                out = _emit()
-                if out is not None:
-                    yield out
-
-            if nal_type in param:
-                if nal_type == first_param:
-                    last_sps_pps = bytearray(nalu)
+        mv = memoryview(buf)
+        try:
+            while True:
+                nxt, nxt_len = _find_start_code(buf, pos + sc_len)
+                if nxt == -1:
+                    break
+                if nxt - pos > sc_len:
+                    b = buf[pos + sc_len]
+                    nal_type = (b >> 1) & 0x3F if hevc else (b & 0x1F)
                 else:
-                    last_sps_pps.extend(nalu)
-            if is_key(nal_type):
-                # 确保每个关键帧前都有参数集(WebCodecs 切流/恢复必备)
-                if not cur_au and last_sps_pps:
-                    cur_au.extend(last_sps_pps)
-                cur_is_key = True
-                cur_has_vcl = True
-            elif is_vcl(nal_type):
-                cur_has_vcl = True
+                    nal_type = 0
 
-            cur_au.extend(nalu)
-            pos = nxt
-            sc_len = nxt_len
+                # 当前 AU 已有 VCL 切片, 又来了新的 VCL 或参数集/AUD/SEI -> 新帧边界
+                if cur_has_vcl and (is_vcl(nal_type) or nal_type in prefix):
+                    out = _emit()
+                    if out is not None:
+                        yield out
+
+                with mv[pos:nxt] as nalu_view:
+                    if nal_type in param:
+                        if nal_type == first_param:
+                            last_sps_pps.clear()
+                        last_sps_pps.extend(nalu_view)
+                    if is_key(nal_type):
+                        # 确保每个关键帧前都有参数集(WebCodecs 切流/恢复必备)
+                        if not cur_au and last_sps_pps:
+                            cur_au.extend(last_sps_pps)
+                        cur_is_key = True
+                        cur_has_vcl = True
+                    elif is_vcl(nal_type):
+                        cur_has_vcl = True
+
+                    cur_au.extend(nalu_view)
+                pos = nxt
+                sc_len = nxt_len
+        finally:
+            mv.release()
 
         if pos > 0:
             del buf[:pos]
@@ -198,17 +199,19 @@ def iter_fmp4_chunks(stream):
             break
         buf.extend(chunk)
 
-        while len(buf) >= 8:
-            box_size = struct.unpack(">I", buf[:4])[0]
-            box_type = bytes(buf[4:8])
+        pos = 0
+        blen = len(buf)
+        while blen - pos >= 8:
+            box_size = struct.unpack_from(">I", buf, pos)[0]
+            box_type = bytes(buf[pos + 4:pos + 8])
             if box_size == 1:
-                if len(buf) < 16:
+                if blen - pos < 16:
                     break
-                box_size = struct.unpack(">Q", buf[8:16])[0]
-            if box_size < 8 or len(buf) < box_size:
+                box_size = struct.unpack_from(">Q", buf, pos + 8)[0]
+            if box_size < 8 or blen - pos < box_size:
                 break
-            box = bytes(buf[:box_size])
-            del buf[:box_size]
+            box = bytes(buf[pos:pos + box_size])
+            pos += box_size
 
             if not init_sent:
                 init_parts.extend(box)
@@ -223,6 +226,9 @@ def iter_fmp4_chunks(stream):
                 first_frag = False
                 yield (FRAME_KEY if is_key else FRAME_DELTA, pending_moof + box)
                 pending_moof = None
+
+        if pos > 0:
+            del buf[:pos]
 
 
 def iter_video_frames(stream, fmt, codec):

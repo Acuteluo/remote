@@ -729,11 +729,13 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                         wait_key = wait_key or _eco_congested(state, time.monotonic())
                     if wait_key:
                         continue
-                ws.send_started = time.monotonic()
+                t0 = time.monotonic()
+                ws.send_started = t0
                 try:
-                    ws.send_binary(FRAME_HDR.pack(ftype, ts_ms) + payload)
-                    ws.last_send_ms = (time.monotonic() - ws.send_started) * 1000
-                    ws.last_send_at = time.monotonic()
+                    ws.send_binary_parts(FRAME_HDR.pack(ftype, ts_ms), payload)
+                    t1 = time.monotonic()
+                    ws.last_send_ms = (t1 - t0) * 1000
+                    ws.last_send_at = t1
                     last_activity[0] = time.time()   # 发出去就说明连接活着
                 finally:
                     ws.send_started = None
@@ -1495,7 +1497,7 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
                     ftype, ts_ms, payload = frame_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                ws.send_binary(FRAME_HDR.pack(ftype, ts_ms) + payload)
+                ws.send_binary_parts(FRAME_HDR.pack(ftype, ts_ms), payload)
         except Exception:
             pass
         finally:

@@ -59,7 +59,7 @@ class TrafficHistoryCheck(unittest.TestCase):
 
     def test_counter_reset_and_long_missing_interval_are_skipped(self):
         traffic_history.record(self.db, 100, 105, -20, 30)
-        traffic_history.record(self.db, 200, 216, 20, 30)
+        traffic_history.record(self.db, 200, 200 + 3 * traffic_history.INTERVAL + 1, 20, 30)
 
         self.assertEqual(self.rows(), [])
 

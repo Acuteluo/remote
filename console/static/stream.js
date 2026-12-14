@@ -8,6 +8,9 @@
 const FRAME_INIT = 1;
 const FRAME_KEY = 2;
 const FRAME_DELTA = 3;
+// 离线单测的 vm 环境不一定有 performance.now, 模块加载时判一次避免 120Hz 热路径反复 typeof
+const _perfNow = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+  ? () => performance.now() : null;
 
 const MSE_MIME_CANDIDATES = [
   'video/mp4; codecs="avc1.640033"',
@@ -81,6 +84,9 @@ export class StreamClient {
     this.needKey = true;
     this.pendingFrame = null;
     this.drawRaf = 0;
+    this._boundPumpFrame = () => this._pumpFrame();
+    this._cvW = 0;
+    this._cvH = 0;
     this.frameSeq = 0;
 
     // ---- 诊断: 独立 rAF 探针 ----
@@ -220,6 +226,8 @@ export class StreamClient {
       this.container.appendChild(cv);
       this.el = cv;
       this.ctx = cv.getContext('2d', { alpha: false, desynchronized: true });
+      this._cvW = cv.width || 0;
+      this._cvH = cv.height || 0;
     } else {
       const v = document.createElement('video');
       v.className = 'stream-media';
@@ -252,8 +260,10 @@ export class StreamClient {
       this.meta = msg;
       if (this.cap.mode === 'webcodecs') {
         if (this.el) {
-          this.el.width = msg.w || 1280;
-          this.el.height = msg.h || 720;
+          this._cvW = msg.w || 1280;
+          this._cvH = msg.h || 720;
+          this.el.width = this._cvW;
+          this.el.height = this._cvH;
         }
         this._initWebCodecs(msg);
       }
@@ -306,7 +316,7 @@ export class StreamClient {
             try { this.frameQ.shift().close(); } catch (e) {}
           }
           this.frameQ.push(frame);
-          if (!this.drawRaf) this.drawRaf = requestAnimationFrame(() => this._pumpFrame());
+          if (!this.drawRaf) this.drawRaf = requestAnimationFrame(this._boundPumpFrame);
         },
         error: () => {
           this.needKey = true;
@@ -364,18 +374,18 @@ export class StreamClient {
         // 画布 = 码流尺寸, 缩小交给浏览器(CSS + object-fit: contain)。
         // 试过"客户端按显示尺寸重画 + imageSmoothingQuality=high", 实测**更糊** ——
         // 浏览器的降采样路径比 drawImage 好, 别再改成自己缩放(见 README 的死路清单)。
-        if (this.el.width !== f.displayWidth || this.el.height !== f.displayHeight) {
-          this.el.width = f.displayWidth;
-          this.el.height = f.displayHeight;
+        if (this._cvW !== f.displayWidth || this._cvH !== f.displayHeight) {
+          this._cvW = f.displayWidth;
+          this._cvH = f.displayHeight;
+          this.el.width = this._cvW;
+          this.el.height = this._cvH;
         }
         // 单帧绘制耗时(诊断): 硬件加速 canvas 下 2880×1920 实测 0.3~0.4ms, 120Hz 的 8.3ms 预算绰绰有余。
         // 旧记录里的 11~12ms 属于软件绘制路径, 别再用那个数推"画不动"——实测 rAF 120 时绘也能 100+。
-        // performance 不一定存在(离线单测的 vm 环境), 取不到就退化成 0, 绝不能让诊断代码把绘制打断。
-        const now = (typeof performance !== 'undefined' && performance.now)
-          ? performance.now() : 0;
+        const now = _perfNow ? _perfNow() : 0;
         this.ctx.drawImage(f, 0, 0);
         if (now) {
-          const dt = performance.now() - now;
+          const dt = _perfNow() - now;
           this._drawEma = this._drawEma ? this._drawEma * 0.9 + dt * 0.1 : dt;
           this.drawMs = this._drawEma;
         }
@@ -387,7 +397,7 @@ export class StreamClient {
     } finally {
       try { f.close(); } catch (e) {}
     }
-    if (q.length) this.drawRaf = requestAnimationFrame(() => this._pumpFrame());
+    if (q.length) this.drawRaf = requestAnimationFrame(this._boundPumpFrame);
   }
 
   // 独立 rAF 探针: 只数 rAF 回调, 不碰视频帧。连上时启动, 断开时停。

@@ -8,7 +8,10 @@ import time
 
 import meow_relay as relay
 
-INTERVAL = 5
+# 后台采样间隔(秒): 设为 1 分钟(60s), 把每小时 SSH 采样从 720 次降到 60 次(降 12 倍),
+# 本机采样本身仅约 ~0.02 MB/小时, 同时首页“近一小时”分钟图仍保持逐分钟实时更新;
+# record() 会按秒把跨分钟增量精确拆分到对应分钟桶, 保证字节 100% 守恒。
+INTERVAL = 60
 _latest = (None, None)
 _history_error = False
 
@@ -74,8 +77,13 @@ def sample_loop(audit):
                     record(db, at, now, tx - old_tx, rx - old_rx)
                 previous = now, rx, tx
                 _history_error = False
-            # 离线时逐步退避，配置禁用时只检查本地配置。
-            delay = INTERVAL if cfg or snapshot.get("disabled") else min(60, delay * 2)
+            # 离线时逐步退避(上限 15 分钟), 配置禁用时只检查本地配置(30 秒一次, 不走网络)。
+            if cfg:
+                delay = INTERVAL
+            elif snapshot.get("disabled"):
+                delay = 30
+            else:
+                delay = min(900, max(60, delay * 2))
         except Exception as exc:
             previous = None
             if db is not None:
@@ -84,7 +92,7 @@ def sample_loop(audit):
             if not _history_error:
                 audit("traffic", "采样失败 " + type(exc).__name__)
             _history_error = True
-            delay = min(60, delay * 2)
+            delay = min(900, max(60, delay * 2))
         time.sleep(max(1, delay - (time.monotonic() - began)))
 
 
