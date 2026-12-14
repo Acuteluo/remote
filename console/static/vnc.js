@@ -3945,6 +3945,56 @@ function fsSync() {
 document.addEventListener('fullscreenchange', fsSync);
 document.addEventListener('webkitfullscreenchange', fsSync);
 
+// ---- 实验: 窗口态能不能让浏览器给满帧 ----
+// 实测(2026-12-14, 面板恒 120Hz): 全屏 rAF 120, 窗口态静止被压到 60(丢一半帧),
+// 触摸/滚动才抬到 120。页面 JS 没有"要求更高帧率"的 API, 只能试着让浏览器自己觉得
+// "该满帧"。这里挂两种最省事的候选, **默认全关**, 靠 ?boost=anim / ?boost=video 打开:
+//   anim  = 1px 的合成器动画(不占布局、不重绘, 只让合成器持续出帧)
+//   video = 1px 的隐藏 <video>(canvas 120fps 喂流, 走视频帧率匹配那条路)
+// 打开后看第二行的 rAF: 能到 120 说明浏览器是"按有没有持续动画/视频"决定出帧的,
+// 那就值得做成设置项(带耗电提示); 还是 60 就说明只能全屏, 别在这条路上继续花时间。
+(function startBoostProbe() {
+  let mode = '';
+  try { mode = (new URLSearchParams(location.search).get('boost') || '').toLowerCase(); } catch (e) { /* 忽略 */ }
+  if (mode !== 'anim' && mode !== 'video') return;
+  const box = document.createElement('div');
+  box.id = 'vnc-boost-probe';
+  // 1px、几乎透明、不吃指针: 只要求"被画", 不参与布局, 也不影响截屏。
+  box.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:.01;'
+    + 'pointer-events:none;z-index:-1;will-change:transform;';
+  let cleanup = () => {};
+  if (mode === 'anim') {
+    const st = document.createElement('style');
+    st.textContent = '@keyframes vnc-boost-probe{from{transform:translate3d(0,0,0)}'
+      + 'to{transform:translate3d(1px,0,0)}}'
+      + '#vnc-boost-probe{animation:vnc-boost-probe 1s linear infinite}';
+    document.head.appendChild(st);
+    cleanup = () => { box.remove(); st.remove(); };
+  } else {
+    const cv = document.createElement('canvas');
+    cv.width = 2; cv.height = 2;
+    const cx = cv.getContext('2d');
+    let flip = false;
+    const timer = setInterval(() => {
+      flip = !flip;
+      cx.fillStyle = flip ? '#fff' : '#000';
+      cx.fillRect(0, 0, 2, 2);
+    }, 8);
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.autoplay = true;
+    v.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:.01;'
+      + 'pointer-events:none;z-index:-1;';
+    try { v.srcObject = cv.captureStream(120); } catch (e) { /* 老浏览器不支持 */ }
+    v.play().catch(() => {});
+    box.appendChild(v);
+    cleanup = () => { clearInterval(timer); box.remove(); };
+  }
+  document.body.appendChild(box);
+  // 便于在控制台/悬浮提示里确认实验生效; 不想留了就刷新(默认不带参数即关闭)。
+  console.info('[boost] 试探模式已开启:', mode, '—— 看第二行 rAF 是否变 120');
+  window.__vncBoostCleanup = cleanup;
+})();
+
 // ---- 声音去向: 电脑也响 / 只发手机(虚拟输出, 电脑静音) ----
 // 放在设置面板的音量下面, 和「画质」那些用同一套 .seg 分段按钮。
 // 这是**电脑级设置**(存服务端 config.json), 两个页面都照它走, 不用各自加按钮。
