@@ -61,8 +61,8 @@ function runFsInfo(opts) {
     rates: { received: 120, decoded: 120, drawn: 85, raf: 90, drawMs: 11.4, kbps: 24000 },
   });
   assert.equal(lines.length, 3, `应为 3 行, 实际: ${JSON.stringify(lines)}`);
-  assert.match(lines[0], /^H\.265硬编·原画60 · 收 120 · 解 120 fps$/,
-    '编码器标签要照 encoder 走: hevc_vaapi 显示 H.265, 不能一律 H.264');
+  assert.match(lines[0], /^HEVC硬编·原画60 · 收 120 · 解 120 fps$/,
+    '编码器标签要照 encoder 走: hevc_vaapi 显示 HEVC, 不能一律 H.264');
   assert.doesNotMatch(lines[0], /绘|rAF|绘耗/, '第一行不该再出现绘/rAF/绘耗');
   assert.equal(lines[1], '绘 85 fps · rAF 90 · 绘耗 11.4ms');
   assert.match(lines[2], /^画面 30ms 前 · /);

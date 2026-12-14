@@ -139,7 +139,7 @@ function fetchLinkPath() {
 let lastResyncAt = 0;      // 帧龄异常时重对时钟的节流时间戳
 let streamMode = false;
 let webrtcReady = false;
-// H.265: 只有 WebCodecs 能硬解才用(明文 HTTP 的 MSE 不走 HEVC, 避免兼容坑)
+// HEVC: 只有 WebCodecs 能硬解才用(明文 HTTP 的 MSE 不走 HEVC, 避免兼容坑)
 let hevcSupported = false, hevcFailed = false;
 (function probeHevc() {
   if (typeof window.VideoDecoder !== 'function' || !VideoDecoder.isConfigSupported) return;
@@ -478,7 +478,7 @@ function connectStream() {
       if (wantHevc) {
         // HEVC 解码这条路走不通: 记住, 本页后面都用 H.264 重连。
         hevcFailed = true;
-        showPadToast('H.265 解码不可用，已切回 H.264');
+        showPadToast('HEVC 解码不可用，已切回 H.264');
         connect();
         return;
       }
@@ -555,7 +555,7 @@ function connectStream() {
       setTimeout(() => {
         if (streamCli === cli && !connected && !cli.closed && !hevcFailed) {
           hevcFailed = true;
-          showPadToast('H.265 起流超时，已切回 H.264');
+          showPadToast('HEVC 起流超时，已切回 H.264');
           connect();
         }
       }, 4000);
@@ -664,10 +664,10 @@ function renderFsInfo() {
     const pNames = { eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画60' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
-    // 编码器标签照服务端回报的来: HEVC 链路写 H.265, 别一律写 H.264
+    // 编码器标签照服务端回报的来: HEVC 链路写 HEVC, 别一律写 H.264
     // (2026-12-14 修正: native120 实际跑的是 hevc_vaapi, 信息行却显示 H.264)。
     const enc = streamMeta && streamMeta.encoder;
-    const codec = enc === 'hevc_vaapi' ? 'H.265' : 'H.264';
+    const codec = enc === 'hevc_vaapi' ? 'HEVC' : 'H.264';
     const hw = (enc === 'h264_vaapi' || enc === 'hevc_vaapi') ? '硬编' : '';
     video.push(codec + hw + (pLabel ? '·' + pLabel + autoTag : ''));
   }

@@ -30,7 +30,7 @@
 - **Opus 可选通道**：64k ≈ 实测 72kbps（48kHz/20ms），带宽省 ~5×；客户端 `AudioDecoder`
   探测失败自动退回 PCM。
 
-### 采集模块（`/cam`）：H.265 可选 + 播放器级交互
+### 采集模块（`/cam`）：HEVC 可选 + 播放器级交互
 
 - 摄像头复用同一套 H.264 核显推流（`/ws/cam-stream`），带宽比 CPU MJPEG 低 **5~8 倍**，
   最高 1080p/60fps（按设备上限自动适配），MJPEG 自动兜底。
@@ -172,7 +172,7 @@ tailscale serve --bg 8390
 
 ## 细节与踩坑记录
 
-### 摄像头采集：HEVC + Opus（能 265 就 265）
+### 摄像头采集：HEVC + Opus（能 HEVC 就 HEVC）
 
 `/cam` 的高清通道（`/ws/cam-stream`）原来固定 H.264，现在跟远程桌面用同一套判断：
 
