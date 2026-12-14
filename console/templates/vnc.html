@@ -119,7 +119,13 @@
   /* 设置行排版: 面板只有 302px。标签不折行、按钮文字不断行,
      滑块允许压缩 —— 这样每行都能塞得下, 不用折行。
      (标签一折行会变成"触控板/高度", 按钮一压缩会竖排成单字。) */
-  .setrow > span:first-child { flex: none; white-space: nowrap; }
+  /* 行标题比正文醒目一档: 更亮 + 半粗 + 一点点字距(2026-12-14 用户要求"标题再加深一点颜色突出")。
+     只加粗不改字号, 免得 302px 的面板里按钮被挤掉。 */
+  .setrow > span:first-child { flex: none; white-space: nowrap; color: #f5faff;
+    font-weight: 600; letter-spacing: .2px; }
+  /* 画质档位那行标题很长, 必须允许折行, 否则加粗后会顶出面板 */
+  .setrow.block { display: block; }
+  .setrow.block > span:first-child { white-space: normal; line-height: 1.5; }
   .setrow .seg { flex: none; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
   .setrow .seg button { white-space: nowrap; padding: 5px 11px; }
   .setrow input[type=range] { flex: 1 1 60px; min-width: 60px; }
@@ -500,7 +506,7 @@
   <div id="set-panel" style="display:none;position:absolute;right:8px;top:8px;width:302px;
        max-height:calc(100% - 16px);overflow-y:auto;
        background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;z-index:70">
-    <div class="setrow" style="display:block"><span>画质档位（名称 · 码率 · 画面宽度，按码率从高到低）</span>
+    <div class="setrow block"><span>画质档位（名称 · 码率 · 画面宽度，按码率从高到低）</span>
       <div class="seg sp" id="set-stream-preset">
         <button data-sp="native120" data-hi title="120fps · 32Mbps · 2880×1920（跑满 120Hz 面板；解不了会自动退回原画60）" hidden><span class="sp-label">原画120 · 32M · 2880×1920</span></button>
         <button data-sp="native" title="60fps · 24Mbps · 2880×1920（原始分辨率，锐度已提高）"><span class="sp-label">原画60 · 24M · 2880×1920</span></button>

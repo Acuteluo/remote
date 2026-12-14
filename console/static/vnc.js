@@ -664,8 +664,12 @@ function renderFsInfo() {
     const pNames = { eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画60' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
-    video.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
-      + (pLabel ? '·' + pLabel + autoTag : ''));
+    // 编码器标签照服务端回报的来: HEVC 链路写 H.265, 别一律写 H.264
+    // (2026-12-14 修正: native120 实际跑的是 hevc_vaapi, 信息行却显示 H.264)。
+    const enc = streamMeta && streamMeta.encoder;
+    const codec = enc === 'hevc_vaapi' ? 'H.265' : 'H.264';
+    const hw = (enc === 'h264_vaapi' || enc === 'hevc_vaapi') ? '硬编' : '';
+    video.push(codec + hw + (pLabel ? '·' + pLabel + autoTag : ''));
   }
   if (connected) video.push(rateCore());
   const draw = connected ? rateDraw() : '';

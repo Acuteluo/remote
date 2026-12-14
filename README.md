@@ -1,39 +1,62 @@
 # MEOW Remote —— 手机远程控制 Linux 桌面
 
-用手机（或任意浏览器）随时随地操控家里的 Ubuntu X11 桌面：**60fps 硬件编码远程桌面 + 超低延迟音视频采集 + 实时系统面板 + Web 终端**。  
-后端基于**纯 Python 标准库**（自研零依赖 WebSocket + Intel VAAPI H.264 推流 + XTest 亚毫秒输入），前端资源全部本地化，配合 **Tailscale** 跨网、4G/5G 也能流畅使用。
+用手机（或任意浏览器）随时随地操控家里的 Ubuntu X11 桌面：**最高 120fps 的全屏远程桌面 + 超低延迟音视频 + 实时系统面板 + Web 终端**。
+后端基于**纯 Python 标准库**（自研零依赖 WebSocket + Intel VAAPI HEVC/H.264 推流 + XTest 亚毫秒输入），前端资源全部本地化，配合 **Tailscale** 跨网，4G/5G 也能流畅使用。
 
 ---
 
-## 核心特色
+## 项目特色
 
-- **60fps 核显硬件编解码远程桌面（默认 H.264，VNC 保底）**
-  - Intel VAAPI `h264_vaapi` 硬件编码 + `scale_vaapi` 硬件缩放，支持 **WebCodecs 硬解（HTTPS）** 与 **MSE 硬解（HTTP）** 双栈自动适配；无硬解或异常时一键回退 noVNC。
-  - 提供 6 档画质预设（从 `极弱网 220kbps` / `4G省流 750kbps` 到 `极速 60fps` / `原画`），切档即刻生效且自动清理旧编码进程。
-  - **移动端深度交互**：XTest 亚毫秒级鼠标/滚轮注入、全屏 1~4× 双指缩放与直接触控（自动忽略黑边）、**XFixes 光标识别智能弹键盘**（仅点击真实输入框才唤出输入面板，可关闭）、**蓝牙/外接键盘自动识别**免弹窗直输。
-- **~80ms 超低延迟音频 & 硬件加速采集模块（`/cam`）**
-  - **系统声音 & 麦克风均走 WebAudio PCM（`/ws/audio-low`）**：绕开浏览器 `<audio>` ~5 秒直播缓冲，延迟从 **~5000ms 降至 ~80ms**。
-  - **摄像头复用 H.264 核显推流（`/ws/cam-stream`）**：带宽相比 CPU MJPEG 降低 **5~8 倍**，最高支持 `1080p / 60fps`（自动适配设备硬件上限），MJPEG 自动兜底。
-  - **网页视频风格播放器交互**：点击画面唤出控制浮层（~1.2 秒无操作自动上下隐去），右下角集成全屏切换与横向音量拉条（默认满音量）；麦克风进页自动扫描（自动解除 PipeWire 默认静音）并支持下拉选麦与实时 dB 电平表。
-- **实时状态面板（`/home`）与 Web 终端（`/term`）**
-  - 每核 CPU（含大小核分组）与历史曲线、内存、温度、电池功率、Wi-Fi 信号、磁盘、核显、TOP 进程（支持结束）、窗口列表、Tailscale 节点；多端共享 0.8s 快照缓存 + 前端 DOM 差量更新。
-  - xterm.js + pty bash，手机快捷键条（Esc / Tab / Ctrl-C / 方向键等），pty 突发输出 4ms 合并 + `TCP_NOTSENT_LOWAT` 防刷屏卡死。
-- **隐私与安全优先**
-  - 摄像头/麦克风默认关闭、离开页面或切后台立即终止采集进程并熄灭指示灯；子进程绑定 `PR_SET_PDEATHSIG(SIGKILL)` 绝不残留孤儿 `ffmpeg`。
-  - 服务仅监听 `127.0.0.1`，对外经 `tailscale serve`（HTTPS）或 `lan_forward.py` 转发，VNC 端口永不直接暴露。
+### 远程桌面：最高 120fps（全屏实测满帧）
 
----
+- **`native120` 档**：2880×1920 @ 120fps、32Mbps，跑满这块 120Hz 面板。
+  全屏实测（2026-12-14，直连）：**收 119 / 解 119 / 绘 113 / rAF 120 / 绘耗 0.3ms**，
+  画面帧龄 5ms、图传往返 7ms；动态画面稳在 **118~121fps**，帧间隔 p95 12.1ms（60fps 档是 20.0ms）。
+  代价是编码 CPU 7.9% → 13.2%、整包功耗 +1.7W；带宽不变（码率是 bit/s，帧率只影响每帧比特数）。
+- **编码：HEVC 优先**。Intel VAAPI `hevc_vaapi` 为主、`h264_vaapi` 次之、无核显回退 `libx264`；
+  HEVC 只走 WebCodecs 通道，MSE 通道固定 H.264（避免 fMP4 + hvc1 的兼容坑）。
+- **解码双栈自动适配**：WebCodecs `VideoDecoder`（HTTPS，无容器缓冲，延迟最低 ~25–50ms）
+  与 MSE（明文 HTTP 也能用，主动追直播边缘 ~60–120ms）；都不行一键回退 noVNC。
+- **零拷贝采集**：KMS 从显存抓帧 → VAAPI 硬编，`-probesize 32` + 显式 `-r` 把首帧压到 ~90ms。
+- **移动端输入**：XTest 亚毫秒鼠标/滚轮注入、全屏 1~4× 双指缩放与直接触控（自动忽略黑边）、
+  XFixes 光标识别智能弹键盘、蓝牙/外接键盘免弹窗直输。
+- **画质档位 8 档**（从 720×480@20/250k 到 2880×1920@120/32M），切档即刻生效并清理旧编码进程；
+  自动行为只有「首次按链路定档」和「高刷档 4 秒无首帧退回同族 60fps」，出过画面后只认手选。
 
-## 实测效果
+### 声音：~80ms，而不是 5 秒
+
+- 系统声音与麦克风都走 **WebAudio PCM（`/ws/audio-low`）**，绕开浏览器 `<audio>` 的 ~5 秒直播缓冲，
+  延迟 **~5000ms → ~80ms**（20ms 分包，48KB/s）。
+- **Opus 可选通道**：64k ≈ 实测 72kbps（48kHz/20ms），带宽省 ~5×；客户端 `AudioDecoder`
+  探测失败自动退回 PCM。
+
+### 采集模块（`/cam`）：H.265 可选 + 播放器级交互
+
+- 摄像头复用同一套 H.264 核显推流（`/ws/cam-stream`），带宽比 CPU MJPEG 低 **5~8 倍**，
+  最高 1080p/60fps（按设备上限自动适配），MJPEG 自动兜底。
+- 服务端支持完整 HEVC 链路（`codec=hevc` → `hevc_vaapi` → 失败退回 h264），
+  客户端默认不请求（见「已知问题」）。
+- 点击画面唤出控制浮层（~1.2s 无操作自动隐去）、右下角全屏与音量条、进页自动扫麦并解除 PipeWire 静音。
+
+### 实时面板、终端与运维
+
+- `/home`：每核 CPU（含大小核分组）与历史曲线、内存、温度、电池功率、Wi-Fi 信号、磁盘、核显、
+  TOP 进程、窗口列表、Tailscale 节点；多端共享 0.8s 快照 + 前端 DOM 差量更新。
+- `/term`：xterm.js + pty bash，手机快捷键条（Esc/Tab/Ctrl-C/方向键），4ms 突发合并 + `TCP_NOTSENT_LOWAT` 防刷屏卡死。
+- **隐私与安全**：摄像头/麦克风默认关闭、离开页面即终止采集并熄灯；子进程 `PR_SET_PDEATHSIG(SIGKILL)`
+  绝不残留孤儿 ffmpeg；服务仅监听 `127.0.0.1`，对外只经 `tailscale serve`（HTTPS）或 `lan_forward.py`，
+  VNC 端口永不直接暴露。
+
+### 实测效果
 
 测试环境：Ubuntu 22.04 · Intel Core Ultra 5 125H（Arc 核显 `/dev/dri/renderD128`）· Tailscale 局域网 / 移动网络
 
 | 指标 | 优化前（传统方案） | 当前方案（实测） | 提升 |
 |---|---|---|---|
-| **远程桌面帧率 / 编码** | noVNC CPU 抓屏 ~15–25fps | **VAAPI H.264 稳定 60fps**（单帧编码 ~9.3ms） | 帧率 2.5~4×，画质更清晰 |
+| **远程桌面帧率 / 编码** | noVNC CPU 抓屏 ~15–25fps | **VAAPI H.264/HEVC 稳定 60fps，高刷档 120fps**（60fps 单帧编码 ~9.3ms） | 帧率 2.5~5×，画质更清晰 |
 | **音频延迟（系统/麦克风）** | `<audio>` HTTP MP3 ~5,000ms | **WebAudio PCM ~80ms**（20ms 分包，48KB/s） | 延迟降低 **~60×** |
 | **音频带宽（Opus 可选）** | PCM 24kHz 单声道 16bit = 384kbps | **Opus 64k ≈ 实测 72kbps**（48kHz，20ms/帧） | 带宽省 **~5×** |
-| **摄像头视频带宽** | CPU MJPEG（720p@30fps ~8–12Mbps） | **VAAPI H.264 ~1.5Mbps**（HEVC 可选，见下） | 带宽节省 **5~8×** |
+| **摄像头视频带宽** | CPU MJPEG（720p@30fps ~8–12Mbps） | **VAAPI H.264 ~1.5Mbps**（HEVC 可选） | 带宽节省 **5~8×** |
 | **弱网抗缓冲膨胀** | 内核缓冲积压数秒旧帧 | `TCP_NOTSENT_LOWAT` + GOP 安全丢帧 | 卡顿后秒追最新帧 |
 | **WebSocket 解码性能** | Python 逐字节 XOR | 大整数 C 速掩码解码 + `sendmsg` 零拷贝 | 解包提速 **50×** |
 | **首帧延迟（切档/重连）** | kmsgrab 要等 400ms（24fps 档 1 秒） | **~90ms**（`-probesize 32` + 显式 `-r`） | 快 **4~10×** |
@@ -43,12 +66,111 @@
 > 一起丢了（kmsgrab 会空转到 400fps 硬编），所以必须用 `-r` 把输出帧率钉死——这两个参数
 > 是一对，`console/tests/stream_cmd_latency_check.py` 守着它们。
 
-> **高刷档**：这块面板是 2880×1920@120Hz，设置里有「原画120」「极速90」两档（只有 WebCodecs
-> 客户端才显示，解不了会自动退回同族 60fps 档）。实测动态画面下 120fps 稳在 **118~121fps**、
-> 帧间隔 p95 **12.1ms**（60fps 档是 20.0ms）：代价是编码 CPU 7.9% → 13.2%（1.67×）和整包功耗
-> **+1.7W**（平台 +2.5W）；带宽不变——码率是 bits/s，帧率只影响每帧分到多少比特。
-> 关键前提是 `-r` 把输出帧率钉死（kmsgrab 自己的 `-framerate` 对 90 会跑到 428fps），
-> 以及 codec Level 必须跟着抬到 6.1，否则浏览器会拒掉解码配置。
+> **高刷档的关键前提**：`-r` 钉死输出帧率（kmsgrab 自己的 `-framerate` 对 90 会跑到 428fps），
+> 以及 codec Level 必须跟着抬到 6.1（`avc1.64003D` / `hvc1.1.6.L183.90`），否则浏览器会拒掉解码配置。
+> 高刷档只在 WebCodecs 客户端显示，解不了会自动退回同族 60fps 档。
+
+---
+
+## 项目结构
+
+### 系统架构图
+
+```text
+                    ┌─▶ Tailscale Serve (HTTPS) ──▶ 解锁 WebCodecs 超低延迟硬解（推荐）
+手机 / 浏览器 ──────┤
+                    └─▶ http://<LAN/TS IP>:8390 ──▶ lan_forward.py（端口镜像 + TCP 调优）
+                                                            │
+                                                            ▼
+                                           127.0.0.1:8390  meow-console
+                                                            │
+       ┌────────────────────┬───────────────────┬───────────┴──────────┬──────────────────┐
+       ▼                    ▼                   ▼                      ▼                  ▼
+  /ws/stream           /ws/audio-low      /ws/cam-stream          /ws/term           /ws/status
+  VAAPI H.264/HEVC     24kHz PCM ~80ms    VAAPI H.264 摄像头      pty bash 终端       1Hz 共享快照
+  60/90/120fps         (系统音 / 麦克风)   (/ws/cam MJPEG 兜底)    (4ms 突发合并)      + /api/log
+  + XTest / XFixes
+       │
+  (/ws/vnc ──▶ 127.0.0.1:5900 x11vnc 保底，仅回环永不对外)
+```
+
+### 目录结构
+
+```text
+.
+├── install.sh                    # 一键安装（幂等，配置 systemd 用户服务）
+├── lan_forward.py                # 网卡 IP → 127.0.0.1 镜像转发（低延迟 TCP 参数调优）
+├── bin/                          # 不分发的本机二进制（ffmpeg 7 / ffmpeg-kms / go2rtc / filebrowser）
+├── console/
+│   ├── server.py                 # 主服务（纯标准库 HTTP/WS、路由、权限、审计）
+│   ├── stream_engine.py          # 流媒体引擎（VAAPI 编码、KMS 采集、XTest/XFixes、低延迟音频）
+│   ├── stream_frames.py          # 帧队列/丢帧与码控辅助
+│   ├── stream_input.py           # 输入注入（鼠标/滚轮/键盘）
+│   ├── vncproxy.py               # noVNC ↔ x11vnc 桥（RFB 保底通道）
+│   ├── media.py                  # 摄像头/音频采集与编解码协商
+│   ├── collector.py              # 系统状态采集（CPU/内存/温度/电池/Wi-Fi/进程/窗口）
+│   ├── meow_relay.py             # 个人中继与流量统计
+│   ├── traffic_history.py        # 流量历史（sqlite，按服务器/网卡隔离）
+│   ├── netinfo.py / conf.py / auth.py / state.py / clip.py / term.py
+│   ├── xinput.py / xenv.py / pty_shell.py / wsproto.py / webrtc_gateway.py
+│   ├── templates/                # 页面模板（vnc / cam / home / term / log / login / theme）
+│   ├── static/
+│   │   ├── stream.js             # WebCodecs + MSE 双栈解码器 & 低延迟音频播放
+│   │   ├── vnc.js                # 远程桌面交互（触控板、全屏缩放直触、画质切换、VNC 回退）
+│   │   ├── cam.js                # 采集模块（H.264/MJPEG、自动扫麦选麦、浮层控制栏）
+│   │   ├── smart_kb.js           # 智能输入框检测（点输入框才弹键盘）
+│   │   ├── hw_keyboard.js        # 蓝牙/外接硬件键盘识别直输
+│   │   ├── link-state.js         # 直连/中继/DERP 路径标签
+│   │   ├── home.js / term.js / log.js / theme.js / traffic.js / webrtc.js
+│   │   └── vendor/               # 本地化前端依赖（noVNC / xterm.js，断网可用）
+│   ├── data/                     # 运行时数据（auth.json / config.json / audit.log，不入库）
+│   └── tests/                    # 离线单测与链路自检（Python + Node .cjs）
+├── docs/
+│   ├── 组件细节.md                # 各模块协议与运行细节
+│   ├── 排查记录.md                # 踩坑与性能调优记录
+│   ├── 2026-10-08代码排查.md
+│   └── 2026-12-14原画120清晰基线.md
+└── scripts/                      # KMS 采集/ffmpeg7/WebRTC 网关的准备脚本
+```
+
+---
+
+## 快速开始
+
+### 前置条件
+
+- **Ubuntu 22.04**（其他 systemd + X11 发行版兼容）
+- **X11 图形会话**（Wayland 无法抓屏；推荐 Intel 核显开启 VAAPI 硬编，无核显自动回退 `libx264`）
+- **Tailscale**（跨网访问用；同一局域网可不装）
+
+### 安装与启动
+
+```bash
+git clone <你的仓库> ~/remote && cd ~/remote
+./install.sh                    # 默认端口 8390（可加 --port 9000）
+```
+
+如需无人值守直接写入账号密码：
+
+```bash
+MEOW_USER=你的账号 MEOW_PASSWORD=你的密码 ./install.sh
+```
+
+首次访问 `http://<本机IP>:8390` 会引导设置登录账号和密码（仅保存随机盐 + SHA-256 哈希于 `console/data/auth.json`）。
+
+### 推荐：开启 Tailscale HTTPS 直连（解锁 WebCodecs）
+
+现代手机浏览器仅在 **HTTPS** 环境下开放 `WebCodecs VideoDecoder`。在宿主机执行一次即可永久获得合法 TLS 证书域名：
+
+```bash
+tailscale serve --bg 8390
+```
+
+随后直接用手机访问 `https://<你的主机名>.<你的tailnet>.ts.net/`，即可自动启用 WebCodecs 最低延迟硬解（也可继续使用 `http://<Tailscale IP>:8390` 走 MSE 硬解）。
+
+---
+
+## 细节与踩坑记录
 
 ### 摄像头采集：HEVC + Opus（能 265 就 265）
 
@@ -132,7 +254,7 @@ PCM 是 24kHz 单声道 16bit = **384kbps**；语音用 Opus 64k 就够，弱网
 > （码控缓冲重新充能）、分辨率还在 1920/2880 之间变，用户看到的就是"一时清楚一时糊"。
 > 拥塞不靠换档解决：服务端在 TCP 层按帧龄/在途预算丢帧（`_eco_congested`）。
 
-> 实测过的三条死路（都别再做）：
+> 实测过的死路（都别再做）：
 > 1. **加码率**：同一帧 14M 和 48M 编出来一模一样（SSIM 都 0.9996），界面对 HEVC 太好压。
 > 2. **降分辨率**（以为小屏上每像素比特更高会更清楚）：1920 档要先被 `scale_vaapi` 预缩放一次，
 >    笔画在编码前就软了，浏览器再缩一次，两次重采样反而更糊。
@@ -143,6 +265,8 @@ PCM 是 24kHz 单声道 16bit = **384kbps**；语音用 Opus 64k 就够，弱网
 > 5. **客户端按显示尺寸重画**（`drawImage` + `imageSmoothingQuality='high'`）：以为能替掉浏览器
 >    对大画布的降采样，实测**比默认更糊**——浏览器（`object-fit: contain`）的降采样路径比
 >    手动 drawImage 好。**已删除**。画布保持码流尺寸、缩小交给浏览器，这就是最清楚的版本。
+> 6. **窗口态强行提帧率**（1px 合成器动画 / 1px 隐藏 `<video>` + 120fps canvas 流）：两种都
+>    试过，rAF 仍是 60。**已删除**（见「已知问题」）。
 >
 > 真要说"更清楚"只有两条：**捏合放大到 1:1**（原画的真实像素），以及**别在远端把字变小**。
 > 码率确实有影响，但只在放大到 1:1 时（SSIM 3M→0.9752 / 24M→0.9848，拐点 12~16M）。
@@ -151,90 +275,6 @@ PCM 是 24kHz 单声道 16bit = **384kbps**；语音用 Opus 64k 就够，弱网
 > 所以「高刷」和「锐度」在同等码率下是对立的；这里把原画120 提到 32M，就是让它每帧的
 > 比特数不低于原来原画60 的水平。移动60 保持 1600×1066/5M（约 2.4GB/小时）——实测升到
 > 1920×1280 要 7M 才能维持同等锐度，但流量会涨到 3.5GB/小时，对中继/移动网络不划算。
-
----
-
-## 架构与模块结构
-
-### 系统架构图
-
-```text
-                    ┌─▶ Tailscale Serve (HTTPS) ──▶ 解锁 WebCodecs 超低延迟硬解（推荐）
-手机 / 浏览器 ──────┤
-                    └─▶ http://<LAN/TS IP>:8390 ──▶ lan_forward.py（端口镜像 + TCP 调优）
-                                                            │
-                                                            ▼
-                                           127.0.0.1:8390  meow-console
-                                                            │
-       ┌────────────────────┬───────────────────┬───────────┴──────────┬──────────────────┐
-       ▼                    ▼                   ▼                      ▼                  ▼
-  /ws/stream           /ws/audio-low      /ws/cam-stream          /ws/term           /ws/status
-  VAAPI H.264 60fps    24kHz PCM ~80ms    VAAPI H.264 摄像头      pty bash 终端       1Hz 共享快照
-  + XTest / XFixes     (系统音 / 麦克风)   (/ws/cam MJPEG 兜底)    (4ms 突发合并)      + /api/log
-       │
-  (/ws/vnc ──▶ 127.0.0.1:5900 x11vnc 保底，仅回环永不对外)
-```
-
-### 目录结构
-
-```text
-.
-├── install.sh                    # 一键安装脚本（幂等，配置 systemd 用户服务）
-├── lan_forward.py                # 网卡 IP → 127.0.0.1 镜像转发（低延迟 TCP 参数调优）
-├── console/
-│   ├── server.py                 # 主服务（纯标准库 HTTP/WS、路由、状态采集、权限与审计）
-│   ├── stream_engine.py          # 核心流媒体引擎（VAAPI H.264、XTest/XFixes、低延迟音频、H.264 摄像头）
-│   ├── pty_shell.py              # Web 终端独立 pty 包装器
-│   ├── templates/                # 页面模板（vnc / cam / home / term / log / login / theme）
-│   ├── static/
-│   │   ├── stream.js             # WebCodecs + MSE 双栈解码器 & LowLatencyAudioPlayer
-│   │   ├── vnc.js                # 远程桌面交互（触控板、全屏缩放直触、画质切换、VNC 回退）
-│   │   ├── smart_kb.js           # 智能输入框检测（点击输入框自动唤出/收回软键盘）
-│   │   ├── hw_keyboard.js        # 蓝牙/外接硬件键盘自动识别直输
-│   │   ├── cam.js                # 采集模块（H.264/MJPEG、自动扫麦选麦、视频浮层控制栏）
-│   │   ├── home.js / term.js / log.js
-│   │   └── vendor/               # 本地化前端依赖（noVNC / xterm.js，断网可用）
-│   ├── data/                     # 运行时数据（auth.json / config.json / audit.log，不入库）
-│   └── tests/                    # 离线单测与链路自检（preflight / stream / cam / 前端 .cjs）
-└── docs/
-    ├── 排查记录.md                # 踩坑与性能调优记录
-    └── 组件细节.md                # 各模块协议与运行细节
-```
-
----
-
-## 快速开始
-
-### 前置条件
-
-- **Ubuntu 22.04**（其他 systemd + X11 发行版兼容）
-- **X11 图形会话**（Wayland 无法抓屏；推荐 Intel 核显开启 VAAPI 硬编，无核显自动回退 `libx264`）
-- **Tailscale**（跨网访问用；同一局域网可不装）
-
-### 安装与启动
-
-```bash
-git clone <你的仓库> ~/remote && cd ~/remote
-./install.sh                    # 默认端口 8390（可加 --port 9000）
-```
-
-如需无人值守直接写入账号密码：
-
-```bash
-MEOW_USER=你的账号 MEOW_PASSWORD=你的密码 ./install.sh
-```
-
-首次访问 `http://<本机IP>:8390` 会引导设置登录账号和密码（仅保存随机盐 + SHA-256 哈希于 `console/data/auth.json`）。
-
-### 推荐：开启 Tailscale HTTPS 直连（解锁 WebCodecs）
-
-现代手机浏览器仅在 **HTTPS** 环境下开放 `WebCodecs VideoDecoder`。在宿主机执行一次即可永久获得合法 TLS 证书域名：
-
-```bash
-tailscale serve --bg 8390
-```
-
-随后直接用手机访问 `https://<你的主机名>.<你的tailnet>.ts.net/`，即可自动启用 WebCodecs 最低延迟硬解（也可继续使用 `http://<Tailscale IP>:8390` 走 MSE 硬解）。
 
 ---
 
@@ -258,10 +298,6 @@ for f in console/tests/*.cjs; do node "$f"; done
 ```
 
 ---
-
-## 许可证
-
-MIT（见 [LICENSE](LICENSE)）。
 
 ## 可选个人中继与流量统计
 
@@ -309,3 +345,37 @@ ECS，也不显示流量。旧版只在源码写过地址的用户执行一次 `
 数据保存在本机 `console/data/usage-*.sqlite3`，按服务器和网卡隔离。采样时保留控制台本地
 今天和前六天。首条读数、重启、断采和计数重置不推算缺失区间，跨分钟的相邻采样按时间比例拆分。
 因此图表与旧版累计统计可能不同，旧累计值不会回填到图表中。
+
+---
+
+## 已知问题
+
+### 窗口态（非全屏）被浏览器压帧 —— 目前唯一影响体验的已知问题
+
+- **现象**：非全屏时画面只有 60fps。全屏信息区第二行会显示 `绘 60 · rAF 60 · 窗口·压帧`，
+  而第一行的 `收/解` 仍是 120 —— 等于**丢了一半帧**。
+- **交互会临时解除**：触摸/滚动/操作时 rAF 会逐渐升到 120、`绘` 跟着上去；
+  **停手两三秒又降回 60**。
+- **全屏不受影响**：`绘` 稳定 100~110+，`rAF` 稳定 120，长时间不掉。
+- **不是面板**：系统「显示刷新率」叠加层全程 120Hz，锁 120Hz 也没用（锁的是面板模式，
+  不是浏览器的出帧节奏）。
+- **不是管线**：`绘耗` 0.3~0.4ms，收/解都是 120，链路和硬件解码都跟得上。
+- **原因**：Edge / Chromium 在窗口态按「有没有交互」调度出帧，页面 JS 没有 API 能要求更高帧率。
+- **试过无效**（已从代码中撤掉）：1px 合成器动画、1px 隐藏 `<video>` + 120fps canvas 流。
+- **绕法**：想看满帧就全屏——全屏信息区的按钮（触控中/键盘/PrtSc/滚轮）都在，够用。
+
+### 其他已知限制
+
+- **摄像头 HEVC 默认关闭**（`CAM_TRY_HEVC = false`）：Android Chrome 上 `isConfigSupported`
+  可能谎报支持，实播反而更慢；想试改常量并看日志。
+- **MSE 通道没有解码回调**：拿不到「解」的帧率，信息行只显示「绘」——这是设计限制，不是故障。
+- **只支持 X11 抓屏**：Wayland 会话下 kmsgrab 不可用（会退到 VNC 保底，帧率明显更低）。
+- **无核显时回退 `libx264`**：软件编码撑不住 2880×1920@120，高刷档会明显掉帧，建议换 60fps 档。
+- **高刷档只在 WebCodecs 客户端出现**：明文 HTTP（MSE）看不到「原画120 / 极速90」两档，
+  这是刻意的（MSE 不解 HEVC，硬塞只会黑屏）。
+
+---
+
+## 许可证
+
+MIT（见 [LICENSE](LICENSE)）。
