@@ -22,7 +22,7 @@
 // ======================================================================
 
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
-import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=13';
+import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=14';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=3';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
@@ -652,6 +652,11 @@ function renderPing(ms) {
 let lastKbs = 0, lastFps = 0;
 let tailnetHint = '';
 
+// 全屏信息区固定三行(空行自动省略):
+//   ① 编码/档位 + 收/解        —— "流进来多少、解出来多少"
+//   ② 绘/rAF/绘耗              —— "手机这一端画得动吗"; rAF 就是屏幕当前刷新节拍,
+//                                 rAF 掉到 60 时绘必然也跟着掉, 一眼能分辨是手机降频还是我们丢帧
+//   ③ 帧龄/带宽/网络/图传往返   —— 链路口径
 function renderFsInfo() {
   const el = $('vnc-fs-info');
   if (!el) return;
@@ -663,7 +668,8 @@ function renderFsInfo() {
     video.push('H.264' + (streamMeta && streamMeta.encoder === 'h264_vaapi' ? '硬编' : '')
       + (pLabel ? '·' + pLabel + autoTag : ''));
   }
-  if (connected) video.push(streamRates ? rateDetails() : lastFps.toFixed(0) + 'fps');
+  if (connected) video.push(rateCore());
+  const draw = connected ? rateDraw() : '';
   const parts = [];
   if (connected) parts.push('画面 ' + fmtLag(curFrameAge) + ' 前');
   if (lastKbs) {
@@ -672,7 +678,8 @@ function renderFsInfo() {
   }
   parts.push(pingEma ? '网络 ' + Math.round(pingEma) + 'ms' : '网络 --');
   if (streamRtt != null) parts.push('图传往返 ' + Math.round(streamRtt) + 'ms');
-  el.textContent = [video.join(' · '), parts.join(' · '), tailnetHint].filter(Boolean).join('\n');
+  el.textContent = [video.join(' · '), draw, parts.join(' · '), tailnetHint]
+    .filter(Boolean).join('\n');
 }
 
 // 用户要求这一栏显示**本地帧率**和**画面延时(=最新一帧是多少秒以前的)**。
@@ -680,9 +687,27 @@ function renderFsInfo() {
 // (心跳很快但画面卡住的情况完全存在), 两回事。
 // 帧率 0 不上色: 桌面静止时 x11vnc 本来就不发帧, 那不是故障。
 let lastRateText = '', lastRateCls = '', lastRateTitle = '';
-function rateDetails() {
+// 收/解: 链路与解码端。全屏信息区第一行用这个(与绘制分开, 见 renderFsInfo)。
+function rateCore() {
+  if (!streamRates) return lastFps.toFixed(0) + 'fps';
   const fmt = n => n == null ? '—' : n.toFixed(0);
-  return `收 ${fmt(streamRates.received)} · 解 ${fmt(streamRates.decoded)} · 绘 ${fmt(streamRates.drawn)} fps`;
+  return `收 ${fmt(streamRates.received)} · 解 ${fmt(streamRates.decoded)} fps`;
+}
+// 绘/rAF/绘耗: 手机这一端的绘制与屏幕节拍。全屏信息区**单独第二行**。
+// rAF = requestAnimationFrame 每秒回调次数(= 手机的合成器/屏幕当前刷新节拍);
+// 绘 = 真正画到画布上的帧数, 一次 rAF 最多画一帧, 所以 rAF 一降绘必然跟着降;
+// 绘耗 = 单帧 drawImage 的耗时(2880x1920 一帧约 11~12ms, 贴着 90Hz 的 11.1ms 预算)。
+function rateDraw() {
+  if (!streamRates || streamRates.drawn == null) return '';
+  const fmt = n => n == null ? '—' : n.toFixed(0);
+  const out = [`绘 ${fmt(streamRates.drawn)} fps`];
+  if (streamRates.raf) out.push(`rAF ${fmt(streamRates.raf)}`);
+  if (streamRates.drawMs) out.push(`绘耗 ${streamRates.drawMs.toFixed(1)}ms`);
+  return out.join(' · ');
+}
+// 单行版: 设置面板的 #stream-rates 与悬浮提示用(那里没有分行需求)。
+function rateDetails() {
+  return [rateCore(), rateDraw()].filter(Boolean).join(' · ');
 }
 function paintRate() {
   if (document.hidden) return;

@@ -83,6 +83,16 @@ export class StreamClient {
     this.drawRaf = 0;
     this.frameSeq = 0;
 
+    // ---- 诊断: 独立 rAF 探针 ----
+    // 「绘」的计数点在 _pumpFrame 里, 一次 rAF 回调最多画一帧, 所以 **绘 ≈ min(解码帧率, rAF 帧率)**。
+    // 一旦出现「收/解 都是 120 而 绘 卡在 60」, 只可能是浏览器的 rAF 本身变成 60Hz
+    // (手机把屏幕刷新率降到 60 / 合成器降频), 而不是绘制管线丢帧。
+    // 这个探针不依赖任何视频帧, 单独数 rAF 节拍, 用来把这两种情况分开。
+    this.rafFps = 0;          // 最近 1 秒 rAF 回调次数(= 合成器/屏幕的节拍)
+    this.drawMs = 0;          // drawImage 单帧耗时(EMA, ms) —— 判断 90Hz 下 85fps 是不是画不动
+    this._rafId = 0; this._rafN = 0; this._rafT = 0;
+    this._drawEma = 0;
+
     // MSE 状态
     this.ms = null;
     this.sb = null;
@@ -149,6 +159,7 @@ export class StreamClient {
       if (this.ws !== ws) return;
       this.connected = true;
       this.lastFrameAt = Date.now();
+      this._startRafProbe();          // 诊断: 数 rAF 节拍(与视频帧无关)
       if (!this.opts.watchDisplay) this._startStallWatchdog();
       if (this.cap.mode === 'mse') this._initMse();
     };
@@ -353,7 +364,16 @@ export class StreamClient {
           this.el.width = f.displayWidth;
           this.el.height = f.displayHeight;
         }
+        // 单帧绘制耗时(诊断): 90Hz 下如果 绘 只有 ~85, 通常就是这里 11~12ms 压不进 11.1ms 的帧预算。
+        // performance 不一定存在(离线单测的 vm 环境), 取不到就退化成 0, 绝不能让诊断代码把绘制打断。
+        const now = (typeof performance !== 'undefined' && performance.now)
+          ? performance.now() : 0;
         this.ctx.drawImage(f, 0, 0);
+        if (now) {
+          const dt = performance.now() - now;
+          this._drawEma = this._drawEma ? this._drawEma * 0.9 + dt * 0.1 : dt;
+          this.drawMs = this._drawEma;
+        }
         if (this.counts) this.counts.drawn++;
         this._displayed();
       }
@@ -363,6 +383,31 @@ export class StreamClient {
       try { f.close(); } catch (e) {}
     }
     if (q.length) this.drawRaf = requestAnimationFrame(() => this._pumpFrame());
+  }
+
+  // 独立 rAF 探针: 只数 rAF 节拍, 不碰视频帧。连上时启动, 断开时停。
+  _startRafProbe() {
+    if (this._rafId) return;
+    this._rafN = 0; this._rafT = 0;
+    const step = (t) => {
+      this._rafId = 0;
+      if (!this.connected) return;
+      this._rafN++;
+      if (!this._rafT) {
+        this._rafT = t;
+      } else if (t - this._rafT >= 1000) {
+        this.rafFps = this._rafN * 1000 / (t - this._rafT);
+        this._rafN = 0; this._rafT = t;
+      }
+      this._rafId = requestAnimationFrame(step);
+    };
+    this._rafId = requestAnimationFrame(step);
+  }
+
+  _stopRafProbe() {
+    if (this._rafId) { cancelAnimationFrame(this._rafId); this._rafId = 0; }
+    this.rafFps = 0;
+    this._rafN = 0; this._rafT = 0;
   }
 
   _teardownWebCodecs() {
@@ -571,6 +616,10 @@ export class StreamClient {
       received: c.received / dt, kbps: c.bytes * 8 / dt / 1000,
       decoded: wc ? c.decoded / dt : null,
       drawn: wc || this.el?.requestVideoFrameCallback ? c.drawn / dt : null,
+      // 诊断: rAF 节拍(= 手机的合成器/屏幕刷新) 与单帧绘制耗时。
+      // 「绘」掉到 60 而 raf 也是 60 -> 是手机把刷新率降到 60 了, 不是我们丢帧。
+      raf: this.rafFps || null,
+      drawMs: this.drawMs || null,
     };
     c.received = c.decoded = c.drawn = c.bytes = 0;
     return rates;
@@ -636,6 +685,7 @@ export class StreamClient {
 
   _teardownDecoder() {
     this._stopStallWatchdog();
+    this._stopRafProbe();
     this._teardownWebCodecs();
     this._teardownMse();
   }
