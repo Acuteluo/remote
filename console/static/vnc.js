@@ -654,8 +654,7 @@ let tailnetHint = '';
 
 // 全屏信息区固定三行(空行自动省略):
 //   ① 编码/档位 + 收/解        —— "流进来多少、解出来多少"
-//   ② 绘/rAF/绘耗              —— "手机这一端画得动吗"; rAF 就是屏幕当前刷新节拍,
-//                                 rAF 掉到 60 时绘必然也跟着掉, 一眼能分辨是手机降频还是我们丢帧
+//   ② 绘/rAF/绘耗 + 状态        —— "手机这一端画得动吗"; 注意 rAF **不是面板刷新率**(见 rateDraw)
 //   ③ 帧龄/带宽/网络/图传往返   —— 链路口径
 function renderFsInfo() {
   const el = $('vnc-fs-info');
@@ -693,21 +692,32 @@ function rateCore() {
   const fmt = n => n == null ? '—' : n.toFixed(0);
   return `收 ${fmt(streamRates.received)} · 解 ${fmt(streamRates.decoded)} fps`;
 }
-// 绘/rAF/绘耗: 手机这一端的绘制与屏幕节拍。全屏信息区**单独第二行**。
-// rAF = requestAnimationFrame 每秒回调次数(= 手机的合成器/屏幕当前刷新节拍);
+// 绘/rAF/绘耗/状态: 手机这一端的绘制与浏览器出帧。全屏信息区**单独第二行**。
+// rAF = requestAnimationFrame 每秒回调次数 = **浏览器交付给页面的节拍**, 不是面板刷新率。
+//   2026-12-14 实测(手机面板全程恒定 120Hz): 全屏 rAF 稳 120、绘 100+;
+//   窗口态(非全屏)静止 rAF 60, 触摸/滚动才抬到 120。所以 rAF=60 既不代表面板降频,
+//   也不代表我们丢帧 —— 是浏览器在压帧。判断面板要看系统自带的"显示刷新率"。
 // 绘 = 真正画到画布上的帧数, 一次 rAF 最多画一帧, 所以 rAF 一降绘必然跟着降;
-// 绘耗 = 单帧 drawImage 的耗时(2880x1920 一帧约 11~12ms, 贴着 90Hz 的 11.1ms 预算)。
+// 绘耗 = 单帧 drawImage 的**调用**耗时(2880x1920 硬件加速实测 0.3~0.4ms, 不含 GPU 完成时间)。
 function rateDraw() {
   if (!streamRates || streamRates.drawn == null) return '';
   const fmt = n => n == null ? '—' : n.toFixed(0);
   const out = [`绘 ${fmt(streamRates.drawn)} fps`];
   if (streamRates.raf) out.push(`rAF ${fmt(streamRates.raf)}`);
   if (streamRates.drawMs) out.push(`绘耗 ${streamRates.drawMs.toFixed(1)}ms`);
+  // 状态不能省: 全屏 120 / 窗口 60 是同一台机器的两个量级, 混着比会得出完全错误的结论。
+  // 单测里没有 fsOn, typeof 守卫让它自动跳过(不能捕获异常, 免得掩盖别的问题)。
+  if (typeof fsOn === 'function') {
+    out.push(fsOn() ? '全屏' : (streamRates.raf && streamRates.raf < 90 ? '窗口·压帧' : '窗口'));
+  }
   return out.join(' · ');
 }
 // 单行版: 设置面板的 #stream-rates 与悬浮提示用(那里没有分行需求)。
+// 丢帧数只在真的丢了才出现, 用来说明「绘 < 解」的差额去了哪。
 function rateDetails() {
-  return [rateCore(), rateDraw()].filter(Boolean).join(' · ');
+  const d = streamRates && streamRates.dropped;
+  const drop = d >= 0.5 ? [`丢 ${d.toFixed(0)}`] : [];
+  return [rateCore(), rateDraw(), ...drop].filter(Boolean).join(' · ');
 }
 function paintRate() {
   if (document.hidden) return;

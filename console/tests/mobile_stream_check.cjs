@@ -33,8 +33,9 @@ for (const type of [2, 3, 3]) {
 raf();
 const rates = client.sampleRates(1);
 assert.deepEqual({ ...rates },
-  // raf / drawMs 是诊断字段: 没连 WS(没启 rAF 探针)/没量到耗时时为 null
-  { received: 3, decoded: 3, drawn: 1, kbps: 24, raf: null, drawMs: null });
+  // raf / drawMs 是诊断字段: 没连 WS(没启 rAF 探针)/没量到耗时时为 null;
+  // dropped 是丢帧记账: 三帧进、队列只留两帧, 所以第一帧被丢(绘 1 + 丢 1 = 解 3)。
+  { received: 3, decoded: 3, drawn: 1, dropped: 1, kbps: 24, raf: null, drawMs: null });
 assert.equal(client.sampleRates(1).drawn, 0);
 
 // 所有链路和档位都只保留最新两帧，丢弃时释放旧帧。

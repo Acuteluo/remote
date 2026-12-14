@@ -85,11 +85,11 @@ export class StreamClient {
 
     // ---- 诊断: 独立 rAF 探针 ----
     // 「绘」的计数点在 _pumpFrame 里, 一次 rAF 回调最多画一帧, 所以 **绘 ≈ min(解码帧率, rAF 帧率)**。
-    // 一旦出现「收/解 都是 120 而 绘 卡在 60」, 只可能是浏览器的 rAF 本身变成 60Hz
-    // (手机把屏幕刷新率降到 60 / 合成器降频), 而不是绘制管线丢帧。
-    // 这个探针不依赖任何视频帧, 单独数 rAF 节拍, 用来把这两种情况分开。
-    this.rafFps = 0;          // 最近 1 秒 rAF 回调次数(= 合成器/屏幕的节拍)
-    this.drawMs = 0;          // drawImage 单帧耗时(EMA, ms) —— 判断 90Hz 下 85fps 是不是画不动
+    // 这个探针不依赖任何视频帧, 单独数 rAF 回调次数, 用来把「浏览器不给帧」和「我们画不动」分开。
+    // **rAF 不是面板刷新率**(2026-12-14 实测, 手机面板全程恒定 120Hz): 全屏 rAF 稳定 120~121、绘 100+;
+    // 窗口态静止 rAF 60, 触摸/滚动才抬到 120。所以 rAF 低只说明浏览器在压帧, 面板和链路都正常。
+    this.rafFps = 0;          // 最近 1 秒 rAF 回调次数(= 浏览器交付给页面的节拍, ≤ 面板刷新率)
+    this.drawMs = 0;          // drawImage 单帧调用耗时(EMA, ms; 主线程侧, 不含 GPU 完成时间)
     this._rafId = 0; this._rafN = 0; this._rafT = 0;
     this._drawEma = 0;
 
@@ -151,7 +151,7 @@ export class StreamClient {
     // 桌面独立监测握手、首帧和后续出图。摄像头保留原来的连接策略。
     if (this.opts.watchDisplay) {
       this.lastDisplayAt = 0;
-      this.counts = { received: 0, decoded: 0, drawn: 0, bytes: 0 };
+      this.counts = { received: 0, decoded: 0, drawn: 0, bytes: 0, dropped: 0 };
       this._watchDisplay(ws);
     }
 
@@ -301,6 +301,8 @@ export class StreamClient {
           if (!this.frameQ) this.frameQ = [];
           // 所有链路保留最近两帧，吸收短突发并限制绘制等待。
           if (this.frameQ.length >= 2) {
+            // 丢帧要记账: 「绘 < 解」时能看出差额是这里丢的, 不至于被当成"画不动"。
+            if (this.counts) this.counts.dropped = (this.counts.dropped || 0) + 1;
             try { this.frameQ.shift().close(); } catch (e) {}
           }
           this.frameQ.push(frame);
@@ -334,6 +336,8 @@ export class StreamClient {
     // 60fps 下 TCP 突发一次送来 3~8 帧属完全正常, 不能在 >2 时就丢 P 帧(那样会整段冻住等 4 秒关键帧)!
     // 仅在真正解码器积压 >24 帧时才跳到下一关键帧。
     if (!isKey && this.decoder.decodeQueueSize > 24) {
+      // 解码器积压到只能等下一个关键帧, 这段丢的帧也记账(见 counts.dropped)。
+      if (this.counts) this.counts.dropped = (this.counts.dropped || 0) + 1;
       this.needKey = true;
       return;
     }
@@ -364,7 +368,8 @@ export class StreamClient {
           this.el.width = f.displayWidth;
           this.el.height = f.displayHeight;
         }
-        // 单帧绘制耗时(诊断): 90Hz 下如果 绘 只有 ~85, 通常就是这里 11~12ms 压不进 11.1ms 的帧预算。
+        // 单帧绘制耗时(诊断): 硬件加速 canvas 下 2880×1920 实测 0.3~0.4ms, 120Hz 的 8.3ms 预算绰绰有余。
+        // 旧记录里的 11~12ms 属于软件绘制路径, 别再用那个数推"画不动"——实测 rAF 120 时绘也能 100+。
         // performance 不一定存在(离线单测的 vm 环境), 取不到就退化成 0, 绝不能让诊断代码把绘制打断。
         const now = (typeof performance !== 'undefined' && performance.now)
           ? performance.now() : 0;
@@ -385,7 +390,7 @@ export class StreamClient {
     if (q.length) this.drawRaf = requestAnimationFrame(() => this._pumpFrame());
   }
 
-  // 独立 rAF 探针: 只数 rAF 节拍, 不碰视频帧。连上时启动, 断开时停。
+  // 独立 rAF 探针: 只数 rAF 回调, 不碰视频帧。连上时启动, 断开时停。
   _startRafProbe() {
     if (this._rafId) return;
     this._rafN = 0; this._rafT = 0;
@@ -396,7 +401,10 @@ export class StreamClient {
       if (!this._rafT) {
         this._rafT = t;
       } else if (t - this._rafT >= 1000) {
-        this.rafFps = this._rafN * 1000 / (t - this._rafT);
+        // 减 1: _rafN 次回调之间只有 _rafN-1 个间隔, 不减少数会多算一帧
+        // (120Hz 面板曾稳定显示 121, 就是这么来的)。
+        const n = this._rafN - 1;
+        this.rafFps = n > 0 ? n * 1000 / (t - this._rafT) : 0;
         this._rafN = 0; this._rafT = t;
       }
       this._rafId = requestAnimationFrame(step);
@@ -497,6 +505,7 @@ export class StreamClient {
       if (isKey) {
         this.mseQueue = [payload];
       } else {
+        if (this.counts) this.counts.dropped = (this.counts.dropped || 0) + 1;
         this.mseNeedKey = true;
         return;
       }
@@ -616,12 +625,14 @@ export class StreamClient {
       received: c.received / dt, kbps: c.bytes * 8 / dt / 1000,
       decoded: wc ? c.decoded / dt : null,
       drawn: wc || this.el?.requestVideoFrameCallback ? c.drawn / dt : null,
-      // 诊断: rAF 节拍(= 手机的合成器/屏幕刷新) 与单帧绘制耗时。
-      // 「绘」掉到 60 而 raf 也是 60 -> 是手机把刷新率降到 60 了, 不是我们丢帧。
+      // 丢帧(队列满/解码积压跳过): 「绘 < 解」的差额应该 ≈ 这里, 不是"画不动"。
+      dropped: (c.dropped || 0) / dt,
+      // 诊断: rAF 节拍(浏览器交付给页面的帧率, 不等于面板刷新率) 与单帧绘制耗时。
+      // 「绘」掉到 60 而 raf 也是 60 -> 浏览器在压帧(窗口态静止就是这样), 不是我们丢帧。
       raf: this.rafFps || null,
       drawMs: this.drawMs || null,
     };
-    c.received = c.decoded = c.drawn = c.bytes = 0;
+    c.received = c.decoded = c.drawn = c.bytes = 0; c.dropped = 0;
     return rates;
   }
 
