@@ -30,6 +30,10 @@ sys.path.insert(0, CONSOLE)
 spec = importlib.util.spec_from_file_location("meow_console", os.path.join(CONSOLE, "server.py"))
 srv_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(srv_mod)
+# 拆分(2436769)之后: 粘贴相关的 _paste_persistent/_paste_combo/_focus_key 的真身在
+# xinput.py, server.py 只是 import 了一份。**只 patch server 那份不管用** ——
+# _paste_combo 在 xinput 里读的是 xinput 自己的 _focus_key, 不打这个补丁就按不到键。
+xin_mod = importlib.import_module("xinput")
 
 fails = []
 
@@ -105,7 +109,10 @@ c.close()
 check("登录成功", cookie.startswith("meow_session="), cookie[:20] + "…")
 CK = {"Cookie": cookie}
 st, _, body = req("GET", "/api/vnc/network?viewer=missing", headers=CK)
-check("失效图传返回明确状态", st == 200 and json.loads(body) == {"ok": True, "active": False})
+_net = json.loads(body) if st == 200 else {}
+# 现在还会带 tailnetPath(链路类型), 所以按字段判, 不再整包比对。
+check("失效图传返回明确状态", st == 200 and _net.get("ok") is True
+      and _net.get("active") is False, body[:80])
 st, _, body = req("POST", "/api/type", "[]", {**CK, "Content-Type": "application/json"})
 check("非对象 JSON 明确报错", st == 400 and not json.loads(body)["ok"])
 st, _, body = req("POST", "/api/type", headers={**CK, "Content-Length": "-1"})
@@ -132,14 +139,17 @@ check("POST /api/edge 参数校验", st == 200 and json.loads(body)["ok"] is Fal
 
 with patch.object(srv_mod, "_resolve_mode", return_value="term"), \
      patch.object(srv_mod, "_focus_key", return_value="gnome-terminal"), \
-     patch.object(srv_mod, "_paste_job", return_value=(True, "已发送 ctrl+shift+v")) as paste_job:
+     patch.object(xin_mod, "_focus_key", return_value="gnome-terminal"), \
+     patch.object(srv_mod, "_paste_persistent",
+                  return_value=(True, "已发送 ctrl+shift+v")) as paste_persist:
     st, _, body = req("POST", "/api/paste", json.dumps({"text": "测试"}),
                       {**CK, "Content-Type": "application/json"})
     check("终端面板粘贴使用 Ctrl+Shift+V", st == 200 and json.loads(body)["ok"]
-          and paste_job.call_args.args == ("测试", "ctrl+shift+v"), body[:100])
+          and paste_persist.call_args.args == ("测试", "ctrl+shift+v"), body[:100])
 
 with patch.object(srv_mod, "_resolve_mode", return_value="term"), \
      patch.object(srv_mod, "_focus_key", return_value="gnome-terminal"), \
+     patch.object(xin_mod, "_focus_key", return_value="gnome-terminal"), \
      patch.object(srv_mod, "send_paste_key", return_value=(True, "已发送 ctrl+shift+v")) as paste_key:
     st, _, body = req("POST", "/api/paste", "{}",
                       {**CK, "Content-Type": "application/json"})
@@ -148,12 +158,14 @@ with patch.object(srv_mod, "_resolve_mode", return_value="term"), \
 
 with patch.object(srv_mod, "_resolve_mode", return_value="term"), \
      patch.object(srv_mod, "_focus_key", return_value="xterm"), \
+     patch.object(xin_mod, "_focus_key", return_value="xterm"), \
      patch.object(srv_mod, "clip_get", return_value="现有剪贴板"), \
-     patch.object(srv_mod, "_paste_job", return_value=(True, "已发送 shift+Insert")) as paste_job:
+     patch.object(srv_mod, "_paste_persistent",
+                  return_value=(True, "已发送 shift+Insert")) as paste_persist:
     st, _, body = req("POST", "/api/paste", "{}",
                       {**CK, "Content-Type": "application/json"})
     check("xterm 空文本粘贴同步现有剪贴板", st == 200 and json.loads(body)["ok"]
-          and paste_job.call_args.args == ("现有剪贴板", "shift+Insert"), body[:100])
+          and paste_persist.call_args.args == ("现有剪贴板", "shift+Insert"), body[:100])
 
 # ---- 3) DOM id 一致性 ----------------------------------------------------
 print("\n== vnc.js 查询的 DOM id vs 渲染出的 HTML ==")
@@ -167,13 +179,18 @@ ids |= set(re.findall(r"getElementById\('([A-Za-z0-9_-]+)'\)", js))
 # 这些是 noVNC 运行时动态创建的, 不在模板里
 DYNAMIC = {"noVNC_mouse_capture_elem"}
 ids -= DYNAMIC
+# 这些 id 是**故意从页面上删掉**的(查询处都有 null 保护, 少一个不会抛错):
+#   vnc-ping  顶栏「网络」胶囊按用户要求去掉了, vnc.js 里只剩 `if (pingEl)` 的兜底
+OPTIONAL = {"vnc-ping"}
+ids -= OPTIONAL
 missing = sorted(i for i in ids if f'id="{i}"' not in html_s)
 check(f"vnc.js 用到的 {len(ids)} 个 id 全部存在", not missing, f"缺失: {missing}")
 
-# vnc.js 里用到的选择器类名也要在
-for sel in ["#set-panel .seg.q button", "#set-scrolldir button", "#pad-area .hint"]:
-    cls = sel.split(".")[-1].split(" ")[0] if "." in sel else None
-check("设置面板含画质 seg.q", 'class="seg q"' in html_s)
+# 画质档位那组按钮: 现在是「名称 · 码率 · 宽度」+ 稀有度动效, 容器 class 是 seg sp,
+# 每颗按钮靠 data-sp 认档位(旧的 .seg.q 结构已经不存在了)。
+check("设置面板含画质 seg sp",
+      'class="seg sp"' in html_s and 'id="set-stream-preset"' in html_s
+      and 'data-sp="native120"' in html_s)
 check("设置面板含滚动方向 seg", 'id="set-scrolldir"' in html_s)
 
 # ---- 4) 静态资源是新版本 ------------------------------------------------
