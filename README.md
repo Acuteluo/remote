@@ -104,12 +104,12 @@
 ├── console/
 │   ├── server.py                 # 主服务（纯标准库 HTTP/WS、路由、权限、审计）
 │   ├── stream_engine.py          # 流媒体引擎（VAAPI 编码、KMS 采集、XTest/XFixes、低延迟音频）
-│   ├── stream_frames.py          # 帧队列/丢帧与码控辅助
-│   ├── stream_input.py           # 输入注入（鼠标/滚轮/键盘）
+│   ├── stream_frames.py          # 帧头解析 + 发送队列（桌面/摄像头共用）
+│   ├── stream_input.py           # X11 输入与光标识别（桌面/WebRTC 共用）
 │   ├── vncproxy.py               # noVNC ↔ x11vnc 桥（RFB 保底通道）
-│   ├── media.py                  # 摄像头/音频采集与编解码协商
+│   ├── media.py                  # 相机与系统音频（设备枚举/低延迟会话/多路复用）
 │   ├── collector.py              # 系统状态采集（CPU/内存/温度/电池/Wi-Fi/进程/窗口）
-│   ├── meow_relay.py             # 个人中继与流量统计
+│   ├── meow_relay.py             # 个人中继配置与网卡计数（deploy 由 install.sh 调）
 │   ├── traffic_history.py        # 流量历史（sqlite，按服务器/网卡隔离）
 │   ├── netinfo.py / conf.py / auth.py / state.py / clip.py / term.py
 │   ├── xinput.py / xenv.py / pty_shell.py / wsproto.py / webrtc_gateway.py
