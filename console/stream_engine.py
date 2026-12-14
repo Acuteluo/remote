@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""MEOW Stream Engine —— 硬件加速 H.264 低延迟图传 + XTest 直通输入 + 低延迟音频引擎。
+"""MEOW Stream Engine —— 硬件加速 H.264 / HEVC 低延迟图传 + XTest 直通输入 + 低延迟音频引擎。
 
 模块职责:
   1. 采集与硬编: 优先 Intel VAAPI (h264_vaapi High Profile VBR + scale_vaapi),
      无硬编环境自动回退 libx264 (ultrafast + zerolatency)。
   2. 双封装输出:
-     - annexb: 裸 H.264 Annex-B Access Unit 流, 搭配浏览器 WebCodecs VideoDecoder
+     - annexb: 裸 H.264 / HEVC Annex-B Access Unit 流, 搭配浏览器 WebCodecs VideoDecoder
        (Tailscale HTTPS / localhost 下零容器缓冲, 延迟最低 ~20~35ms)。
      - fmp4  : 每帧独立 fragment (empty_moov+default_base_moof+frag_every_frame),
        搭配浏览器低延迟 MSE, 明文 HTTP 同样 30~60fps 硬解。
@@ -30,16 +30,13 @@ import subprocess
 import threading
 import time
 
-# 帧头: [type:1B][capture_ts_ms:8B big-endian uint64] + payload
-#   type = 1: init segment (fMP4 ftyp+moov)
-#   type = 2: keyframe (IDR / Annex-B key AU / fMP4 key moof+mdat)
-#   type = 3: delta frame
-FRAME_INIT = 1
-FRAME_KEY = 2
-FRAME_DELTA = 3
-FRAME_HDR = struct.Struct(">BQ")
+from stream_frames import (
+    FRAME_INIT, FRAME_KEY, FRAME_DELTA, FRAME_HDR, VideoQueue,
+    read_chunk, iter_annexb_units, iter_fmp4_chunks, iter_video_frames,
+)
+from stream_input import X11Injector, classify_cursor_is_text, dispatch_input  # 保留原有公开接口
 
-# 清晰度/帧率预设(按码率由低到高排列, 用于 4G/5G 弱网自适应升降档)
+# 保留旧客户端使用的档位列表。高刷档由客户端按解码能力单独显示。
 PRESET_LADDER = ("eco", "cellular", "lite60", "mobile60", "ultra", "native")
 
 PRESETS = {
@@ -99,7 +96,7 @@ PRESETS = {
     # 实测(动态画面): 120fps 稳在 118~121fps, 帧间隔 p95 12.1ms(60fps 档是 20.0ms);
     # 代价是编码 CPU 7.9%→13.2%(1.67x) 和整包功耗 +1.7W(平台 +2.5W); 带宽不变
     # (码率是 bits/s, 帧率只影响每帧分到多少比特)。
-    # 不进自动降档阶梯(PRESET_LADDER): 它是帧率档, 不是码率档。
+    # 高刷档不加入旧客户端的 PRESET_LADDER。
     # 客户端解不了这类配置时, 前端 4 秒没出第一帧会自动退回同族 60fps 档。
     "ultra90": {
         "label": "极速90",
@@ -121,7 +118,7 @@ PRESETS = {
 }
 
 _vaapi_probe_lock = threading.Lock()
-_vaapi_probe_cache = None  # None | (bool, str)
+_vaapi_probe_cache = {}
 # KMS 零拷贝: 必须用一个被 setcap cap_sys_admin+ep 过的独立副本, 不能给全系统的
 # ffmpeg 提权(摄像头那些输入都是外部数据, 万一解析器出问题就是拿 root 跑)。
 KMS_FFMPEG = os.path.join(
@@ -143,7 +140,7 @@ def _set_pdeathsig():
 
 
 def stream_runtime_status():
-    """统计当前活跃视频流会话数与本进程下的 x11grab ffmpeg 子进程数(纯读 /proc, <0.5ms)。"""
+    """统计当前活跃视频流会话数与本进程下的 KMS 或 X11 桌面编码子进程数(纯读 /proc, <0.5ms)。"""
     with _stream_sessions_lock:
         sessions = len(_stream_sessions)
     my_pid = str(os.getpid())
@@ -163,7 +160,7 @@ def stream_runtime_status():
                     continue
                 with open(f"/proc/{name}/cmdline", "rb") as f:
                     cmd = f.read()
-                if b"ffmpeg" in cmd and b"x11grab" in cmd:
+                if b"ffmpeg" in cmd and (b"x11grab" in cmd or b"kmsgrab" in cmd):
                     ff_procs += 1
             except OSError:
                 continue
@@ -177,15 +174,28 @@ def _even(n, minimum=64):
     return n - (n & 1)
 
 
+def _probe_output(cmd, timeout, detail, *, require_bytes=True):
+    """编码探测必须产出数据；KMS 探测使用 null 输出，只检查退出码。"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if r.returncode == 0 and (r.stdout or not require_bytes):
+        return True, detail
+    lines = (r.stderr or b"").decode(errors="replace").strip().splitlines()
+    return False, lines[-1] if lines else f"rc={r.returncode}"
+
+
 def probe_vaapi(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
-    """探测 h264_vaapi 硬编是否真正可用(带缓存, 进程生命周期只测一次)。"""
-    global _vaapi_probe_cache
+    """探测 h264_vaapi 硬编是否真正可用(每个 FFmpeg 与设备组合只测一次)。"""
+    # 桌面和摄像头可能使用不同的 FFmpeg，不能把一端的探测结果用于另一端。
+    key = (ffmpeg_bin, device)
     with _vaapi_probe_lock:
-        if _vaapi_probe_cache is not None:
-            return _vaapi_probe_cache
+        if key in _vaapi_probe_cache:
+            return _vaapi_probe_cache[key]
         if not os.path.exists(device):
-            _vaapi_probe_cache = (False, "no render device")
-            return _vaapi_probe_cache
+            _vaapi_probe_cache[key] = (False, "no render device")
+            return _vaapi_probe_cache[key]
         cmd = [
             ffmpeg_bin, "-hide_banner", "-loglevel", "error",
             "-vaapi_device", device,
@@ -195,17 +205,8 @@ def probe_vaapi(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
             "-c:v", "h264_vaapi", "-profile:v", "constrained_baseline",
             "-bf", "0", "-f", "h264", "-",
         ]
-        try:
-            r = subprocess.run(cmd, capture_output=True, timeout=6,
-                               stdin=subprocess.DEVNULL)
-            if r.returncode == 0 and len(r.stdout) > 0:
-                _vaapi_probe_cache = (True, f"h264_vaapi ({device})")
-            else:
-                err = (r.stderr or b"").decode(errors="replace").strip().splitlines()
-                _vaapi_probe_cache = (False, err[-1] if err else f"rc={r.returncode}")
-        except (OSError, subprocess.SubprocessError) as e:
-            _vaapi_probe_cache = (False, str(e))
-        return _vaapi_probe_cache
+        _vaapi_probe_cache[key] = _probe_output(cmd, 6, f"h264_vaapi ({device})")
+        return _vaapi_probe_cache[key]
 
 
 def _kms_device():
@@ -251,16 +252,7 @@ def probe_kmsgrab():
             "-vf", "hwmap=derive_device=vaapi,scale_vaapi=w=320:h=240:format=nv12",
             "-frames:v", "2", "-f", "null", "-",
         ]
-        try:
-            r = subprocess.run(cmd, capture_output=True, timeout=8,
-                               stdin=subprocess.DEVNULL)
-            if r.returncode == 0:
-                _kms_probe_cache = (True, f"kmsgrab ({dev})")
-            else:
-                err = (r.stderr or b"").decode(errors="replace").strip().splitlines()
-                _kms_probe_cache = (False, err[-1] if err else f"rc={r.returncode}")
-        except (OSError, subprocess.SubprocessError) as e:
-            _kms_probe_cache = (False, str(e))
+        _kms_probe_cache = _probe_output(cmd, 8, f"kmsgrab ({dev})", require_bytes=False)
         return _kms_probe_cache
 
 
@@ -291,7 +283,7 @@ def _supports_thread_queue(bin_path):
 
 
 _hevc_probe_lock = threading.Lock()
-_hevc_probe_cache = None
+_hevc_probe_cache = {}
 
 
 def probe_hevc(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
@@ -300,10 +292,11 @@ def probe_hevc(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
     注意: 只看 -encoders 里有没有 hevc_vaapi 不够 —— Ubuntu 22.04 的 ffmpeg 4.4
     配新版 iHD 驱动时, 编码器会以 "Encode failed: -5" 直接失败。所以这里真编两帧。
     """
-    global _hevc_probe_cache
+    # 桌面和摄像头可能使用不同的 FFmpeg，不能把一端的探测结果用于另一端。
+    key = (ffmpeg_bin, device)
     with _hevc_probe_lock:
-        if _hevc_probe_cache is not None:
-            return _hevc_probe_cache
+        if key in _hevc_probe_cache:
+            return _hevc_probe_cache[key]
         cmd = [
             ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
             "-vaapi_device", device,
@@ -313,17 +306,8 @@ def probe_hevc(ffmpeg_bin="/usr/bin/ffmpeg", device="/dev/dri/renderD128"):
             "-c:v", "hevc_vaapi", "-profile:v", "main", "-bf", "0",
             "-f", "hevc", "-",
         ]
-        try:
-            r = subprocess.run(cmd, capture_output=True, timeout=10,
-                               stdin=subprocess.DEVNULL)
-            if r.returncode == 0 and len(r.stdout) > 0:
-                _hevc_probe_cache = (True, "hevc_vaapi")
-            else:
-                err = (r.stderr or b"").decode(errors="replace").strip().splitlines()
-                _hevc_probe_cache = (False, err[-1] if err else f"rc={r.returncode}")
-        except (OSError, subprocess.SubprocessError) as e:
-            _hevc_probe_cache = (False, str(e))
-        return _hevc_probe_cache
+        _hevc_probe_cache[key] = _probe_output(cmd, 10, "hevc_vaapi")
+        return _hevc_probe_cache[key]
 
 
 def _probe_local_webrtc(host="127.0.0.1", port=1984):
@@ -389,9 +373,9 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
                      preset="mobile60", vaapi=True, vaapi_dev="/dev/dri/renderD128",
                      fps_override=None, kbps_override=None, scale_override=None,
                      lavfi_source=None, kms=False, kms_bin=None, codec="h264"):
-    """构造低延迟 H.264 采集编码命令。
+    """构造低延迟 H.264 / HEVC 采集编码命令。
 
-    lavfi_source 仅用于离线自测(如 'testsrc2=size=640x360:rate=30'), 正常传 None 走 x11grab。
+    lavfi_source 仅用于离线自测(如 'testsrc2=size=640x360:rate=30'), 正常传 None 走 KMS 或 X11。
     """
     p = PRESETS.get(preset, PRESETS["mobile60"])
     fps = int(fps_override or p["fps"])
@@ -513,492 +497,6 @@ def build_ffmpeg_cmd(ffmpeg_bin, display, src_w, src_h, fmt="fmp4",
     return cmd, out_w, out_h, fps
 
 
-# ---------------------------------------------------------------- 流解析器
-
-def _read_chunk(stream, size=65536):
-    """用 read1 避免 BufferedReader 攒满 64KB 才返回(消除首帧/逐帧额外延迟)。"""
-    r1 = getattr(stream, "read1", None)
-    return r1(size) if r1 else stream.read(size)
-
-
-def _find_start_code(buf, start=0):
-    """查找下一个 Annex-B 起始码 (0x000001 或 0x00000001), 返回 (pos, sc_len) 或 (-1, 0)。"""
-    i = buf.find(b"\x00\x00\x01", start)
-    if i == -1:
-        return -1, 0
-    if i > start and buf[i - 1] == 0:
-        return i - 1, 4
-    return i, 3
-
-
-def iter_annexb_units(stream, codec="h264"):
-    """把 ffmpeg 输出的 Annex-B 流切成完整 Access Unit: (frame_type, payload_bytes)。
-
-    - 每个 Access Unit 包含该帧所需的全部 NALU (关键帧会自动把前导参数集/SEI
-      和 IDR 打包在一起, 方便浏览器 VideoDecoder 直接解码)。
-    - H.264: NAL 类型 = b & 0x1F, 关键帧 5, 参数集 7/8
-    - HEVC : NAL 类型 = (b >> 1) & 0x3F, 关键帧 16..23(IRAP), 参数集 32/33/34
-    - 在下一个帧的起始 NALU 到来时立刻产出当前帧; read1 保证零多余缓冲。
-    """
-    hevc = codec == "hevc"
-    if hevc:
-        def is_vcl(t):
-            return t < 32
-        prefix = (32, 33, 34, 35, 39)      # VPS/SPS/PPS/AUD/SEI
-        param = (32, 33, 34)
-        first_param = 32
-
-        def is_key(t):
-            return 16 <= t <= 23           # BLA_W_LP .. CRA
-    else:
-        def is_vcl(t):
-            return t in (1, 5)
-        prefix = (6, 7, 8, 9)
-        param = (7, 8)
-        first_param = 7
-
-        def is_key(t):
-            return t == 5
-
-    buf = bytearray()
-    cur_au = bytearray()
-    cur_has_vcl = False
-    cur_is_key = False
-    last_sps_pps = bytearray()
-
-    def _nal_type(nalu, sc):
-        if len(nalu) <= sc:
-            return 0
-        b = nalu[sc]
-        return (b >> 1) & 0x3F if hevc else (b & 0x1F)
-
-    def _emit():
-        nonlocal cur_au, cur_has_vcl, cur_is_key
-        if not cur_au or not cur_has_vcl:
-            return None
-        payload = bytes(cur_au)
-        ftype = FRAME_KEY if cur_is_key else FRAME_DELTA
-        cur_au = bytearray()
-        cur_has_vcl = False
-        cur_is_key = False
-        return (ftype, payload)
-
-    while True:
-        chunk = _read_chunk(stream, 65536)
-        if not chunk:
-            break
-        buf.extend(chunk)
-
-        pos, sc_len = _find_start_code(buf, 0)
-        if pos == -1:
-            if len(buf) > 4:
-                del buf[:-4]
-            continue
-        if pos > 0:
-            del buf[:pos]
-            pos = 0
-
-        while True:
-            nxt, nxt_len = _find_start_code(buf, pos + sc_len)
-            if nxt == -1:
-                break
-            nalu = bytes(buf[pos:nxt])
-            nal_type = _nal_type(nalu, sc_len)
-
-            # 当前 AU 已有 VCL 切片, 又来了新的 VCL 或参数集/AUD/SEI -> 新帧边界
-            if cur_has_vcl and (is_vcl(nal_type) or nal_type in prefix):
-                out = _emit()
-                if out is not None:
-                    yield out
-
-            if nal_type in param:
-                if nal_type == first_param:
-                    last_sps_pps = bytearray(nalu)
-                else:
-                    last_sps_pps.extend(nalu)
-            if is_key(nal_type):
-                # 确保每个关键帧前都有参数集(WebCodecs 切流/恢复必备)
-                if not cur_au and last_sps_pps:
-                    cur_au.extend(last_sps_pps)
-                cur_is_key = True
-                cur_has_vcl = True
-            elif is_vcl(nal_type):
-                cur_has_vcl = True
-
-            cur_au.extend(nalu)
-            pos = nxt
-            sc_len = nxt_len
-
-        if pos > 0:
-            del buf[:pos]
-
-    out = _emit()
-    if out is not None:
-        yield out
-
-
-def _fmp4_moof_is_key(moof_bytes):
-    """快速检查 fMP4 moof box 中的首个 sample 是否为关键帧 (trun/tfhd sample_flags)。
-
-    ISO BMFF 规范: sample_depends_on=2 (bit 25..24) 或 sample_is_non_sync_sample=0 (bit 16)。
-    同时做保守判定: 解析不到时返回 False (仅第一个 fragment 强制视为关键帧)。
-    """
-    # 在 moof 内找 trun box
-    idx = moof_bytes.find(b"trun")
-    if idx < 4 or idx + 12 > len(moof_bytes):
-        return False
-    # trun header: [size:4][type:4][version:1][flags:3][sample_count:4]
-    flags = int.from_bytes(moof_bytes[idx + 5:idx + 8], "big")
-    off = idx + 12
-    if flags & 0x000001:  # data_offset_present
-        off += 4
-    if flags & 0x000004:  # first_sample_flags_present
-        if off + 4 <= len(moof_bytes):
-            sf = struct.unpack(">I", moof_bytes[off:off + 4])[0]
-            return (sf & 0x00010000) == 0  # sample_is_non_sync_sample == 0
-    if flags & 0x000400:  # sample_flags_present (per sample)
-        if flags & 0x000100:
-            off += 4
-        if flags & 0x000200:
-            off += 4
-        if off + 4 <= len(moof_bytes):
-            sf = struct.unpack(">I", moof_bytes[off:off + 4])[0]
-            return (sf & 0x00010000) == 0
-    # 退回查 tfhd default_sample_flags
-    tf = moof_bytes.find(b"tfhd")
-    if tf >= 4 and tf + 12 <= len(moof_bytes):
-        tflags = int.from_bytes(moof_bytes[tf + 5:tf + 8], "big")
-        toff = tf + 12
-        if tflags & 0x000001:
-            toff += 8
-        if tflags & 0x000002:
-            toff += 4
-        if tflags & 0x000008:
-            toff += 4
-        if tflags & 0x000010:
-            toff += 4
-        if tflags & 0x000020 and toff + 4 <= len(moof_bytes):
-            sf = struct.unpack(">I", moof_bytes[toff:toff + 4])[0]
-            return (sf & 0x00010000) == 0
-    return False
-
-
-def iter_fmp4_chunks(stream):
-    """把 ffmpeg 输出的 fragmented MP4 切成 (frame_type, bytes):
-      - (FRAME_INIT, ftyp + moov)
-      - (FRAME_KEY / FRAME_DELTA, moof + mdat)
-    """
-    buf = bytearray()
-    init_parts = bytearray()
-    init_sent = False
-    pending_moof = None
-    first_frag = True
-
-    while True:
-        chunk = _read_chunk(stream, 65536)
-        if not chunk:
-            break
-        buf.extend(chunk)
-
-        while len(buf) >= 8:
-            box_size = struct.unpack(">I", buf[:4])[0]
-            box_type = bytes(buf[4:8])
-            if box_size == 1:
-                if len(buf) < 16:
-                    break
-                box_size = struct.unpack(">Q", buf[8:16])[0]
-            if box_size < 8 or len(buf) < box_size:
-                break
-            box = bytes(buf[:box_size])
-            del buf[:box_size]
-
-            if not init_sent:
-                init_parts.extend(box)
-                if box_type == b"moov":
-                    yield (FRAME_INIT, bytes(init_parts))
-                    init_parts.clear()
-                    init_sent = True
-            elif box_type == b"moof":
-                pending_moof = box
-            elif box_type == b"mdat" and pending_moof is not None:
-                is_key = first_frag or _fmp4_moof_is_key(pending_moof)
-                first_frag = False
-                yield (FRAME_KEY if is_key else FRAME_DELTA, pending_moof + box)
-                pending_moof = None
-
-
-# ---------------------------------------------------------------- X11 / XTest 直通输入
-
-class _XFixesCursorImage(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_short), ("y", ctypes.c_short),
-        ("width", ctypes.c_ushort), ("height", ctypes.c_ushort),
-        ("xhot", ctypes.c_ushort), ("yhot", ctypes.c_ushort),
-        ("cursor_serial", ctypes.c_ulong),
-        ("pixels", ctypes.POINTER(ctypes.c_ulong)),
-        ("atom", ctypes.c_ulong),
-        ("name", ctypes.c_char_p),
-    ]
-
-
-_TEXT_CURSOR_NAMES = frozenset(("xterm", "text", "ibeam", "vertical-text", "beam"))
-
-
-def classify_cursor_is_text(width, height, xhot, yhot, pixels, name=""):
-    """判断 X11 光标是否为文本输入 I-beam(竖线)光标。
-
-    实测 Yaru / DMZ-White 主题 (24/32/48px):
-      - I-beam (xterm/text): yhot_rel ∈ [0.44, 0.53], 中段宽度/高度 ∈ [0.17, 0.19]
-      - 箭头 (left_ptr)    : yhot_rel ∈ [0.05, 0.10], 中段宽度/高度 ∈ [0.45, 0.47]
-      - 手型 (pointer/hand): yhot_rel ∈ [0.12, 0.18], 中段宽度/高度 ∈ [0.70, 0.85]
-    两者完全无重叠, 准确率极高。
-    """
-    if name and name.lower() in _TEXT_CURSOR_NAMES:
-        return True
-    if not width or not height or not pixels:
-        return False
-    rows = []
-    for y in range(height):
-        row_off = y * width
-        xmin, xmax = width, -1
-        for x in range(width):
-            if (pixels[row_off + x] >> 24) > 128:
-                if x < xmin:
-                    xmin = x
-                if x > xmax:
-                    xmax = x
-        if xmax >= xmin:
-            rows.append((y, xmax - xmin + 1))
-    if not rows:
-        return False
-    y0, y1 = rows[0][0], rows[-1][0]
-    bh = y1 - y0 + 1
-    if bh < 10:
-        return False
-    yhot_rel = (yhot - y0) / float(bh)
-    if not (0.30 <= yhot_rel <= 0.70):
-        return False
-    lo = y0 + bh * 0.25
-    hi = y0 + bh * 0.75
-    mid = [rw for (y, rw) in rows if lo <= y <= hi]
-    if not mid:
-        return False
-    avg_mid_w = sum(mid) / float(len(mid))
-    return (avg_mid_w / float(bh)) <= 0.28
-
-
-class X11Injector:
-    """基于 ctypes(libX11 + libXtst + libXfixes) 的亚毫秒级 X11 键鼠注入与光标识别器。
-
-    相比每次起 xdotool 子进程(~15ms) 或走 x11vnc 轮询(~10-25ms),
-    直接调 XTestFakeMotionEvent / XTestFakeButtonEvent / XTestFakeKeyEvent
-    耗时 < 0.5ms, 且支持归一化坐标精确映射真实屏幕像素。
-    """
-
-    def __init__(self, display_name=":0"):
-        self.display_name = display_name
-        self._lock = threading.Lock()
-        self._x11 = None
-        self._xtst = None
-        self._xfixes = None
-        self._dpy = None
-        self._screen_w = 0
-        self._screen_h = 0
-        self._last_cursor_serial = None
-        self._last_cursor_text = False
-
-    def _ensure(self):
-        if self._dpy:
-            return True
-        try:
-            x11_path = ctypes.util.find_library("X11")
-            xtst_path = ctypes.util.find_library("Xtst")
-            if not x11_path or not xtst_path:
-                return False
-            x11 = ctypes.CDLL(x11_path)
-            xtst = ctypes.CDLL(xtst_path)
-
-            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-            x11.XOpenDisplay.restype = ctypes.c_void_p
-            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-            x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
-            x11.XDefaultScreen.restype = ctypes.c_int
-            x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            x11.XDisplayWidth.restype = ctypes.c_int
-            x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            x11.XDisplayHeight.restype = ctypes.c_int
-            x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-            x11.XKeysymToKeycode.restype = ctypes.c_ubyte
-            x11.XFlush.argtypes = [ctypes.c_void_p]
-            x11.XFree.argtypes = [ctypes.c_void_p]
-            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-            x11.XDefaultRootWindow.restype = ctypes.c_ulong
-            x11.XQueryPointer.argtypes = [
-                ctypes.c_void_p, ctypes.c_ulong,
-                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
-                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_uint),
-            ]
-            x11.XQueryPointer.restype = ctypes.c_int
-
-            xfixes_path = ctypes.util.find_library("Xfixes")
-            xfixes = None
-            if xfixes_path:
-                try:
-                    xfixes = ctypes.CDLL(xfixes_path)
-                    xfixes.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
-                    xfixes.XFixesGetCursorImage.restype = ctypes.POINTER(_XFixesCursorImage)
-                except OSError:
-                    xfixes = None
-
-            xtst.XTestFakeMotionEvent.argtypes = [
-                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong
-            ]
-            xtst.XTestFakeButtonEvent.argtypes = [
-                ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong
-            ]
-            xtst.XTestFakeKeyEvent.argtypes = [
-                ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong
-            ]
-
-            dpy = x11.XOpenDisplay(self.display_name.encode() if self.display_name else None)
-            if not dpy:
-                return False
-            scr = x11.XDefaultScreen(dpy)
-            self._x11 = x11
-            self._xtst = xtst
-            self._xfixes = xfixes
-            self._dpy = dpy
-            self._screen_w = x11.XDisplayWidth(dpy, scr)
-            self._screen_h = x11.XDisplayHeight(dpy, scr)
-            return True
-        except OSError:
-            return False
-
-    def close(self):
-        with self._lock:
-            if self._dpy and self._x11:
-                try:
-                    self._x11.XCloseDisplay(self._dpy)
-                except Exception:
-                    pass
-            self._dpy = None
-
-    def _to_px(self, fx, fy):
-        w = max(1, self._screen_w)
-        h = max(1, self._screen_h)
-        x = max(0, min(w - 1, int(round(float(fx) * (w - 1)))))
-        y = max(0, min(h - 1, int(round(float(fy) * (h - 1)))))
-        return x, y
-
-    def move(self, fx, fy):
-        with self._lock:
-            if not self._ensure():
-                return False
-            x, y = self._to_px(fx, fy)
-            self._xtst.XTestFakeMotionEvent(self._dpy, -1, x, y, 0)
-            self._x11.XFlush(self._dpy)
-            return True
-
-    def pointer(self):
-        """真实指针的归一化位置 (fx, fy); 拿不到返回 None。
-
-        客户端自己画光标后, 位置必须跟电脑上真正的指针一致 —— 别人动一下鼠标、
-        或者归一化坐标有半像素偏差, 都能靠这条 10Hz 的回报纠正回来。
-        """
-        with self._lock:
-            if not self._ensure():
-                return None
-            try:
-                root = ctypes.c_ulong()
-                child = ctypes.c_ulong()
-                rx, ry = ctypes.c_int(), ctypes.c_int()
-                wx, wy = ctypes.c_int(), ctypes.c_int()
-                mask = ctypes.c_uint()
-                ok = self._x11.XQueryPointer(
-                    self._dpy, self._x11.XDefaultRootWindow(self._dpy),
-                    ctypes.byref(root), ctypes.byref(child),
-                    ctypes.byref(rx), ctypes.byref(ry),
-                    ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(mask))
-                if not ok:
-                    return None
-                w = max(2, self._screen_w)
-                h = max(2, self._screen_h)
-                return (min(1.0, max(0.0, rx.value / (w - 1))),
-                        min(1.0, max(0.0, ry.value / (h - 1))))
-            except Exception:
-                return None
-
-    def button(self, btn, down, fx=None, fy=None):
-        with self._lock:
-            if not self._ensure():
-                return False
-            if fx is not None and fy is not None:
-                x, y = self._to_px(fx, fy)
-                self._xtst.XTestFakeMotionEvent(self._dpy, -1, x, y, 0)
-            self._xtst.XTestFakeButtonEvent(self._dpy, int(btn), 1 if down else 0, 0)
-            self._x11.XFlush(self._dpy)
-            return True
-
-    def wheel(self, dx=0, dy=0, fx=None, fy=None):
-        with self._lock:
-            if not self._ensure():
-                return False
-            if fx is not None and fy is not None:
-                x, y = self._to_px(fx, fy)
-                self._xtst.XTestFakeMotionEvent(self._dpy, -1, x, y, 0)
-            # X11 滚轮按键: 4=上, 5=下, 6=左, 7=右
-            if dy:
-                btn = 5 if dy > 0 else 4
-                steps = min(8, abs(int(dy)))
-                for _ in range(steps):
-                    self._xtst.XTestFakeButtonEvent(self._dpy, btn, 1, 0)
-                    self._xtst.XTestFakeButtonEvent(self._dpy, btn, 0, 0)
-            if dx:
-                btn = 7 if dx > 0 else 6
-                steps = min(8, abs(int(dx)))
-                for _ in range(steps):
-                    self._xtst.XTestFakeButtonEvent(self._dpy, btn, 1, 0)
-                    self._xtst.XTestFakeButtonEvent(self._dpy, btn, 0, 0)
-            self._x11.XFlush(self._dpy)
-            return True
-
-    def key(self, keysym, down):
-        with self._lock:
-            if not self._ensure():
-                return False
-            kc = self._x11.XKeysymToKeycode(self._dpy, int(keysym))
-            if not kc:
-                return False
-            self._xtst.XTestFakeKeyEvent(self._dpy, int(kc), 1 if down else 0, 0)
-            self._x11.XFlush(self._dpy)
-            return True
-
-    def is_text_cursor(self):
-        """查询当前远端 X11 光标是否为文本输入 I-beam(带 cursor_serial 缓存, 耗时 <0.2ms)。"""
-        with self._lock:
-            if not self._ensure() or not self._xfixes:
-                return False
-            img = self._xfixes.XFixesGetCursorImage(self._dpy)
-            if not img:
-                return False
-            try:
-                c = img.contents
-                serial = c.cursor_serial
-                if serial and serial == self._last_cursor_serial:
-                    return self._last_cursor_text
-                name = c.name.decode("utf-8", errors="ignore") if c.name else ""
-                is_txt = classify_cursor_is_text(
-                    c.width, c.height, c.xhot, c.yhot, c.pixels, name
-                )
-                self._last_cursor_serial = serial
-                self._last_cursor_text = is_txt
-                return is_txt
-            finally:
-                self._x11.XFree(img)
-
-
 # ---------------------------------------------------------------- WebSocket 桥接
 
 def _eco_congested(state, now):
@@ -1011,7 +509,7 @@ def _eco_congested(state, now):
 def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                      fmt="fmp4", preset="mobile60", codec="h264"):
     """单个 /ws/stream 连接的完整生命周期:
-      - 服务端 -> 客户端: 硬件编码 H.264 二进制帧 ([type:1B][ts_ms:8B][payload]) + JSON 元数据
+      - 服务端 -> 客户端: 硬件编码 H.264 / HEVC 二进制帧 ([type:1B][ts_ms:8B][payload]) + JSON 元数据
       - 客户端 -> 服务端: JSON 键鼠输入(直通 XTest)与动态清晰度切换
     """
     fmt = "annexb" if fmt == "annexb" else "fmp4"
@@ -1027,21 +525,18 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
         ws.close()
         return
 
-    vaapi_ok, vaapi_detail = probe_vaapi(ffmpeg_bin)
+    vaapi_ok, _ = probe_vaapi(ffmpeg_bin)
     kms_ok, _ = probe_kmsgrab()
     use_kms = bool(kms_ok and vaapi_ok)
-    hevc_ok, _ = probe_hevc(ffmpeg_bin)
-    use_hevc = bool(codec == "hevc" and hevc_ok and vaapi_ok)
+    # 仅在客户端支持 HEVC 且可硬编时进行额外的试编码。
+    use_hevc = codec == "hevc" and vaapi_ok and probe_hevc(ffmpeg_bin)[0]
     injector = X11Injector(display)
     stop = threading.Event()
     restart_ev = threading.Event()
     cfg_lock = threading.Lock()
     state = {
-        "target_preset": cur_preset,  # 用户选择的上限档位
-        "preset": cur_preset,         # 当前实际编码档位(弱网时自动逐级下探)
+        "preset": cur_preset,
         "proc": None,
-        "sent_win": 0,
-        "drop_win": 0,
         "client_age_ms": 0.0,         # 手机端实测的真实端到端画面延迟(穿透 tailscale serve 反代)
         "client_age_at": 0.0,
         "last_switch_at": time.monotonic(),
@@ -1050,8 +545,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
     }
 
     # 队列上限 4 帧 + 内核 TCP_NOTSENT_LOWAT=32KB: 吸收轻微抖动同时消除内核兆级缓冲堆积
-    frame_q = queue.Queue(maxsize=4)
-    drop_until_key = False
+    frame_q = VideoQueue(4, reset_on_init=True)
 
     try:
         ws.sock.settimeout(20)
@@ -1101,79 +595,15 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
     for old_td in evict:
         threading.Thread(target=old_td, name="stream-evict", daemon=True).start()
 
-    def _drain_queue():
-        while not frame_q.empty():
-            try:
-                frame_q.get_nowait()
-            except queue.Empty:
-                break
-
-    def _enqueue(ftype, ts_ms, payload):
-        nonlocal drop_until_key
-        item = (ftype, ts_ms, payload)
-        if ftype == FRAME_INIT:
-            drop_until_key = False
-            _drain_queue()
-            try:
-                frame_q.put_nowait(item)
-            except queue.Full:
-                pass
-            return
-        if ftype == FRAME_KEY:
-            drop_until_key = False
-        elif drop_until_key:
-            # H.264 铁律: 同一个 GOP 里一旦丢过 P 帧, 后续 P 帧缺少参考帧只会卡死手机硬解,
-            # 必须整段丢弃直到下一个 IDR 关键帧到来!
-            with cfg_lock:
-                state["drop_win"] += 1
-            return
-
-        if frame_q.full():
-            if ftype == FRAME_DELTA:
-                # 队列已满且来的是 P 帧 -> 丢弃并标记 drop_until_key, 等下一个关键帧干净恢复
-                drop_until_key = True
-                with cfg_lock:
-                    state["drop_win"] += 1
-                return
-            # 来的是关键帧: 清掉旧 GOP 的残留帧(保留 INIT), 立刻放入新关键帧
-            kept = []
-            dropped = 0
-            while not frame_q.empty():
-                try:
-                    old = frame_q.get_nowait()
-                except queue.Empty:
-                    break
-                if old[0] == FRAME_INIT:
-                    kept.append(old)
-                else:
-                    dropped += 1
-            for k in kept:
-                try:
-                    frame_q.put_nowait(k)
-                except queue.Full:
-                    break
-            if dropped:
-                with cfg_lock:
-                    state["drop_win"] += dropped
-        try:
-            frame_q.put_nowait(item)
-        except queue.Full:
-            if ftype == FRAME_DELTA:
-                drop_until_key = True
-            with cfg_lock:
-                state["drop_win"] += 1
-
     def _capture_loop():
-        nonlocal src_w, src_h, drop_until_key, use_kms
+        nonlocal src_w, src_h, use_kms
         fast_fails = 0
         while not stop.is_set():
             restart_ev.clear()
-            drop_until_key = False
-            _drain_queue()
+            frame_q.reset()
             started_at = time.monotonic()
             with cfg_lock:
                 pr = state["preset"]
-                target_pr = state["target_preset"]
             cmd, out_w, out_h, fps = build_ffmpeg_cmd(
                 ffmpeg_bin, display, src_w, src_h,
                 fmt=fmt, preset=pr, vaapi=vaapi_ok,
@@ -1228,8 +658,8 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     "t": "meta",
                     "fmt": fmt,
                     "preset": pr,
-                    "targetPreset": target_pr,
-                    "autoScaled": pr != target_pr,
+                    "targetPreset": pr,  # 兼容旧客户端，拥塞时不再自动切档。
+                    "autoScaled": False,
                     "w": out_w,
                     "h": out_h,
                     "srcW": src_w,
@@ -1245,16 +675,12 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 _kill_proc()
                 return
 
-            if fmt == "annexb":
-                parser = ((lambda f: iter_annexb_units(f, "hevc")) if use_hevc
-                          else iter_annexb_units)
-            else:
-                parser = iter_fmp4_chunks
             try:
-                for ftype, payload in parser(proc.stdout):
+                frames = iter_video_frames(proc.stdout, fmt, "hevc" if use_hevc else "h264")
+                for ftype, payload in frames:
                     if stop.is_set() or restart_ev.is_set():
                         break
-                    _enqueue(ftype, int(time.time() * 1000), payload)
+                    frame_q.enqueue(ftype, int(time.time() * 1000), payload)
             except Exception:
                 pass
             finally:
@@ -1294,7 +720,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     ftype, ts_ms, payload = frame_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                # 已到最低档仍积压时，只发每秒的关键帧让链·排空。
+                # 已到最低档仍积压时，只发每秒的关键帧让链路排空。
                 # 丢过预测帧后，即使反馈好转也必须等下一关键帧再恢复。
                 if ftype == FRAME_KEY:
                     wait_key = False
@@ -1309,8 +735,6 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                     ws.last_send_ms = (time.monotonic() - ws.send_started) * 1000
                     ws.last_send_at = time.monotonic()
                     last_activity[0] = time.time()   # 发出去就说明连接活着
-                    with cfg_lock:
-                        state["sent_win"] += 1
                 finally:
                     ws.send_started = None
         except Exception:
@@ -1342,31 +766,10 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 except (UnicodeDecodeError, ValueError):
                     continue
                 t = msg.get("t")
-                if t == "m":
-                    # 移动鼠标绝不推送 text=1, 避免 touchstart 悬停只读文字/按钮抢先置 true
-                    injector.move(msg.get("x", 0.5), msg.get("y", 0.5))
-                elif t == "b":
-                    injector.button(
-                        msg.get("btn", 1), bool(msg.get("down", 1)),
-                        msg.get("x"), msg.get("y"),
-                    )
-                    if not msg.get("down", 1):
-                        time.sleep(0.05)
-                        _push_cursor_state()
-                elif t == "c":
-                    # 原子点击后等 50ms 让应用切换焦点/光标, 再做 I-beam + fcitx 双重判定
-                    btn = msg.get("btn", 1)
-                    injector.button(btn, True, msg.get("x"), msg.get("y"))
-                    injector.button(btn, False)
+                if dispatch_input(injector, msg):
+                    # 等应用处理释放事件后再识别文本光标，移动悬停不触发软键盘。
                     time.sleep(0.05)
                     _push_cursor_state()
-                elif t == "w":
-                    injector.wheel(
-                        msg.get("dx", 0), msg.get("dy", 0),
-                        msg.get("x"), msg.get("y"),
-                    )
-                elif t == "k":
-                    injector.key(msg.get("ks", 0), bool(msg.get("down", 1)))
                 elif t == "age":
                     # 手机端每秒回报估算帧龄, 解决 tailscale serve 反代隐藏本机 send_ms 的盲区
                     try:
@@ -1385,7 +788,7 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                             np = msg.get("preset")
                             if np not in PRESETS or np == state["preset"]:
                                 continue
-                            state["target_preset"] = state["preset"] = np
+                            state["preset"] = np
                         elif now - state["last_switch_at"] < 6.0:
                             continue
                         state["last_switch_at"] = now
@@ -1688,7 +1091,7 @@ def ws_audio_low_bridge(ws, ffmpeg_bin, audio_pick_fn, audit_fn=None, mode="sys"
         carry = b""
         try:
             while not stop.is_set():
-                raw = _read_chunk(proc.stdout, AUDIO_CHUNK_BYTES * 2)
+                raw = read_chunk(proc.stdout, AUDIO_CHUNK_BYTES * 2)
                 if not raw:
                     break
                 data = carry + raw if carry else raw
@@ -1786,21 +1189,7 @@ def ws_input_bridge(ws, x_env_fn, audit_fn=None):
                 msg = json.loads(payload.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 continue
-            t = msg.get("t")
-            if t == "m":
-                injector.move(msg.get("x", 0.5), msg.get("y", 0.5))
-            elif t == "b":
-                injector.button(msg.get("btn", 1), bool(msg.get("down", 1)),
-                                msg.get("x"), msg.get("y"))
-            elif t == "c":
-                btn = msg.get("btn", 1)
-                injector.button(btn, True, msg.get("x"), msg.get("y"))
-                injector.button(btn, False)
-            elif t == "w":
-                injector.wheel(msg.get("dx", 0), msg.get("dy", 0),
-                               msg.get("x"), msg.get("y"))
-            elif t == "k":
-                injector.key(msg.get("ks", 0), bool(msg.get("down", 1)))
+            dispatch_input(injector, msg)
     except Exception:
         pass
     finally:
@@ -1946,13 +1335,13 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
                        cam_auto_exposure_fn, x_env_fn, page_seen,
                        viewer_timeout=20.0, ping_every=8.0,
                        io_timeout=10.0, audit_fn=None, codec="h264"):
-    """摄像头 H.264 极速流 (/ws/cam-stream):
+    """摄像头 H.264 / HEVC 极速流 (/ws/cam-stream):
     与 /ws/cam (MJPEG) 共享同一把独占摄像头锁(cam_lock/cam_session),
     保证切模式、切分辨率、切摄像头、刷新页面绝不出现 Device or resource busy;
     复用 WebCodecs (Annex-B) / MSE (fMP4) 双栈协议与 GOP 安全丢帧。
     """
     fmt = "fmp4" if fmt == "fmp4" else "annexb"
-    vaapi_ok = probe_vaapi(ffmpeg_bin)
+    vaapi_ok, _ = probe_vaapi(ffmpeg_bin)
     hw_max_fps = probe_cam_max_fps(dev, size)
     fps = max(5, min(int(fps or 15), hw_max_fps))
     try:
@@ -1962,9 +1351,8 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
 
     t0 = time.time()
     stop = threading.Event()
-    frame_q = queue.Queue(maxsize=12)
+    frame_q = VideoQueue(12, reset_on_init=False)
     proc = None
-    parser = iter_annexb_units if fmt == "annexb" else iter_fmp4_chunks
 
     with cam_lock:
         cam_release_fn()
@@ -1989,12 +1377,11 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
                 ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=True)]
         plan += [(c, "h264", False) for c in build_cam_h264_attempts(
             ffmpeg_bin, dev, size=size, fps=fps, fmt=fmt, vaapi=False)]
-        attempts = [c for c, _n, _v in plan]
 
         used_vaapi = vaapi_ok
         used_codec = "h264"
         first_item = None
-        for idx, cmd in enumerate(attempts):
+        for cmd, attempt_codec, attempt_vaapi in plan:
             try:
                 p = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2006,7 +1393,7 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
 
             # 尝试读取首个单元(INIT 或 KEY), 验证设备与编码器都正常出流
             probe_q = queue.Queue(maxsize=4)
-            gen = parser(p.stdout)
+            gen = iter_video_frames(p.stdout, fmt, attempt_codec)
 
             def _probe_first(g=gen, pq=probe_q):
                 try:
@@ -2023,7 +1410,7 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
 
             if first_item is not None:
                 proc = p
-                _c, used_codec, used_vaapi = plan[idx]
+                used_codec, used_vaapi = attempt_codec, attempt_vaapi
                 # 后台持续排空 stderr, 防止长时间采集写满 64KB 管道导致 ffmpeg 阻塞
                 def _drain_err(pipe=p.stderr):
                     try:
@@ -2088,53 +1475,14 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
     except OSError:
         stop.set()
 
-    drop_until_key = False
-
-    def _enqueue(ftype, ts_ms, payload):
-        nonlocal drop_until_key
-        item = (ftype, ts_ms, payload)
-        if ftype == FRAME_INIT:
-            try:
-                frame_q.put_nowait(item)
-            except queue.Full:
-                pass
-            return
-        if ftype == FRAME_KEY:
-            drop_until_key = False
-        elif drop_until_key:
-            return
-
-        if frame_q.full():
-            if ftype == FRAME_DELTA:
-                drop_until_key = True
-                return
-            kept = []
-            while not frame_q.empty():
-                try:
-                    old = frame_q.get_nowait()
-                except queue.Empty:
-                    break
-                if old[0] == FRAME_INIT:
-                    kept.append(old)
-            for k in kept:
-                try:
-                    frame_q.put_nowait(k)
-                except queue.Full:
-                    break
-        try:
-            frame_q.put_nowait(item)
-        except queue.Full:
-            if ftype == FRAME_DELTA:
-                drop_until_key = True
-
     def _cap():
         try:
             if first_item is not None:
-                _enqueue(first_item[0], int(time.time() * 1000), first_item[1])
+                frame_q.enqueue(first_item[0], int(time.time() * 1000), first_item[1])
             for ftype, payload in gen:
                 if stop.is_set():
                     break
-                _enqueue(ftype, int(time.time() * 1000), payload)
+                frame_q.enqueue(ftype, int(time.time() * 1000), payload)
         except Exception:
             pass
         finally:

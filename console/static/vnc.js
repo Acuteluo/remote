@@ -3265,45 +3265,7 @@ async function fsEnter() {
     if (!wrap.hasAttribute('tabindex')) wrap.setAttribute('tabindex', '-1');
     try { wrap.focus({ preventScroll: true }); } catch (e) {}
   }
-  let fsMoveRaf = 0, fsPendingPt = null;
-function fsQueueMove(pt) {
-  fsPendingPt = pt;
-  if (fsMoveRaf) return;
-  fsMoveRaf = requestAnimationFrame(() => {
-    fsMoveRaf = 0;
-    if (fsPendingPt) {
-      const p = fsPendingPt;
-      fsPendingPt = null;
-      fsSendMove(p);
-    }
-  });
-}
-function fsFlushMove() {
-  if (fsMoveRaf) { cancelAnimationFrame(fsMoveRaf); fsMoveRaf = 0; }
-  if (fsPendingPt) {
-    const p = fsPendingPt;
-    fsPendingPt = null;
-    fsSendMove(p);
-  }
-}
-function fsSendClick(btn, pt) {
-  if (!ready() || !pt) return;
-  if (streamMode && streamCli) {
-    lastFbPointer = pt;
-    // 原子点击: 单包发完 move+down+up, 减少一半网络往返与序列化开销
-    streamCli.sendClick(btn === BTN_RIGHT ? 3 : 1, pt.fx, pt.fy);
-  } else {
-    fsSendButton(btn, true, pt);
-    fsSendButton(btn, false, pt);
-  }
-}
-if ($('vnc-fs-zoom')) {
-  $('vnc-fs-zoom').addEventListener('click', (e) => {
-    e.stopPropagation();
-    zReset();
-  });
-}
-fsTouchApply();
+  fsTouchApply();
   $('vnc-fs-tap').classList.remove('hide');
   $('vnc-fs-ui').classList.remove('hide');
   fsWheelApply();                   // 上次开着滚轮钮的话, 进全屏就自动挂上
@@ -3392,45 +3354,7 @@ if ($('vnc-fs-touch')) {
     e.stopPropagation();
     S.fsTouch = !S.fsTouch;
     saveS();
-    let fsMoveRaf = 0, fsPendingPt = null;
-function fsQueueMove(pt) {
-  fsPendingPt = pt;
-  if (fsMoveRaf) return;
-  fsMoveRaf = requestAnimationFrame(() => {
-    fsMoveRaf = 0;
-    if (fsPendingPt) {
-      const p = fsPendingPt;
-      fsPendingPt = null;
-      fsSendMove(p);
-    }
-  });
-}
-function fsFlushMove() {
-  if (fsMoveRaf) { cancelAnimationFrame(fsMoveRaf); fsMoveRaf = 0; }
-  if (fsPendingPt) {
-    const p = fsPendingPt;
-    fsPendingPt = null;
-    fsSendMove(p);
-  }
-}
-function fsSendClick(btn, pt) {
-  if (!ready() || !pt) return;
-  if (streamMode && streamCli) {
-    lastFbPointer = pt;
-    // 原子点击: 单包发完 move+down+up, 减少一半网络往返与序列化开销
-    streamCli.sendClick(btn === BTN_RIGHT ? 3 : 1, pt.fx, pt.fy);
-  } else {
-    fsSendButton(btn, true, pt);
-    fsSendButton(btn, false, pt);
-  }
-}
-if ($('vnc-fs-zoom')) {
-  $('vnc-fs-zoom').addEventListener('click', (e) => {
-    e.stopPropagation();
-    zReset();
-  });
-}
-fsTouchApply();
+    fsTouchApply();
     showPadToast(S.fsTouch ? '全屏直触已开启：点击/拖拽/长按右键，右上角 ☰ 呼出菜单' : '已切回全屏只看模式');
     fsShowUi();
   });

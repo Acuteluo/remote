@@ -107,7 +107,8 @@ def main():
     # 文案: 必须是「名称 · 码率 · 宽度」三段, 且码率/分辨率与服务端逐一对得上
     for preset in btns:
         p = SE.PRESETS[preset]
-        m = re.search(r'<button data-sp="%s"[^>]*>([^<]*)</button>' % preset, html)
+        m = re.search(r'<button data-sp="%s"[^>]*><span class="sp-label">([^<]*)</span></button>' % preset, html)
+        assert m, f"{preset} 缺少 sp-label 档位文案"
         label, attrs = m.group(1).strip(), m.group(0)
         parts = [x.strip() for x in label.split("·")]
         assert len(parts) == 3, f"{preset} 按钮文案应是「名称 · 码率 · 宽度」三段: {label}"
