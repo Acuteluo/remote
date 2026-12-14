@@ -661,7 +661,8 @@ function renderFsInfo() {
   if (!el) return;
   const video = [];
   if (streamMode) {
-    const pNames = { eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画60' };
+    // 高刷两档以前漏了映射, 信息行会直接显示 native120/ultra90 这种内部键名
+    const pNames = { native120: '原画120', ultra90: '极速90', eco: '极弱20', cellular: '省流24', lite60: '省流60', mobile60: '移动60', ultra: '极速60', native: '原画60' };
     const pLabel = streamMeta && streamMeta.preset ? (pNames[streamMeta.preset] || streamMeta.preset) : '';
     const autoTag = streamMeta && streamMeta.autoScaled ? '(自动)' : '';
     // 编码器标签照服务端回报的来: HEVC 链路写 HEVC, 别一律写 H.264
