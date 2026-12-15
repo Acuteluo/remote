@@ -8,11 +8,19 @@ const path = require('path');
   const hwMod = await import('file://' + path.resolve(__dirname, '../static/hw_keyboard.js'));
   const { keysymForKey, dispatchShortcutKey } = hwMod;
 
-  // 1) 普通键 + 特殊键 + iPadOS Option+字母(e.key === 'Dead' 时靠 e.code 还原)
+  // 1) 普通键 + 特殊键 + iPadOS Option+字母(Dead 或 ç/å 等特殊字符) + 中文输入法 Process/标点按 e.code 还原
   assert.deepStrictEqual(keysymForKey('Enter'), [0xff0d, 'Enter']);
   assert.deepStrictEqual(keysymForKey('a'), [0x61, 'KeyA']);
   assert.deepStrictEqual(keysymForKey('Dead', 'KeyC'), [0x63, 'KeyC']);
   assert.deepStrictEqual(keysymForKey('Dead', 'Digit1'), [0x31, 'Digit1']);
+  assert.deepStrictEqual(keysymForKey('ç', 'KeyC'), [0x63, 'KeyC']);
+  assert.deepStrictEqual(keysymForKey('Process', 'KeyV'), [0x76, 'KeyV']);
+  assert.deepStrictEqual(keysymForKey('、', 'Slash'), [0x2f, 'Slash']);
+  assert.deepStrictEqual(keysymForKey('Process', 'Space'), [0x20, 'Space']);
+  assert.deepStrictEqual(keysymForKey('+', 'NumpadAdd'), [0x2b, 'NumpadAdd']);
+  assert.deepStrictEqual(keysymForKey('0', 'Numpad0'), [0x30, 'Numpad0']);
+  assert.deepStrictEqual(keysymForKey('Enter', 'NumpadEnter'), [0xff0d, 'Enter']);
+  assert.deepStrictEqual(keysymForKey('\u0003', ''), [0x63, 'KeyC']);
 
   // 2) dispatchShortcutKey: Ctrl+C, Alt+Tab, Shift+ArrowLeft, F5
   const sent = [];
@@ -51,13 +59,47 @@ const path = require('path');
     true
   );
 
-  // 3) 校验 vnc.js 已包含 kbPinned、蓝牙鼠标双层绑定与底边 Dock 吸附
+  // Option+C (iPadOS/macOS e.key='ç') 与中文输入法下的 Ctrl+V (e.key='Process', keyCode=229) 也应转发
+  sent.length = 0;
+  assert.strictEqual(
+    dispatchShortcutKey({ key: 'ç', code: 'KeyC', altKey: true, preventDefault() {} }, sendKey),
+    true
+  );
+  assert.deepStrictEqual(sent, [
+    [0xffe9, 'AltLeft', true],
+    [0x63, 'KeyC', true],
+    [0x63, 'KeyC', false],
+    [0xffe9, 'AltLeft', false],
+  ]);
+
+  sent.length = 0;
+  assert.strictEqual(
+    dispatchShortcutKey({ key: 'Process', code: 'KeyV', keyCode: 229, ctrlKey: true, preventDefault() {} }, sendKey),
+    true
+  );
+  assert.deepStrictEqual(sent, [
+    [0xffe3, 'ControlLeft', true],
+    [0x76, 'KeyV', true],
+    [0x76, 'KeyV', false],
+    [0xffe3, 'ControlLeft', false],
+  ]);
+
+  // 3) 校验 vnc.js 已包含 kbPinned、iPad 全屏开键盘不退出保护、全屏键盘锁、保序快捷键队列、绘制鼠标开关、蓝牙鼠标双层绑定与底边 Dock 吸附
   const vncSrc = fs.readFileSync(path.resolve(__dirname, '../static/vnc.js'), 'utf8');
   assert(vncSrc.includes('let kbPinned = false;'), 'missing kbPinned state');
+  assert(vncSrc.includes('fsKbGuardUntil'), 'missing iPad fullscreen keyboard guard');
+  assert(vncSrc.includes('fsLockKeyboard'), 'missing fullscreen navigator.keyboard.lock');
+  assert(vncSrc.includes('function sendOrderedKeys('), 'missing ordered key queue');
+  assert(vncSrc.includes('clearActiveMods'), 'missing modifier cleanup on blur');
+  assert(vncSrc.includes('drawCursor: true'), 'missing drawCursor default setting');
+  assert(vncSrc.includes('applyDrawCursor'), 'missing applyDrawCursor handler');
   assert(vncSrc.includes('dispatchShortcutKey('), 'missing kb keydown shortcut forwarding');
   assert(vncSrc.includes('bindMouseSurface($(\'screen\'), false)'), 'missing normal screen mouse binding');
   assert(vncSrc.includes('bindMouseSurface($(\'vnc-fs-tap\'), true)'), 'missing fullscreen mouse binding');
   assert(vncSrc.includes('mouseBottomLatch'), 'missing bottom-edge Dock latch for mouse');
+
+  const vncHtml = fs.readFileSync(path.resolve(__dirname, '../templates/vnc.html'), 'utf8');
+  assert(vncHtml.includes('id="set-draw-cursor"'), 'missing draw cursor toggle in vnc.html');
 
   console.log('PASS bt_input_check: Bluetooth shortcuts, iPad Option+key, kbPinned, and mouse Dock latch');
 })().catch((e) => {

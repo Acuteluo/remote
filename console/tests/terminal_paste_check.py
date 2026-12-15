@@ -14,16 +14,17 @@ spec.loader.exec_module(server)
 import xinput  # noqa: E402
 
 with patch.object(xinput, "load_config", return_value={"modeByClass": {}}), \
-     patch.object(xinput, "_focus_key", return_value="firefox"), \
-     patch.object(xinput, "_focus_is_terminal", return_value=False):
+     patch.object(xinput, "_focus_info", return_value=("firefox", "firefox", "Firefox")), \
+     patch.object(xinput, "_focus_key", return_value="firefox"):
     assert xinput._paste_combo(xinput._resolve_mode("auto")) == "ctrl+v"
 
 with patch.object(xinput, "load_config", return_value={"modeByClass": {}}), \
-     patch.object(xinput, "_focus_key", return_value="gnome-terminal"), \
-     patch.object(xinput, "_focus_is_terminal", return_value=True):
+     patch.object(xinput, "_focus_info", return_value=("gnome-terminal", "gnome-terminal", "Terminal")), \
+     patch.object(xinput, "_focus_key", return_value="gnome-terminal"):
     assert xinput._paste_combo(xinput._resolve_mode("auto")) == "ctrl+shift+v"
 
 with patch.object(xinput, "load_config", return_value={"modeByClass": {"xterm": "term"}}), \
+     patch.object(xinput, "_focus_info", return_value=("xterm", "xterm", "xterm")), \
      patch.object(xinput, "_focus_key", return_value="xterm"):
     assert xinput._paste_combo(xinput._resolve_mode("auto")) == "shift+Insert"
 

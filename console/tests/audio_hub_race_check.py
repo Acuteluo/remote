@@ -3,10 +3,11 @@
 import ast
 import queue
 import threading
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
-source = Path(__file__).resolve().parents[1].joinpath('server.py').read_text()
+source = Path(__file__).resolve().parents[1].joinpath('media.py').read_text()
 tree = ast.parse(source)
 names = {'_hub_ensure', '_hub_detach', '_hub_stop_if_idle', '_hub_stop_locked'}
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -21,7 +22,7 @@ class Timer:
         timers.append(self)
     def start(self): pass
 ns = {'_hub': hub, '_hub_lock': threading.Lock(), '_audio_lock': threading.Lock(),
-      'threading': Mock(Event=threading.Event, Timer=Timer), 'queue': queue,
+      'threading': Mock(Event=threading.Event, Timer=Timer), 'queue': queue, 'time': time,
       '_audio_start': Mock(return_value=(proc, queue.Queue(), b'first', '')),
       '_hub_fan': Mock(), '_cam_stop': Mock(), 'AUDIO_LINGER': 2.5}
 exec(compile(ast.Module(body=nodes, type_ignores=[]), 'audio_hub_functions', 'exec'), ns)

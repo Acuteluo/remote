@@ -24,7 +24,7 @@
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
 import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=14';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
-import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=3';
+import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=4';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
 
 const $ = (id) => document.getElementById(id);
@@ -62,6 +62,7 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    fsTouch: true,     // 全屏直接触控交互模式(默认开: 进全屏即可直接点击/拖拽/缩放)
                    fsTouchVer: 0,
                    cursorSize: 2,     // 客户端光标大小: 0迷你/1小/2中/3大/4超大
+                   drawCursor: true,  // 是否在画面上绘制客户端鼠标光标(默认开)
                    smartKb: true };   // 点同一位置二次轻点自动唤出/收回软键盘(默认开)
 const S = Object.assign({}, DEFAULTS,
   JSON.parse(localStorage.getItem('meow_vnc') || '{}'));
@@ -349,7 +350,7 @@ function connect(force) {
     $('vnc-reconnect').style.display = 'none';
     setStatus('已连接');
     if ($('vnc-input-alert').dataset.kind === 'network') clearInputAlert();
-    $('pad-cursor').style.display = 'block';
+    $('pad-cursor').style.display = S.drawCursor !== false ? 'block' : 'none';
     startPing();                       // 右上角实时延迟
   });
 
@@ -1177,11 +1178,20 @@ kb.addEventListener('input', () => {
   kbSync();                            // 回车交给 keydown 统一处理, 避免发两遍
 });
 kb.addEventListener('keydown', (e) => {
-  if (composing || e.isComposing || e.keyCode === 229) return;
+  const hasMod = !!(e.ctrlKey || e.altKey || e.metaKey);
+  if (!hasMod && (composing || e.isComposing || e.keyCode === 229)) return;
+  if (e.key === 'Escape' && fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 1500);
   // 蓝牙键盘在「键盘锁定」状态下按 Ctrl+C/V/A、Alt+Tab、Shift+方向键、F1-F12 等快捷键直接转发
-  if (canSend() && dispatchShortcutKey(e, (ks, code, down) => rfb.sendKey(ks, code, down))) {
-    return;
+  // 即使中文输入法激活(keyCode=229/composing), 带 Ctrl/Alt/Meta 修饰键的组合仍优先转发
+  if (canSend()) {
+    const evs = [];
+    if (dispatchShortcutKey(e, (ks, code, down) => evs.push([ks, code, down]))) {
+      if (!composing && kb.value) { kb.value = ''; kbLast = ''; }
+      sendOrderedKeys(evs);
+      return;
+    }
   }
+  if (composing || e.isComposing || e.keyCode === 229) return;
   const map = { Enter: 'enter', Backspace: 'backspace', Escape: 'esc', Tab: 'tab',
     ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
     Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pgup', PageDown: 'pgdn',
@@ -1195,6 +1205,26 @@ kb.addEventListener('keydown', (e) => {
     sendSpecial(name);
   }
 });
+
+// 严格保序发送按键/快捷键序列:
+//   - 若 /api/type 文本队列为空且不忙: 零延迟直发 WS(亚毫秒响应);
+//   - 若队列里还有刚敲的文字没发完(80ms 攒批中或请求在途): 立刻刷出队列并把快捷键排在后面,
+//     彻底杜绝 "打完命令立刻按 Enter / Backspace / Ctrl+C 时按键反超文本" 的乱序与吞字问题。
+function sendOrderedKeys(evs) {
+  if (!evs || !evs.length || !canSend()) return;
+  const target = rfb;
+  if (!typeBusy && !typeBuf.length) {
+    releaseHold();
+    for (const [ks, code, down] of evs) target.sendKey(ks, code, down);
+    return;
+  }
+  typeBuf.push(() => {
+    if (!canSend() || rfb !== target) return;
+    releaseHold();
+    for (const [ks, code, down] of evs) target.sendKey(ks, code, down);
+  });
+  flushType();
+}
 
 function sendSpecial(name) {
   const t = SPECIAL[name];
@@ -1342,6 +1372,9 @@ function syncKbBtn() {
 function setKb(open, pinned = false) {
   kbOpen = open;
   kbPinned = open ? !!pinned : false;
+  // iPadOS Safari 在原生全屏下聚焦 #vnc-kb 会触发系统退出原生全屏;
+  // 在 focus() 前提前打开 2.5s 保护窗口, 让 fsSync() 无缝降级为 CSS 全屏而不把用户踢出全屏。
+  if (open && fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 2500);
   if (open) {
     try { kb.focus({ preventScroll: true }); } catch (e) { kb.focus(); }
   } else {
@@ -1365,13 +1398,15 @@ document.addEventListener('pointerdown', dismissKbForInteraction, { capture: tru
 document.addEventListener('wheel', (e) => { if (!kbPinned) dismissKbForInteraction(e); }, { capture: true, passive: true });
 kb.addEventListener('focus', () => { kbOpen = true; syncKbBtn(); });
 kb.addEventListener('blur', () => {
-  if (kbPinned) {
-    // 蓝牙鼠标/点画面偶发抢走焦点时立刻把焦点拉回 #vnc-kb, 防止 iPad 蓝牙键盘断输入
+  const inFsKbGuard = fsOn() && performance.now() < fsKbGuardUntil;
+  if (kbPinned || inFsKbGuard) {
+    // 蓝牙鼠标/点画面偶发抢走焦点, 或 iPadOS 退出原生全屏过渡动画短暂失焦时,
+    // 立刻把焦点拉回 #vnc-kb, 防止 iPad 蓝牙键盘断输入
     const cp = $('clip-panel'), sp = $('set-panel');
     const panelOpen = (cp && cp.style.display !== 'none') || (sp && sp.style.display !== 'none');
     if (!panelOpen && !document.hidden) {
       setTimeout(() => {
-        if (kbPinned && document.activeElement !== kb) {
+        if ((kbPinned || (kbOpen && performance.now() < fsKbGuardUntil)) && document.activeElement !== kb) {
           try { kb.focus({ preventScroll: true }); } catch (e) { kb.focus(); }
         }
       }, 0);
@@ -1402,6 +1437,10 @@ attachHardwareKeyboard({
     return (cp && cp.style.display !== 'none') || (sp && sp.style.display !== 'none');
   },
   sendKey: (ks, code, down) => { if (canSend()) rfb.sendKey(ks, code, down); },
+  sendKeySequence: (evs, e) => {
+    if (e && e.key === 'Escape' && fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 1500);
+    sendOrderedKeys(evs);
+  },
   sendText: (text) => sendText(text),
   onDetected: () => showPadToast('已自动识别外接/蓝牙键盘，可直接输入'),
 });
@@ -1628,7 +1667,7 @@ let speedIdx = (Number.isInteger(S.speed) && S.speed >= 0 && S.speed < SPEEDS.le
 let lastMoveAt = 0;                        // 上一次单指移动的时间, 用来算滑动速度
 const TAP_MAX_MOVE = 12;                   // 轻点判定: 累计位移(px)
 const TAP_MAX_MS = 450;
-const DBLTAP_MS = 300;                     // 双击间隔(第二击按住=拖拽)
+const DBLTAP_MS = 350;                     // 双击间隔(第二击按住=拖拽)
 const EDGE_M = 12;                         // 允许越出画布的距离, 保证能触到远端屏幕边缘
 const EDGE_ENTER = 6;                      // 进入边缘区(px) -> 锁死到最边缘坐标
 const EDGE_EXIT = 18;                      // 退出边缘区(px) -> 解锁(滞回, 防止抖动打断)
@@ -1770,6 +1809,12 @@ function placeCursor() {
     virt.ny = (cy - r.top) / r.height;
   }
   padCursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
+  const draw = S.drawCursor !== false;
+  if (!draw) {
+    if (padCursor.style.display !== 'none') padCursor.style.display = 'none';
+    if (streamCursor && streamCursor.style.display !== 'none') streamCursor.style.display = 'none';
+    return;
+  }
   if (!streamCursor) return;
   if (streamMode) {
     applyCursorSize();          // 画面矩形变了(缩放/旋转)就按新比例重算大小
@@ -1981,7 +2026,7 @@ padArea.addEventListener('pointerdown', (e) => {
     }
   } else if (pts.size === 2) {
     // 第二根手指落下 => 这是滚动, 不是拖拽
-    if (tapDrag) { tapDrag = false; release(BTN_LEFT); }
+    if (tapDrag) { tapDrag = false; lastTapAt = 0; release(BTN_LEFT); }
     gesture.move = 0;
     SCROLL.lastT = performance.now();
   }
@@ -2006,6 +2051,8 @@ padArea.addEventListener('pointermove', (e) => {
   } else {
     if (gesture.maxPts >= 2) return; // 双指结束前不把剩余手指变成鼠标移动
     gesture.move += Math.abs(dx) + Math.abs(dy);
+    // 双击第二击在轻点死区内不移动光标，避免手指微抖把双击变成微距拖拽
+    if (tapDrag && gesture.move < TAP_MAX_MOVE) return;
     if (!virt.ok) virtInit();
     // 指针加速: 慢速微调用基准增益, 快速甩动按比例放大。
     // 这是笔记本触控板手感的关键 —— 没有它只能二选一: 要么增益低到够不到屏幕
@@ -2039,6 +2086,7 @@ function padUp(e) {
 
   if (tapDrag) {                          // 双击拖拽结束: 松开左键, 不产生点击
     tapDrag = false;
+    lastTapAt = 0;
     release(BTN_LEFT);
   } else if (g.scrolled) {
     if (performance.now() - SCROLL.lastT > 80) cancelMomentum();
@@ -2514,6 +2562,29 @@ if ($('vnc-engine')) {
     connect();
   });
 }
+function applyDrawCursor() {
+  const draw = S.drawCursor !== false;
+  document.querySelectorAll('#set-draw-cursor button').forEach((b) => {
+    b.classList.toggle('on', (b.dataset.dc === '1') === draw);
+  });
+  const sizeRow = $('set-cursor-size-row');
+  if (sizeRow) sizeRow.classList.toggle('off', !draw);
+  if (!draw) {
+    if (streamCursor) streamCursor.style.display = 'none';
+    if (padCursor) padCursor.style.display = 'none';
+  } else if (streamMode) {
+    if (virt.ok) placeCursor();
+  } else if (connected && !fsOn()) {
+    if (padCursor) padCursor.style.display = 'block';
+  }
+}
+document.querySelectorAll('#set-draw-cursor button').forEach((b) => {
+  b.addEventListener('click', () => {
+    S.drawCursor = b.dataset.dc === '1';
+    saveS();
+    applyDrawCursor();
+  });
+});
 document.querySelectorAll('#set-cursor-size button').forEach((b) => {
   b.addEventListener('click', () => {
     S.cursorSize = Number(b.dataset.cs) | 0;
@@ -2522,6 +2593,7 @@ document.querySelectorAll('#set-cursor-size button').forEach((b) => {
   });
 });
 applyCursorSize();
+applyDrawCursor();
 
 document.querySelectorAll('#set-stream-preset button').forEach((b) => {
   b.addEventListener('click', () => {
@@ -3280,8 +3352,32 @@ window.addEventListener('beforeunload', sayBye);
 // 点屏幕 → 控件(‹ / 声音 / 信息)淡入, 3.5 秒无操作自动收起; **再点不会退出**,
 // 退出全屏只有 ‹ 一个入口。
 // 摄像头页已经踩过"iPhone Safari 不支持任意元素全屏"的坑, 这里复用同一套降级。
-let fsFake = false;        // 浏览器不支持元素全屏时的伪全屏降级
+let fsFake = false;        // 浏览器不支持元素全屏(或 iPad 全屏下开键盘被系统退出原生全屏)时的 CSS 伪全屏
+let fsKbGuardUntil = 0;    // 全屏下刚点「键盘」时的保护窗口, 防止 iPadOS 退出原生全屏把用户踢出全屏
 let fsHideTimer = 0;
+
+function fsFocusWrap() {
+  const wrap = $('screen-wrap');
+  if (kbOpen || kbPinned || !wrap) return;
+  if (!wrap.hasAttribute('tabindex')) wrap.setAttribute('tabindex', '-1');
+  try { wrap.focus({ preventScroll: true }); } catch (e) {}
+}
+
+function fsLockKeyboard() {
+  try {
+    if (navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+      navigator.keyboard.lock().catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function fsUnlockKeyboard() {
+  try {
+    if (navigator.keyboard && typeof navigator.keyboard.unlock === 'function') {
+      navigator.keyboard.unlock();
+    }
+  } catch (e) {}
+}
 
 const FS_ENTER_UI_MS = 1200; // 进入全屏时顶部栏短留后尽快收起
 const FS_UI_MS = 3500;
@@ -3321,6 +3417,7 @@ async function fsEnter() {
   if ($('vnc-clipbtn')) $('vnc-clipbtn').classList.remove('on');
   if (!lastFbPointer && ready()) lastFbPointer = toFb();
   fsFake = false;
+  if (kbOpen || kbPinned) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 2500);
   try {
     if (wrap.requestFullscreen) {
       await wrap.requestFullscreen({ navigationUI: 'hide' });
@@ -3333,11 +3430,9 @@ async function fsEnter() {
     fsFake = true;                  // iPhone Safari 之类: 退化成 CSS 伪全屏
   }
   document.body.classList.add('vnc-fs');
-  // iPadOS 全屏下确保容器可获焦, 不点「键盘」也能稳定接收蓝牙键盘 keydown
-  if (!kbOpen && wrap) {
-    if (!wrap.hasAttribute('tabindex')) wrap.setAttribute('tabindex', '-1');
-    try { wrap.focus({ preventScroll: true }); } catch (e) {}
-  }
+  // iPadOS / 桌面全屏下确保容器可获焦 + 锁定浏览器快捷键, 让蓝牙/外接键盘快捷键直达远端
+  fsFocusWrap();
+  fsLockKeyboard();
   fsTouchApply();
   $('vnc-fs-tap').classList.remove('hide');
   $('vnc-fs-ui').classList.remove('hide');
@@ -3352,6 +3447,9 @@ async function fsEnter() {
 }
 
 function fsExit() {
+  fsFake = false;
+  fsKbGuardUntil = 0;
+  fsUnlockKeyboard();
   document.body.classList.remove('vnc-fs');
   document.body.classList.remove('fs-touch');
   $('vnc-fs-tap').classList.add('hide');
@@ -3383,10 +3481,18 @@ function hideFloatPanels() {
   if ($('vnc-clipbtn')) $('vnc-clipbtn').classList.remove('on');
 }
 document.addEventListener('fullscreenchange', () => {
-  if (document.fullscreenElement) hideFloatPanels();
+  if (document.fullscreenElement) {
+    hideFloatPanels();
+    fsFocusWrap();
+    fsLockKeyboard();
+  }
 });
 document.addEventListener('webkitfullscreenchange', () => {
-  if (document.webkitFullscreenElement) hideFloatPanels();
+  if (document.webkitFullscreenElement) {
+    hideFloatPanels();
+    fsFocusWrap();
+    fsLockKeyboard();
+  }
 });
 
 if ($('vnc-fs')) {
@@ -3646,6 +3752,7 @@ function zReset() { zScale = 1; zTx = 0; zTy = 0; zApply(); }
 if ($('vnc-fs-tap')) {
   const tapEl = $('vnc-fs-tap');
   let fsTouchSt = null;
+  let lastFsTap = null;
   const clearFsLong = () => {
     if (fsTouchSt && fsTouchSt.longTimer) {
       clearTimeout(fsTouchSt.longTimer);
@@ -3659,21 +3766,31 @@ if ($('vnc-fs-tap')) {
       clearFsLong();
       if (e.touches.length === 1) {
         const t = e.touches[0];
-        const pt = fsClientToRemote(t.clientX, t.clientY, false);
+        const now = Date.now();
+        // 手机端两次轻点常有几像素落点偏差，放大到远端分辨率会超出系统双击距离阈值；
+        // 短时间内在附近再次轻点时吸附到第一击的远端坐标，保证稳定触发双击。
+        const isDblTap = !!(
+          lastFsTap &&
+          now - lastFsTap.t < 400 &&
+          Math.hypot(t.clientX - lastFsTap.x, t.clientY - lastFsTap.y) < 24
+        );
+        const pt = isDblTap ? lastFsTap.pt : fsClientToRemote(t.clientX, t.clientY, false);
         if (!pt) {
           // 落在全屏画面外的黑边区域: 忽略输入, 不移动远端光标
           fsTouchSt = null;
+          lastFsTap = null;
           return;
         }
         fsTouchSt = {
           mode: 'one', x0: t.clientX, y0: t.clientY, x: t.clientX, y: t.clientY,
-          t0: Date.now(), dragging: false, rightFired: false, pt, longTimer: 0,
+          t0: now, dragging: false, rightFired: false, isDblTap, pt, longTimer: 0,
           wasKbOpen: typeof kbOpen !== 'undefined' ? kbOpen : false,
         };
         fsSendMove(pt);
         fsTouchSt.longTimer = setTimeout(() => {
           if (!fsTouchSt || fsTouchSt.mode !== 'one' || fsTouchSt.dragging) return;
           fsTouchSt.rightFired = true;
+          lastFsTap = null;
           const curPt = fsClientToRemote(fsTouchSt.x, fsTouchSt.y);
           if (curPt) {
             fsSendClick(BTN_RIGHT, curPt);
@@ -3681,6 +3798,7 @@ if ($('vnc-fs-tap')) {
           }
         }, 450);
       } else if (e.touches.length === 2) {
+        lastFsTap = null;
         fsFlushMove();
         if (fsTouchSt && fsTouchSt.dragging) {
           const curPt = fsClientToRemote(fsTouchSt.x, fsTouchSt.y);
@@ -3698,6 +3816,7 @@ if ($('vnc-fs-tap')) {
           longTimer: 0,
         };
       } else if (e.touches.length >= 3) {
+        lastFsTap = null;
         // 三指拖动: 放大状态下平移画布视口, 不触发远端拖拽或滚轮
         fsFlushMove();
         if (fsTouchSt && fsTouchSt.dragging) {
@@ -3822,11 +3941,15 @@ if ($('vnc-fs-tap')) {
       if (e.touches.length === 0) {
         fsFlushMove();
         if (fsTouchSt.mode === 'one') {
-          const curPt = fsClientToRemote(fsTouchSt.x, fsTouchSt.y) || fsTouchSt.pt;
+          const curPt = fsTouchSt.dragging
+            ? (fsClientToRemote(fsTouchSt.x, fsTouchSt.y) || fsTouchSt.pt)
+            : (fsTouchSt.isDblTap ? fsTouchSt.pt : (fsClientToRemote(fsTouchSt.x, fsTouchSt.y) || fsTouchSt.pt));
           if (fsTouchSt.dragging) {
+            lastFsTap = null;
             fsSendButton(BTN_LEFT, false, curPt);
             if (typeof smartKb !== 'undefined') smartKb.reset();
           } else if (!fsTouchSt.rightFired && Date.now() - fsTouchSt.t0 < 400 && curPt) {
+            lastFsTap = fsTouchSt.isDblTap ? null : { x: fsTouchSt.x, y: fsTouchSt.y, pt: curPt, t: Date.now() };
             fsSendClick(BTN_LEFT, curPt);
             fsRipple(fsTouchSt.x, fsTouchSt.y, false);
             if (typeof smartKb !== 'undefined' && typeof setKb === 'function') {
@@ -3843,10 +3966,12 @@ if ($('vnc-fs-tap')) {
                 setKb(false);
               }
             }
-          } else if (typeof smartKb !== 'undefined') {
-            smartKb.reset();
+          } else {
+            lastFsTap = null;
+            if (typeof smartKb !== 'undefined') smartKb.reset();
           }
         } else {
+          lastFsTap = null;
           if (typeof smartKb !== 'undefined') smartKb.reset();
           if (fsTouchSt.mode === 'two' && !fsTouchSt.sub && Date.now() - fsTouchSt.t0 < 380) {
             const pt = fsClientToRemote(fsTouchSt.cx, fsTouchSt.cy);
@@ -3876,6 +4001,7 @@ if ($('vnc-fs-tap')) {
   });
   tapEl.addEventListener('touchcancel', () => {
     clearFsLong();
+    lastFsTap = null;
     if (fsTouchSt && fsTouchSt.dragging) {
       fsSendButton(BTN_LEFT, false, fsTouchSt.pt);
     }
@@ -3893,15 +4019,50 @@ if ($('vnc-fs-tap')) {
 (() => {
   const isMouseLike = (e) => e.pointerType === 'mouse' || e.pointerType === 'pen';
   const btnBit = (b) => (b === 2 ? BTN_RIGHT : (b === 1 ? 0x2 : BTN_LEFT));
+  const eventMods = (e) => {
+    const mods = [];
+    if (e.ctrlKey) mods.push([0xffe3, 'ControlLeft']);
+    if (e.altKey) mods.push([0xffe9, 'AltLeft']);
+    if (e.shiftKey) mods.push([0xffe1, 'ShiftLeft']);
+    if (e.metaKey) mods.push([0xffeb, 'MetaLeft']);
+    return mods;
+  };
+  const sendMods = (mods, down) => {
+    if (!canSend() || !mods.length) return;
+    if (down) {
+      for (const [ks, code] of mods) rfb.sendKey(ks, code, true);
+    } else {
+      for (let i = mods.length - 1; i >= 0; i--) rfb.sendKey(mods[i][0], mods[i][1], false);
+    }
+  };
 
   function bindMouseSurface(el, isFsLayer) {
     if (!el) return;
     let activeBtn = 0;
     let activePid = null;
+    let activeMods = [];
+    let wheelAccX = 0, wheelAccY = 0, wheelLastAt = 0;
+    const clearActiveMods = () => {
+      if (!activeMods.length) return;
+      const mods = activeMods;
+      activeMods = [];
+      sendMods(mods, false);
+    };
+    window.addEventListener('blur', clearActiveMods);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clearActiveMods();
+    });
 
-    // 蓝牙鼠标点击画面时若键盘处于手动锁定状态, 阻止浏览器把焦点从 #vnc-kb 移走
+    // 蓝牙鼠标点击画面时若键盘处于手动锁定状态, 阻止浏览器把焦点从 #vnc-kb 移走;
+    // 未开软键盘但在全屏下点击时, 确保 #screen-wrap 保持焦点以持续接收蓝牙/外接键盘快捷键。
+    // 同时拦住外接鼠标侧键(3/4 后退前进)防止误触发浏览器页面跳转。
     el.addEventListener('mousedown', (e) => {
+      if (e.button === 3 || e.button === 4) { e.preventDefault(); return; }
       if (kbPinned) e.preventDefault();
+      else if (isFsLayer && fsOn()) fsFocusWrap();
+    });
+    el.addEventListener('auxclick', (e) => {
+      if ((isFsLayer && fsOn()) || (!isFsLayer && streamMode)) e.preventDefault();
     });
 
     el.addEventListener('pointermove', (e) => {
@@ -3912,10 +4073,11 @@ if ($('vnc-fs-tap')) {
       if (!pt) return;
       if (streamMode || isFsLayer) {
         fsQueueMove(pt);
-        if (!isFsLayer) {
-          virt.ok = true; virt.x = e.clientX; virt.y = e.clientY;
-          virtClamp(); placeCursor(); edgeUpdate();
-        }
+        // 全屏和非全屏下移动外接/蓝牙鼠标都即时同步本地光标位置, 避免全屏下光标滞后
+        virt.ok = true; virt.x = e.clientX; virt.y = e.clientY;
+        lastVirtInputAt = Date.now();
+        virtClamp(); placeCursor();
+        if (!isFsLayer) edgeUpdate();
       } else if (mouseBottomLatch) {
         // 非全屏 VNC 保底模式下, 鼠标贴底边时补发真实最底行坐标以滑出 Ubuntu Dock
         fsQueueMove(pt);
@@ -3927,6 +4089,7 @@ if ($('vnc-fs-tap')) {
       if (!isMouseLike(e) || !ready()) return;
       if (isFsLayer && !fsOn()) return;
       if (!isFsLayer && fsOn()) return;
+      if (e.button === 3 || e.button === 4) { e.preventDefault(); return; }
       if (isFsLayer && typeof fsHideUi === 'function') fsHideUi();
       if (!streamMode && !isFsLayer) return; // 非全屏 VNC 由 noVNC 自身处理点击
       const pt = fsClientToRemote(e.clientX, e.clientY, false, true);
@@ -3934,20 +4097,26 @@ if ($('vnc-fs-tap')) {
       e.preventDefault();
       activeBtn = btnBit(e.button);
       activePid = e.pointerId;
+      activeMods = eventMods(e);
       try { el.setPointerCapture(e.pointerId); } catch (err) {}
       fsFlushMove();
+      // 支持外接/蓝牙键盘按住 Ctrl/Shift/Alt/Meta 配合鼠标点击(如 Ctrl+点击链接、Shift+框选)
+      sendMods(activeMods, true);
       fsSendButton(activeBtn, true, pt);
     });
 
     const releaseMouse = (e) => {
       if (activePid === null || e.pointerId !== activePid) return;
       const b = activeBtn;
+      const mods = activeMods;
       activeBtn = 0;
       activePid = null;
+      activeMods = [];
       try { el.releasePointerCapture(e.pointerId); } catch (err) {}
       const pt = fsClientToRemote(e.clientX, e.clientY, true, true);
       fsFlushMove();
       if (pt) fsSendButton(b, false, pt);
+      sendMods(mods, false);
     };
     el.addEventListener('pointerup', releaseMouse);
     el.addEventListener('pointercancel', releaseMouse);
@@ -3960,9 +4129,38 @@ if ($('vnc-fs-tap')) {
       const pt = fsClientToRemote(e.clientX, e.clientY, true, false);
       if (!pt) return;
       e.preventDefault();
-      const dy = e.deltaY ? (e.deltaY > 0 ? 1 : -1) : 0;
-      const dx = e.deltaX ? (e.deltaX > 0 ? 1 : -1) : 0;
-      if (dx || dy) fsSendWheel(dx, dy, pt);
+      const now = performance.now();
+      if (now - wheelLastAt > 160) { wheelAccX = 0; wheelAccY = 0; }
+      wheelLastAt = now;
+      let dx = 0, dy = 0;
+      if (e.deltaMode !== 0) {
+        // 标准机械滚轮(按行/页): 零延迟 1:1 立即触发
+        dy = e.deltaY ? (e.deltaY > 0 ? 1 : -1) : 0;
+        dx = e.deltaX ? (e.deltaX > 0 ? 1 : -1) : 0;
+      } else {
+        // 像素模式(iPad 妙控键盘触控板 / 高精度鼠标): 小增量累加到 24px 再发一格, 防飞屏;
+        // 常规桌面鼠标单格 deltaY>=24 则立即触发无延迟
+        wheelAccY += e.deltaY || 0;
+        wheelAccX += e.deltaX || 0;
+        const TH = 24;
+        if (Math.abs(wheelAccY) >= TH) {
+          dy = Math.trunc(wheelAccY / TH);
+          wheelAccY -= dy * TH;
+          dy = Math.max(-4, Math.min(4, dy));
+        }
+        if (Math.abs(wheelAccX) >= TH) {
+          dx = Math.trunc(wheelAccX / TH);
+          wheelAccX -= dx * TH;
+          dx = Math.max(-4, Math.min(4, dx));
+        }
+      }
+      if (dx || dy) {
+        // 支持 Ctrl+滚轮缩放、Shift+滚轮横向滚动等组合操作
+        const mods = eventMods(e);
+        sendMods(mods, true);
+        fsSendWheel(dx, dy, pt);
+        sendMods(mods, false);
+      }
     }, { passive: false });
 
     el.addEventListener('contextmenu', (e) => {
@@ -3975,10 +4173,27 @@ if ($('vnc-fs-tap')) {
   bindMouseSurface($('vnc-fs-tap'), true);
 })();
 
-// 系统层面退出全屏(按 ESC / 手势返回)时把样式一起收掉
+// 系统层面退出全屏(按 ESC / 手势返回)时把样式一起收掉;
+// 但若正处于全屏开键盘状态(例如 iPadOS Safari 聚焦 #vnc-kb 被系统强退原生全屏),
+// 则无缝降级为 CSS 伪全屏(fsFake=true)并保住键盘焦点, 绝不把用户踢出全屏。
 function fsSync() {
   if (!document.fullscreenElement && !document.webkitFullscreenElement && !fsFake) {
-    if (fsOn()) fsExit();
+    if (fsOn()) {
+      if (kbOpen || kbPinned || performance.now() < fsKbGuardUntil) {
+        fsFake = true;
+        fsResize();
+        setTimeout(fsResize, 120);
+        if (kbOpen || kbPinned) {
+          setTimeout(() => {
+            if ((kbOpen || kbPinned) && document.activeElement !== kb) {
+              try { kb.focus({ preventScroll: true }); } catch (e) { kb.focus(); }
+            }
+          }, 60);
+        }
+        return;
+      }
+      fsExit();
+    }
   }
 }
 document.addEventListener('fullscreenchange', fsSync);

@@ -180,6 +180,7 @@
   #set-stream-preset button { padding: 8px 10px; text-align: left; width: 100%;
     font-variant-numeric: tabular-nums; }
   .setrow .seg button.on { background: var(--acc); color: #04121f; font-weight: 700; }
+  #set-cursor-size-row.off { opacity: .45; }
   /* ================= 画质档位「稀有度」动效 =================
      档位越高越炫, 顶档是**全彩**(彩虹描边 + 彩虹文字)。全部档位都有动画:
        · 未选中: 极慢的彩色描边在转(--fx-amb, 很淡), hover 变亮变快;
@@ -518,7 +519,12 @@
         <button data-sp="eco" title="20fps · 250kbps · 720×480（宽上限 720）"><span class="sp-label">极弱20 · 250k · 720×480</span></button>
       </div>
     </div>
-    <div class="setrow"><span>光标大小</span>
+    <div class="setrow"><span>绘制鼠标</span>
+      <div class="seg" id="set-draw-cursor">
+        <button data-dc="1">开</button><button data-dc="0">关</button>
+      </div>
+    </div>
+    <div class="setrow" id="set-cursor-size-row"><span>光标大小</span>
       <div class="seg" id="set-cursor-size">
         <button data-cs="0">迷你</button><button data-cs="1">小</button><button data-cs="2">中</button><button data-cs="3">大</button><button data-cs="4">超大</button>
       </div>

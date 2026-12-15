@@ -169,5 +169,14 @@ c.applyCursorSize();
 assert(c.cssVars['--cw'] === '4.4px',
   `非原画档位 光标宽应为 4.4px(按源屏幕 2880 算), 实际 ${c.cssVars['--cw']}`);
 
+// ---- 6) 关闭「绘制鼠标」开关后应隐藏光标, 重新打开后恢复显示 ----
+c.S.drawCursor = false;
+c.placeCursor();
+assert.strictEqual(c.streamCursor.style.display, 'none', '关闭绘制鼠标后 streamCursor 应隐藏');
+assert.strictEqual(c.padCursor.style.display, 'none', '关闭绘制鼠标后 padCursor 应隐藏');
+c.S.drawCursor = true;
+c.placeCursor();
+assert.strictEqual(c.streamCursor.style.display, 'block', '重新开启绘制鼠标后 streamCursor 应恢复显示');
+
 console.log('光标位置随缩放/平移重算: PASS');
 console.log('PASS: cursor_zoom_check');
