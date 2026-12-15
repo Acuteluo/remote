@@ -31,7 +31,8 @@
      (1440 帧缓冲 -> 420 CSS px, 0.29 倍), 光标没跟着缩, 看起来比画面大 3 倍多,
      用户反馈"很大的鼠标指针, 很丑"。位置由 #pad-cursor 那个 ○ 表示, 够用了。
      noVNC 是写内联 style 的, 所以必须 !important 才盖得住。 */
-  #screen canvas { cursor: none !important; }
+  body:not(.no-client-cursor) #screen canvas { cursor: none !important; }
+  body.no-client-cursor #screen canvas { cursor: default !important; }
   /* 接住所有触摸: 它盖在画布上, 事件不会传到 noVNC 的 canvas */
   #vnc-fs-tap { position: absolute; inset: 0; z-index: 40; touch-action: none; }
   #vnc-fs-tap.hide { display: none; }

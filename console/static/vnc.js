@@ -62,7 +62,8 @@ const DEFAULTS = { quality: 6, padH: 195, hints: true, scrollDir: 1, scrollSpeed
                    fsTouch: true,     // 全屏直接触控交互模式(默认开: 进全屏即可直接点击/拖拽/缩放)
                    fsTouchVer: 0,
                    cursorSize: 2,     // 客户端光标大小: 0迷你/1小/2中/3大/4超大
-                   drawCursor: true,  // 是否在画面上绘制客户端鼠标光标(默认开)
+                   drawCursor: true,  // 是否在画面上绘制客户端鼠标光标(未检测到外接键鼠时默认开)
+                   drawCursorManual: false, // 用户是否手动切换过「绘制鼠标」
                    smartKb: true };   // 点同一位置二次轻点自动唤出/收回软键盘(默认开)
 const S = Object.assign({}, DEFAULTS,
   JSON.parse(localStorage.getItem('meow_vnc') || '{}'));
@@ -1442,7 +1443,11 @@ attachHardwareKeyboard({
     sendOrderedKeys(evs);
   },
   sendText: (text) => sendText(text),
-  onDetected: () => showPadToast('已自动识别外接/蓝牙键盘，可直接输入'),
+  onDetected: () => {
+    extKbSeen = true;
+    const autoHid = syncAutoDrawCursor();
+    showPadToast(autoHid ? '已自动识别外接/蓝牙键盘，已默认关闭绘制鼠标' : '已自动识别外接/蓝牙键盘，可直接输入');
+  },
 });
 
 // 快捷键条显示/隐藏
@@ -1792,6 +1797,11 @@ function virtClamp() {
 
 function placeCursor() {
   if (!virt.ok) return;
+  if (S.drawCursor === false) {
+    if (padCursor.style.display !== 'none') padCursor.style.display = 'none';
+    if (streamCursor && streamCursor.style.display !== 'none') streamCursor.style.display = 'none';
+    return;
+  }
   const r = canvasRect();
   if (!r) return;
   let cx = Math.min(r.right, Math.max(r.left, virt.x));
@@ -1808,13 +1818,8 @@ function placeCursor() {
     virt.nx = (cx - r.left) / r.width;
     virt.ny = (cy - r.top) / r.height;
   }
-  padCursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
   const draw = S.drawCursor !== false;
-  if (!draw) {
-    if (padCursor.style.display !== 'none') padCursor.style.display = 'none';
-    if (streamCursor && streamCursor.style.display !== 'none') streamCursor.style.display = 'none';
-    return;
-  }
+  padCursor.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
   if (!streamCursor) return;
   if (streamMode) {
     applyCursorSize();          // 画面矩形变了(缩放/旋转)就按新比例重算大小
@@ -2562,8 +2567,23 @@ if ($('vnc-engine')) {
     connect();
   });
 }
+const finePtrMq = typeof window.matchMedia === 'function' ? window.matchMedia('(any-pointer: fine)') : null;
+let extMouseSeen = false;
+let extKbSeen = false;
+function hasExternalInputDevice() {
+  return !!(finePtrMq && finePtrMq.matches) || extMouseSeen || extKbSeen;
+}
+function syncAutoDrawCursor() {
+  if (S.drawCursorManual) return false;
+  const wantDraw = !hasExternalInputDevice();
+  const changed = S.drawCursor !== wantDraw;
+  S.drawCursor = wantDraw;
+  applyDrawCursor();
+  return changed && !wantDraw;
+}
 function applyDrawCursor() {
   const draw = S.drawCursor !== false;
+  document.body.classList.toggle('no-client-cursor', !draw);
   document.querySelectorAll('#set-draw-cursor button').forEach((b) => {
     b.classList.toggle('on', (b.dataset.dc === '1') === draw);
   });
@@ -2581,10 +2601,28 @@ function applyDrawCursor() {
 document.querySelectorAll('#set-draw-cursor button').forEach((b) => {
   b.addEventListener('click', () => {
     S.drawCursor = b.dataset.dc === '1';
+    S.drawCursorManual = true;
     saveS();
     applyDrawCursor();
   });
 });
+if (finePtrMq) {
+  const onFinePtrChange = () => {
+    if (!finePtrMq.matches) extMouseSeen = false;
+    syncAutoDrawCursor();
+  };
+  if (typeof finePtrMq.addEventListener === 'function') finePtrMq.addEventListener('change', onFinePtrChange);
+  else if (typeof finePtrMq.addListener === 'function') finePtrMq.addListener(onFinePtrChange);
+}
+{
+  const onExtMouse = (e) => {
+    if (extMouseSeen || e.pointerType !== 'mouse') return;
+    extMouseSeen = true;
+    syncAutoDrawCursor();
+  };
+  document.addEventListener('pointerdown', onExtMouse, { capture: true, passive: true });
+  document.addEventListener('pointermove', onExtMouse, { capture: true, passive: true });
+}
 document.querySelectorAll('#set-cursor-size button').forEach((b) => {
   b.addEventListener('click', () => {
     S.cursorSize = Number(b.dataset.cs) | 0;
@@ -2593,7 +2631,8 @@ document.querySelectorAll('#set-cursor-size button').forEach((b) => {
   });
 });
 applyCursorSize();
-applyDrawCursor();
+if (!S.drawCursorManual) syncAutoDrawCursor();
+else applyDrawCursor();
 
 document.querySelectorAll('#set-stream-preset button').forEach((b) => {
   b.addEventListener('click', () => {
@@ -3573,11 +3612,8 @@ function fsRipple(x, y, isRight) {
 }
 let mouseBottomLatch = false;
 function fsClientToRemote(clientX, clientY, allowClamp = false, withDockLatch = false) {
-  // getBoundingClientRect() 已自动包含全屏缩放/平移 transform, 换算结果在任意缩放下都 0 像素误差
-  const r = streamMode && streamCli ? streamCli.getMediaRect() : (() => {
-    const c = canvasEl();
-    return c ? c.getBoundingClientRect() : null;
-  })();
+  // canvasRect() 内部已含 400ms 缓存并在缩放/平移/旋转/resize 时自动失效, 避免 120Hz+ 鼠标移动反复触发布局查询
+  const r = canvasRect();
   if (!r || !r.width || !r.height) return null;
   // 底边 Dock 吸附(滞回): 蓝牙鼠标滑到画面底边 6px 内(含滑出到底部黑边),
   // 锁死 fy=1.0(远端屏幕最底像素行)以稳定触发 Ubuntu Dock 驻留弹出, 退回 18px 解锁。

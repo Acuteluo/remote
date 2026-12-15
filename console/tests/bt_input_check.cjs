@@ -92,6 +92,9 @@ const path = require('path');
   assert(vncSrc.includes('function sendOrderedKeys('), 'missing ordered key queue');
   assert(vncSrc.includes('clearActiveMods'), 'missing modifier cleanup on blur');
   assert(vncSrc.includes('drawCursor: true'), 'missing drawCursor default setting');
+  assert(vncSrc.includes('drawCursorManual: false'), 'missing drawCursorManual default setting');
+  assert(vncSrc.includes('syncAutoDrawCursor'), 'missing syncAutoDrawCursor auto detection');
+  assert(vncSrc.includes('(any-pointer: fine)'), 'missing any-pointer fine media query');
   assert(vncSrc.includes('applyDrawCursor'), 'missing applyDrawCursor handler');
   assert(vncSrc.includes('dispatchShortcutKey('), 'missing kb keydown shortcut forwarding');
   assert(vncSrc.includes('bindMouseSurface($(\'screen\'), false)'), 'missing normal screen mouse binding');
@@ -100,6 +103,7 @@ const path = require('path');
 
   const vncHtml = fs.readFileSync(path.resolve(__dirname, '../templates/vnc.html'), 'utf8');
   assert(vncHtml.includes('id="set-draw-cursor"'), 'missing draw cursor toggle in vnc.html');
+  assert(vncHtml.includes('body.no-client-cursor #screen canvas'), 'missing VNC fallback cursor visibility rule');
 
   console.log('PASS bt_input_check: Bluetooth shortcuts, iPad Option+key, kbPinned, and mouse Dock latch');
 })().catch((e) => {

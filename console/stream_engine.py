@@ -843,13 +843,15 @@ def ws_stream_bridge(ws, ffmpeg_bin, x_env_fn, screen_size_fn, audit_fn=None,
                 fps = int(state.get("fps") or 60)
             interval = 1.0 / (120.0 if fps > 60 else 60.0)
             p = injector.pointer()
-            if p and p != last:            # 指针没动就不发: 静止时 0 条/秒
-                last = p
-                try:
-                    ws.send_text(json.dumps({"t": "ptr", "s": int(time.time() * 1000),
-                                             "x": round(p[0], 4), "y": round(p[1], 4)}))
-                except OSError:
-                    return
+            if p:
+                qp = (round(p[0], 4), round(p[1], 4))
+                if qp != last:              # 指针没动(或变化小于发送精度)就不发: 静止时 0 条/秒
+                    last = qp
+                    try:
+                        ws.send_text(json.dumps({"t": "ptr", "s": int(time.time() * 1000),
+                                                 "x": qp[0], "y": qp[1]}))
+                    except OSError:
+                        return
             nxt += interval
             delay = nxt - time.monotonic()
             if delay > 0:
