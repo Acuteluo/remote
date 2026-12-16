@@ -3686,7 +3686,6 @@ if ($('vnc-fs-dock')) {
     clearTimeout(dockBtnTimer);
     if (!hiding) {
       dockPeeking = true;
-      lastVirtInputAt = Date.now();
       dockBtn.classList.add('on');
       dockPeekTimer = setTimeout(() => { dockPeeking = false; }, durSec * 1000 + 200);
       dockBtnTimer = setTimeout(() => { dockBtn.classList.remove('on'); }, durSec * 1000);
@@ -3926,6 +3925,7 @@ if ($('vnc-fs-tap')) {
       if (typeof dockPeeking !== 'undefined' && dockPeeking) {
         dockPeeking = false;
         clearTimeout(dockPeekTimer);
+        lastVirtInputAt = 0;
       }
       clearFsLong();
       if (e.touches.length === 1) {
@@ -3951,13 +3951,6 @@ if ($('vnc-fs-tap')) {
           wasKbOpen: typeof kbOpen !== 'undefined' ? kbOpen : false,
         };
         fsSendMove(pt);
-        if (typeof virt !== 'undefined' && typeof placeCursor === 'function') {
-          virt.ok = true;
-          virt.x = t.clientX;
-          virt.y = t.clientY;
-          lastVirtInputAt = now;
-          placeCursor();
-        }
         fsTouchSt.longTimer = setTimeout(() => {
           if (!fsTouchSt || fsTouchSt.mode !== 'one' || fsTouchSt.dragging) return;
           fsTouchSt.rightFired = true;
@@ -4029,11 +4022,7 @@ if ($('vnc-fs-tap')) {
         fsTouchSt.x = t.clientX; fsTouchSt.y = t.clientY;
         const dist = Math.hypot(t.clientX - fsTouchSt.x0, t.clientY - fsTouchSt.y0);
         if (!fsTouchSt.dragging && !fsTouchSt.rightFired && dist >= 10) {
-          if (typeof dockPeeking !== 'undefined' && dockPeeking) {
-        dockPeeking = false;
-        clearTimeout(dockPeekTimer);
-      }
-      clearFsLong();
+          clearFsLong();
           fsTouchSt.dragging = true;
           if (fsTouchSt.pt) fsSendButton(BTN_LEFT, true, fsTouchSt.pt);
         }
@@ -4112,10 +4101,6 @@ if ($('vnc-fs-tap')) {
 
   tapEl.addEventListener('touchend', (e) => {
     if (S.fsTouch && fsOn() && fsTouchSt) {
-      if (typeof dockPeeking !== 'undefined' && dockPeeking) {
-        dockPeeking = false;
-        clearTimeout(dockPeekTimer);
-      }
       clearFsLong();
       if (e.touches.length === 0) {
         fsFlushMove();
