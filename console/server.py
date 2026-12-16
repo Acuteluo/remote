@@ -275,7 +275,7 @@ VIDEO_FFMPEG = _pick_video_ffmpeg(FFMPEG)
 
 
 # ---- 边缘助弹 ----
-from xinput import _xin_submit as _xin_submit, _type_raw as _type_raw, _type_mode as _type_mode, _focus_key as _focus_key, _set_clip_persistent as _set_clip_persistent, _paste_persistent as _paste_persistent, _combo_raw as _combo_raw, _paste_raw as _paste_raw, _resolve_mode as _resolve_mode, _paste_combo as _paste_combo, edge_nudge as edge_nudge  # noqa: E402  (拆分自本文件, 见 xinput.py)
+from xinput import _xin_submit as _xin_submit, _type_raw as _type_raw, _type_mode as _type_mode, _focus_key as _focus_key, _set_clip_persistent as _set_clip_persistent, _paste_persistent as _paste_persistent, _combo_raw as _combo_raw, _paste_raw as _paste_raw, _resolve_mode as _resolve_mode, _paste_combo as _paste_combo, edge_nudge as edge_nudge, dock_peek as dock_peek  # noqa: E402  (拆分自本文件, 见 xinput.py)
 
 
 
@@ -2416,6 +2416,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if data.get("showDelay") is not None and st.get("show_delay") is not None:
                 ok = ok and abs(st["show_delay"] - float(data["showDelay"])) < 0.011
             self._json({"ok": ok, "state": st})
+        elif path == "/api/dock/peek":
+            edge = data.get("edge")
+            if edge is not None and edge not in ("top", "bottom", "left", "right"):
+                self._json({"ok": False, "err": "参数错误"})
+                return
+            action = data.get("action") or "peek"
+            if action not in ("peek", "hide"):
+                self._json({"ok": False, "err": "参数错误"})
+                return
+            try:
+                dur = float(data["duration"]) if data.get("duration") is not None else None
+            except (TypeError, ValueError):
+                dur = None
+            ok, msg = dock_peek(duration=dur, edge=edge, action=action)
+            self._json({"ok": ok, "msg": msg})
         elif path == "/api/edge":
             edge = data.get("edge")
             if edge not in ("top", "bottom", "left", "right"):

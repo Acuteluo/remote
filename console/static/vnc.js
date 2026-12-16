@@ -25,7 +25,7 @@ import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
 import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=14';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=4';
-import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=2';
+import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=4';
 
 const $ = (id) => document.getElementById(id);
 const statusEl = $('vnc-status');
@@ -458,6 +458,13 @@ function connectStream() {
       if (streamCli !== cli) return;
       remoteTextCursor = !!isText;
       streamCursor?.classList.toggle('text', remoteTextCursor);
+      if (!remoteTextCursor && pendingKbCloseTimer) {
+        cancelPendingKbClose();
+        if (kbOpen && !kbPinned && S.smartKb !== false) {
+          setKb(false);
+          smartKb.reset();
+        }
+      }
     },
     onPointer(fx, fy) {
       if (streamCli !== cli) return;
@@ -1366,11 +1373,25 @@ function noFocusSteal() {
 // 点按钮那一刻 activeElement 已经被浏览器挪走了, 靠它判断必然"关不掉"。
 let kbOpen = false;
 let kbPinned = false; // 用户主动点「键盘」按钮开启时锁定: 点画面/用蓝牙鼠标点输入框绝不自动关掉
+let vvKbShown = false; // 观测到系统软键盘真实顶起了 visualViewport
 function syncKbBtn() {
   $('vnc-kbbtn').classList.toggle('on', kbOpen);
   if ($('vnc-fs-kb')) $('vnc-fs-kb').classList.toggle('on', kbOpen);
 }
+function focusKbNow() {
+  if (fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 2500);
+  // 部分移动端浏览器用系统"收起键盘"按钮关闭面板时不会触发 textarea blur,
+  // 此时 activeElement 仍是 #vnc-kb, 直接 focus() 不会重新弹出面板, 必须先 blur 再 focus。
+  // 若 vvKbShown=true(软键盘确实还在屏幕上)则不 blur, 避免闪烁或打断输入。
+  if (document.activeElement === kb && !vvKbShown && !composing) {
+    kb.blur();
+  }
+  if (document.activeElement !== kb) {
+    try { kb.focus({ preventScroll: true }); } catch (err) { kb.focus(); }
+  }
+}
 function setKb(open, pinned = false) {
+  if (!open) cancelPendingKbClose();
   kbOpen = open;
   kbPinned = open ? !!pinned : false;
   // iPadOS Safari 在原生全屏下聚焦 #vnc-kb 会触发系统退出原生全屏;
@@ -1386,6 +1407,34 @@ function setKb(open, pinned = false) {
 $('vnc-kbbtn').addEventListener('click', () => setKb(!kbOpen, !kbOpen));
 // 按钮会阻止自然失焦，因此触控板、滚轮和画面操作要显式收起软键盘。
 const smartKb = createSmartKeyboardToggle();
+let pendingKbCloseTimer = 0;
+function cancelPendingKbClose() {
+  if (pendingKbCloseTimer) {
+    clearTimeout(pendingKbCloseTimer);
+    pendingKbCloseTimer = 0;
+  }
+}
+function handleSmartKbTap(x, y, wasKbOpen) {
+  cancelPendingKbClose();
+  const act = smartKb.onTap(x, y, Date.now(), wasKbOpen, remoteTextCursor);
+  if (act === 'open') {
+    setKb(true, false);
+  } else if (act === 'close') {
+    setKb(false);
+  } else if (act === 'keep') {
+    if (!kbOpen) setKb(true, false);
+    else focusKbNow();
+    if (streamMode) {
+      pendingKbCloseTimer = setTimeout(() => {
+        pendingKbCloseTimer = 0;
+        if (kbOpen && !kbPinned && S.smartKb !== false && !remoteTextCursor) {
+          setKb(false);
+          smartKb.reset();
+        }
+      }, 450);
+    }
+  }
+}
 function dismissKbForInteraction(e) {
   if (!kbOpen) return;
   const target = e.target;
@@ -1416,6 +1465,7 @@ kb.addEventListener('blur', () => {
   }
   kbOpen = false;
   kbPinned = false;
+  vvKbShown = false;
   syncKbBtn();
   clearMods();
   // 输入法组合中途失焦 => 不会再收到 compositionend, 必须在这里收尾。
@@ -1772,17 +1822,14 @@ function syncVirtFromEvent(e) {
     if (d < 12 && dt < 450) {
       if (kbPinned) {
         // 用户手动点了「键盘」锁定模式: 点画面切换远端输入框时不自动关键盘
-        if (document.activeElement !== kb) {
-          try { kb.focus({ preventScroll: true }); } catch (err) { kb.focus(); }
-        }
+        focusKbNow();
       } else if (S.smartKb !== false) {
-        const act = smartKb.onTap(e.clientX, e.clientY, Date.now(), wasKb, remoteTextCursor);
-        if (act === 'open') setKb(true, false);
-        else if (act === 'close') setKb(false);
+        handleSmartKbTap(e.clientX, e.clientY, wasKb);
       } else if (wasKb) {
         setKb(false);
       }
     } else {
+      cancelPendingKbClose();
       smartKb.reset();
     }
   }, { passive: true });
@@ -1808,7 +1855,7 @@ function placeCursor() {
   let cy = Math.min(r.bottom, Math.max(r.top, virt.y));
   // 极速流: 只要不是正在操作, 就用服务端采样的**真实**指针位置(60Hz, 高刷档 120Hz) ——
   // 电脑上另有鼠标/输入映射有偏差时, 这里会自己纠回来。
-  const useRemote = streamMode && remotePtr && Date.now() - lastVirtInputAt >= 400;
+  const useRemote = !dockPeeking && streamMode && remotePtr && Date.now() - lastVirtInputAt >= 400;
   if (useRemote && r.width && r.height) {
     cx = r.left + remotePtr.x * r.width;
     cy = r.top + remotePtr.y * r.height;
@@ -1909,9 +1956,32 @@ window.addEventListener('orientationchange', () => {
 if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(scheduleScreenFit).observe($('screen-wrap'));
 }
+let vvMaxH = window.visualViewport
+  ? Math.max(window.visualViewport.height, window.innerHeight || 0)
+  : 0;
 if (window.visualViewport) {
-  window.visualViewport.addEventListener('resize', scheduleScreenFit);
+  window.visualViewport.addEventListener('resize', () => {
+    const h = window.visualViewport.height;
+    if (!kbOpen) {
+      vvKbShown = false;
+      vvMaxH = Math.max(h, window.innerHeight || 0);
+    } else {
+      const refH = Math.max(vvMaxH, window.innerHeight || 0);
+      if (refH - h >= 100) {
+        vvKbShown = true;
+      } else if (vvKbShown && refH - h <= 50) {
+        vvKbShown = false;
+        if (!kbPinned) {
+          setKb(false);
+          smartKb.reset();
+        }
+      }
+      if (h > vvMaxH) vvMaxH = h;
+    }
+    scheduleScreenFit();
+  });
   window.visualViewport.addEventListener('scroll', scheduleScreenFit);
+  window.addEventListener('orientationchange', () => { vvMaxH = 0; vvKbShown = false; });
 }
 
 $('vnc-padbtn').addEventListener('click', () => {
@@ -2842,7 +2912,7 @@ if (elBri) {
 }
 $('set-hints').addEventListener('change', (e) => { S.hints = e.target.checked; applyHints(); saveS(); });
 $('set-smartkb').addEventListener('change', (e) => {
-  S.smartKb = e.target.checked; saveS(); smartKb.reset();
+  S.smartKb = e.target.checked; saveS(); cancelPendingKbClose(); smartKb.reset();
 });
 
 // ---------------- 输入方式 / 输入响应 ----------------
@@ -2959,10 +3029,16 @@ $('set-bgkeep').addEventListener('change', (e) => { S.bgKeep = e.target.checked;
 //   =false -> 驻留(dwelling): 指针停在最后一行像素上并保持一小会儿就弹出。
 //     合成指针可以正常触发, 这是远程桌面下唯一可行的路径。
 // 所以这里把它关掉, 再配合 toFb() 的贴边锁(保证落在最后一行且不被手指抖动打断)。
+let dockEdge = 'bottom';
+let dockPeeking = false;
+let dockPeekTimer = 0;
+
 async function refreshDockState() {
   const el = $('dock-state');
   try {
     const j = await (await fetch('/api/dock')).json();
+    document.body.classList.toggle('has-dock', !!j.ok);
+    if (j.ok && j.position) dockEdge = j.position;
     $('set-dock').disabled = false;
     $('set-dock').checked = !j.pressure;
     // 标出当前延迟档位(系统里可能是别的值, 那就都不高亮, 不撒谎)
@@ -3018,7 +3094,10 @@ document.querySelectorAll('#set-dockdelay button').forEach((b) => {
 // 开着它 = 走压力屏障, 而远程注入的指针永远触发不了(dock_ab2.py 实测), 等于把
 // Dock 彻底关死。只在没校正过时执行一次, 之后完全听用户/系统的。
 (async function fixDockSetting() {
-  if ((S.dockFixVer || 0) >= 3) return;
+  if ((S.dockFixVer || 0) >= 3) {
+    refreshDockState();
+    return;
+  }
   try {
     const j = await (await fetch('/api/dock')).json();
     if (j.ok && j.pressure) {
@@ -3588,6 +3667,50 @@ if ($('vnc-fs-menu')) {
     }
   });
 }
+if ($('vnc-fs-dock')) {
+  const dockBtn = $('vnc-fs-dock');
+  let dockBtnTimer = 0;
+  const clearDockUi = () => {
+    clearTimeout(dockPeekTimer);
+    clearTimeout(dockBtnTimer);
+    dockPeeking = false;
+    dockBtn.classList.remove('on');
+  };
+  dockBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
+  dockBtn.addEventListener('touchstart', (e) => { e.stopPropagation(); }, { passive: true });
+  dockBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const hiding = dockBtn.classList.contains('on');
+    clearTimeout(dockPeekTimer);
+    clearTimeout(dockBtnTimer);
+    if (!hiding) {
+      dockPeeking = true;
+      lastVirtInputAt = Date.now();
+      dockBtn.classList.add('on');
+      dockPeekTimer = setTimeout(() => { dockPeeking = false; }, 750);
+      dockBtnTimer = setTimeout(() => { dockBtn.classList.remove('on'); }, 1800);
+    } else {
+      dockPeeking = false;
+      dockBtn.classList.remove('on');
+    }
+    try {
+      const res = await fetch('/api/dock/peek', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(hiding
+          ? { action: 'hide', edge: dockEdge }
+          : { action: 'peek', edge: dockEdge }),
+      });
+      const j = await res.json();
+      if (!j.ok) {
+        clearDockUi();
+        if (typeof showPadToast === 'function') showPadToast(j.msg || '边栏呼出失败');
+      }
+    } catch (err) {
+      clearDockUi();
+    }
+  });
+}
 if ($('vnc-fs-kb')) {
   $('vnc-fs-kb').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -3799,6 +3922,10 @@ if ($('vnc-fs-tap')) {
     if (S.fsTouch && fsOn()) {
       if (typeof fsHideUi === 'function') fsHideUi();
       e.preventDefault();
+      if (typeof dockPeeking !== 'undefined' && dockPeeking) {
+        dockPeeking = false;
+        clearTimeout(dockPeekTimer);
+      }
       clearFsLong();
       if (e.touches.length === 1) {
         const t = e.touches[0];
@@ -3823,6 +3950,13 @@ if ($('vnc-fs-tap')) {
           wasKbOpen: typeof kbOpen !== 'undefined' ? kbOpen : false,
         };
         fsSendMove(pt);
+        if (typeof virt !== 'undefined' && typeof placeCursor === 'function') {
+          virt.ok = true;
+          virt.x = t.clientX;
+          virt.y = t.clientY;
+          lastVirtInputAt = now;
+          placeCursor();
+        }
         fsTouchSt.longTimer = setTimeout(() => {
           if (!fsTouchSt || fsTouchSt.mode !== 'one' || fsTouchSt.dragging) return;
           fsTouchSt.rightFired = true;
@@ -3894,7 +4028,11 @@ if ($('vnc-fs-tap')) {
         fsTouchSt.x = t.clientX; fsTouchSt.y = t.clientY;
         const dist = Math.hypot(t.clientX - fsTouchSt.x0, t.clientY - fsTouchSt.y0);
         if (!fsTouchSt.dragging && !fsTouchSt.rightFired && dist >= 10) {
-          clearFsLong();
+          if (typeof dockPeeking !== 'undefined' && dockPeeking) {
+        dockPeeking = false;
+        clearTimeout(dockPeekTimer);
+      }
+      clearFsLong();
           fsTouchSt.dragging = true;
           if (fsTouchSt.pt) fsSendButton(BTN_LEFT, true, fsTouchSt.pt);
         }
@@ -3973,6 +4111,10 @@ if ($('vnc-fs-tap')) {
 
   tapEl.addEventListener('touchend', (e) => {
     if (S.fsTouch && fsOn() && fsTouchSt) {
+      if (typeof dockPeeking !== 'undefined' && dockPeeking) {
+        dockPeeking = false;
+        clearTimeout(dockPeekTimer);
+      }
       clearFsLong();
       if (e.touches.length === 0) {
         fsFlushMove();
@@ -3990,14 +4132,9 @@ if ($('vnc-fs-tap')) {
             fsRipple(fsTouchSt.x, fsTouchSt.y, false);
             if (typeof smartKb !== 'undefined' && typeof setKb === 'function') {
               if (kbPinned) {
-                if (document.activeElement !== kb) {
-                  try { kb.focus({ preventScroll: true }); } catch (err) { kb.focus(); }
-                }
+                focusKbNow();
               } else if (S.smartKb !== false) {
-                const isTxt = typeof remoteTextCursor !== 'undefined' ? remoteTextCursor : false;
-                const act = smartKb.onTap(fsTouchSt.x, fsTouchSt.y, Date.now(), !!fsTouchSt.wasKbOpen, isTxt);
-                if (act === 'open') setKb(true, false);
-                else if (act === 'close') setKb(false);
+                handleSmartKbTap(fsTouchSt.x, fsTouchSt.y, !!fsTouchSt.wasKbOpen);
               } else if (fsTouchSt.wasKbOpen) {
                 setKb(false);
               }
@@ -4108,6 +4245,10 @@ if ($('vnc-fs-tap')) {
       const pt = fsClientToRemote(e.clientX, e.clientY, activeBtn !== 0, true);
       if (!pt) return;
       if (streamMode || isFsLayer) {
+        if (dockPeeking) {
+          dockPeeking = false;
+          clearTimeout(dockPeekTimer);
+        }
         fsQueueMove(pt);
         // 全屏和非全屏下移动外接/蓝牙鼠标都即时同步本地光标位置, 避免全屏下光标滞后
         virt.ok = true; virt.x = e.clientX; virt.y = e.clientY;
@@ -4128,6 +4269,10 @@ if ($('vnc-fs-tap')) {
       if (e.button === 3 || e.button === 4) { e.preventDefault(); return; }
       if (isFsLayer && typeof fsHideUi === 'function') fsHideUi();
       if (!streamMode && !isFsLayer) return; // 非全屏 VNC 由 noVNC 自身处理点击
+      if (dockPeeking) {
+        dockPeeking = false;
+        clearTimeout(dockPeekTimer);
+      }
       const pt = fsClientToRemote(e.clientX, e.clientY, false, true);
       if (!pt) return;
       e.preventDefault();

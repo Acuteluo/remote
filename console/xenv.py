@@ -192,6 +192,12 @@ def dock_state():
                 out[outk] = float(_gs_get(key))
             except (OSError, subprocess.SubprocessError, ValueError):
                 pass
+        try:
+            pos = _gs_get("dock-position").strip("'\"").lower()
+            if pos in ("bottom", "left", "right", "top"):
+                out["position"] = pos
+        except (OSError, subprocess.SubprocessError):
+            pass
         return out
     except (OSError, subprocess.SubprocessError) as e:
         return {"ok": False, "err": str(e)}

@@ -10,6 +10,7 @@ import threading
 import time
 from xenv import screen_size
 from xenv import x_env
+from xenv import dock_state
 from conf import load_config
 from conf import audit
 from clip import clip_set
@@ -58,6 +59,129 @@ def edge_nudge(edge, fx, fy, fbw, fbh):
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)
     return True, f"{x},{y}"
+
+
+_dock_peek_lock = threading.Lock()
+_dock_peek_state = {"gen": 0, "timer": None, "orig": None, "edge_pt": None}
+
+
+def _query_mouse_xy():
+    out = subprocess.run(
+        ["xdotool", "getmouselocation", "--shell"],
+        env=x_env(), capture_output=True, text=True, timeout=3,
+    )
+    if out.returncode != 0:
+        return None
+    vals = {}
+    for line in out.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
+    try:
+        return int(vals["X"]), int(vals["Y"])
+    except (KeyError, ValueError):
+        return None
+
+
+def _move_mouse_xy(x, y):
+    subprocess.run(
+        ["xdotool", "mousemove", str(int(x)), str(int(y))],
+        env=x_env(), capture_output=True, timeout=3,
+    )
+
+
+def dock_peek(duration=None, edge=None, action="peek"):
+    """短暂把指针移到系统 Dock 边缘触发弹出，随后立即放回原位，由系统自身维持并在之后自然收回。"""
+    if not shutil.which("xdotool"):
+        return False, "xdotool 未安装"
+    w, h = screen_size()
+    if not w or not h:
+        return False, "无法获取屏幕尺寸"
+
+    with _dock_peek_lock:
+        _dock_peek_state["gen"] += 1
+        gen = _dock_peek_state["gen"]
+        old_timer = _dock_peek_state["timer"]
+        if old_timer:
+            old_timer.cancel()
+            _dock_peek_state["timer"] = None
+
+        if action == "hide":
+            orig = _dock_peek_state["orig"]
+            edge_pt = _dock_peek_state["edge_pt"]
+            _dock_peek_state["orig"] = None
+            _dock_peek_state["edge_pt"] = None
+            if orig:
+                try:
+                    cur = _query_mouse_xy()
+                    if not edge_pt or not cur or (
+                        abs(cur[0] - edge_pt[0]) <= 4 and abs(cur[1] - edge_pt[1]) <= 4
+                    ):
+                        _move_mouse_xy(orig[0], orig[1])
+                except (OSError, subprocess.SubprocessError) as e:
+                    return False, str(e)
+            return True, "hidden"
+
+        st = dock_state()
+        if edge not in ("bottom", "left", "right", "top"):
+            edge = st.get("position") if st.get("ok") else None
+            if edge not in ("bottom", "left", "right", "top"):
+                edge = "bottom"
+
+        if _dock_peek_state["orig"] is None:
+            try:
+                _dock_peek_state["orig"] = _query_mouse_xy()
+            except (OSError, subprocess.SubprocessError):
+                _dock_peek_state["orig"] = None
+
+        if edge == "bottom":
+            ex, ey = max(1, min(w - 2, w // 2)), h - 1
+        elif edge == "top":
+            ex, ey = max(1, min(w - 2, w // 2)), 0
+        elif edge == "left":
+            ex, ey = 0, max(1, min(h - 2, h // 2))
+        else:
+            ex, ey = w - 1, max(1, min(h - 2, h // 2))
+
+        _dock_peek_state["edge_pt"] = (ex, ey)
+        try:
+            _move_mouse_xy(ex, ey)
+        except (OSError, subprocess.SubprocessError) as e:
+            _dock_peek_state["orig"] = None
+            _dock_peek_state["edge_pt"] = None
+            return False, str(e)
+
+        if duration is None:
+            show_delay = float(st.get("show_delay") or 0.25) if st.get("ok") else 0.25
+            dur = min(1.0, max(0.32, show_delay + 0.12))
+        else:
+            dur = max(0.2, min(5.0, float(duration)))
+
+        def _restore():
+            with _dock_peek_lock:
+                if _dock_peek_state["gen"] != gen:
+                    return
+                orig = _dock_peek_state["orig"]
+                ept = _dock_peek_state["edge_pt"]
+                _dock_peek_state["orig"] = None
+                _dock_peek_state["edge_pt"] = None
+                _dock_peek_state["timer"] = None
+            if not orig:
+                return
+            try:
+                cur = _query_mouse_xy()
+                if not ept or not cur or (
+                    abs(cur[0] - ept[0]) <= 4 and abs(cur[1] - ept[1]) <= 4
+                ):
+                    _move_mouse_xy(orig[0], orig[1])
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        t = threading.Timer(dur, _restore)
+        t.daemon = True
+        t.start()
+        _dock_peek_state["timer"] = t
+        return True, f"{edge}:{ex},{ey}"
 
 _XIN_MAX_DEPTH = 20
 
