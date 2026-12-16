@@ -1137,28 +1137,58 @@ function sendText(s) {
 let composing = false;
 let kbLast = '';                       // 上次同步时输入框的内容
 let compGuardTimer = 0;
+let emptyResetTimer = 0;
 
-function kbSync() {
+const DELETE_INPUT_TYPES = new Set([
+  'deleteContentBackward',
+  'deleteWordBackward',
+  'deleteSoftLineBackward',
+  'deleteByCut',
+]);
+
+function kbSync(opts) {
+  opts = opts || {};
   const cur = cleanText(kb.value);
+  if (cur && typeof emptyResetTimer !== 'undefined' && emptyResetTimer) {
+    clearTimeout(emptyResetTimer);
+    emptyResetTimer = 0;
+  }
   if (cur === kbLast) return;          // 幂等: 内容没变就什么都不做
   const prev = Array.from(kbLast);
+  if (!cur) {
+    if (opts.allowDeleteEmpty && prev.length > 0) {
+      kbLast = '';
+      queueReplace(prev.length, '');
+      return;
+    }
+    // 手机输入法在替换词/纠错前常先发一次清空再写入新词。
+    // 若立刻把 kbLast 归零会丢掉退格, 导致新词直接拼在旧词后面(如 tailscscale)。
+    // 延迟一个极短窗口再重置: 若下一拍立刻写入新词, 仍可基于旧 kbLast 做原子替换。
+    clearTimeout(emptyResetTimer);
+    emptyResetTimer = setTimeout(() => {
+      emptyResetTimer = 0;
+      if (!cleanText(kb.value) && !composing) kbLast = '';
+    }, 24);
+    return;
+  }
   kbLast = cur;
-  // 有些输入法提交完会把输入框清空。那不是"用户删光了"(真删除走 keydown 的
-  // Backspace), 照差分算会补发一大串退格, 把刚上屏的字删掉 —— 直接当重置处理。
-  if (!cur) { kbLast = ''; return; }
   let i = 0;
   const chars = Array.from(cur);
   const n = Math.min(prev.length, chars.length);
   while (i < n && prev[i] === chars[i]) i++;
   const removed = prev.length - i;
   const added = chars.slice(i).join('');
-  if (!removed && !added) return;
-  // 若有删字(常见于输入法自动配对 “” 把光标挪进中间后继续打字, 或英文自动纠错):
-  // 退格和新增文本走同一次原子 /api/type, 彻底避免 WS 退格与 HTTP 粘贴乱序导致的引号错位/丢字。
   if (removed > 0) {
     queueReplace(removed, added);
   } else if (added) {
     sendText(added);
+  }
+  // 词尾空白处安全归零: 避免整段历史文本长期留在 textarea 里污染输入法后续预测与差分
+  const hasPos = typeof kb.selectionStart === 'number';
+  const atEnd = !hasPos || (kb.selectionStart === kb.value.length && kb.selectionEnd === kb.value.length);
+  if ((typeof composing === 'undefined' || !composing) && atEnd && /\s$/.test(cur)) {
+    kb.value = '';
+    kbLast = '';
   }
 }
 
@@ -1167,6 +1197,8 @@ kb.addEventListener('compositionstart', () => {
   // 兜底: 浏览器/输入法没给 compositionend 时 composing 会永久卡在 true,
   // 之后所有按键都被当"组合中间态"丢掉 —— 表现就是键盘突然没反应。
   clearTimeout(compGuardTimer);
+  clearTimeout(emptyResetTimer);
+  emptyResetTimer = 0;
   compGuardTimer = setTimeout(() => {
     if (!composing) return;
     composing = false;
@@ -1176,14 +1208,16 @@ kb.addEventListener('compositionstart', () => {
 
 kb.addEventListener('compositionend', () => {
   clearTimeout(compGuardTimer);
+  clearTimeout(emptyResetTimer);
+  emptyResetTimer = 0;
   composing = false;
   // 不读 e.data: 它和输入框实际内容可能不一致(尤其自动更正时), 一律以 kb.value 为准
   kbSync();
 });
 
-kb.addEventListener('input', () => {
-  if (composing) return;               // 组合中的中间态(拼音等)不上屏
-  kbSync();                            // 回车交给 keydown 统一处理, 避免发两遍
+kb.addEventListener('input', (e) => {
+  if (composing || (e && (e.isComposing || e.inputType === 'insertCompositionText'))) return;
+  kbSync({ allowDeleteEmpty: !!(e && DELETE_INPUT_TYPES.has(e.inputType)) });
 });
 kb.addEventListener('keydown', (e) => {
   const hasMod = !!(e.ctrlKey || e.altKey || e.metaKey);
@@ -1206,9 +1240,16 @@ kb.addEventListener('keydown', (e) => {
     PrintScreen: 'prtsc' };
   const name = map[e.key];
   if (name) {
+    const hasPos = typeof kb.selectionStart === 'number';
+    const atEnd = !hasPos || (kb.selectionStart === kb.value.length && kb.selectionEnd === kb.value.length);
+    if (name === 'backspace' && kb.value && atEnd) {
+      return;
+    }
     e.preventDefault();                // 阻止软键盘再插入字符, 否则会发两遍
     // 这些功能键已由远端接管(光标移动/换行/删字), 但上面 preventDefault 导致本地隐藏输入框
     // 没跟着变 —— 立刻清零避免下次打字拿过期的 kbLast 做差分把符号删错。
+    clearTimeout(emptyResetTimer);
+    emptyResetTimer = 0;
     if (kb.value) { kb.value = ''; kbLast = ''; }
     sendSpecial(name);
   }
@@ -1472,6 +1513,8 @@ kb.addEventListener('blur', () => {
   // 之后把输入框清空, kbLast 也要跟着归零 —— 否则下次聚焦时差分会把整段旧内容
   // 当成"被删掉", 补发一大串退格。
   clearTimeout(compGuardTimer);
+  clearTimeout(emptyResetTimer);
+  emptyResetTimer = 0;
   if (composing) {
     composing = false;
     kbSync();
