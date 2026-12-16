@@ -90,8 +90,8 @@ def _move_mouse_xy(x, y):
     )
 
 
-def dock_peek(duration=None, edge=None, action="peek"):
-    """短暂把指针移到系统 Dock 边缘触发弹出，随后立即放回原位，由系统自身维持并在之后自然收回。"""
+def dock_peek(duration=2.5, edge=None, action="peek"):
+    """把指针移到系统 Dock 边缘触发弹出，默认停留 duration(2.5s)后自动放回原位。"""
     if not shutil.which("xdotool"):
         return False, "xdotool 未安装"
     w, h = screen_size()
@@ -151,11 +151,7 @@ def dock_peek(duration=None, edge=None, action="peek"):
             _dock_peek_state["edge_pt"] = None
             return False, str(e)
 
-        if duration is None:
-            show_delay = float(st.get("show_delay") or 0.25) if st.get("ok") else 0.25
-            dur = min(1.0, max(0.32, show_delay + 0.12))
-        else:
-            dur = max(0.2, min(5.0, float(duration)))
+        dur = max(0.2, min(10.0, float(2.5 if duration is None else duration)))
 
         def _restore():
             with _dock_peek_lock:

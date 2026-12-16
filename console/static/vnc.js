@@ -3681,14 +3681,15 @@ if ($('vnc-fs-dock')) {
   dockBtn.addEventListener('click', async (e) => {
     e.stopPropagation();
     const hiding = dockBtn.classList.contains('on');
+    const durSec = 2.5;
     clearTimeout(dockPeekTimer);
     clearTimeout(dockBtnTimer);
     if (!hiding) {
       dockPeeking = true;
       lastVirtInputAt = Date.now();
       dockBtn.classList.add('on');
-      dockPeekTimer = setTimeout(() => { dockPeeking = false; }, 750);
-      dockBtnTimer = setTimeout(() => { dockBtn.classList.remove('on'); }, 1800);
+      dockPeekTimer = setTimeout(() => { dockPeeking = false; }, durSec * 1000 + 200);
+      dockBtnTimer = setTimeout(() => { dockBtn.classList.remove('on'); }, durSec * 1000);
     } else {
       dockPeeking = false;
       dockBtn.classList.remove('on');
@@ -3699,7 +3700,7 @@ if ($('vnc-fs-dock')) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(hiding
           ? { action: 'hide', edge: dockEdge }
-          : { action: 'peek', edge: dockEdge }),
+          : { action: 'peek', edge: dockEdge, duration: durSec }),
       });
       const j = await res.json();
       if (!j.ok) {

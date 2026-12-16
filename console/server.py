@@ -2426,9 +2426,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"ok": False, "err": "参数错误"})
                 return
             try:
-                dur = float(data["duration"]) if data.get("duration") is not None else None
+                dur = float(data["duration"]) if data.get("duration") is not None else 2.5
             except (TypeError, ValueError):
-                dur = None
+                dur = 2.5
             ok, msg = dock_peek(duration=dur, edge=edge, action=action)
             self._json({"ok": ok, "msg": msg})
         elif path == "/api/edge":
