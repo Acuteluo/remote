@@ -51,8 +51,17 @@ OUT_W=$(( (SRC_W * 3 / 4) / 2 * 2 ))
 OUT_H=$(( (SRC_H * 3 / 4) / 2 * 2 ))
 
 # 探测默认扬声器回环源
-MONITOR_SRC="$(pactl info 2>/dev/null | awk -F': ' '/Default Sink/{print $2 ".monitor"}')"
-MONITOR_SRC="${MONITOR_SRC:-default}"
+# 用 get-default-sink 而不是解析 pactl info: 后者会按 locale 本地化("默认音频入口"),
+# 中文环境下匹配 "Default Sink" 会落空, 导致退回 default。
+MONITOR_SRC="$(pactl get-default-sink 2>/dev/null | head -n 1 || true)"
+if [ -z "$MONITOR_SRC" ]; then
+  MONITOR_SRC="$(LC_ALL=C pactl info 2>/dev/null | awk -F': ' '/Default Sink/{print $2; exit}' || true)"
+fi
+if [ -n "$MONITOR_SRC" ]; then
+  MONITOR_SRC="${MONITOR_SRC}.monitor"
+else
+  MONITOR_SRC="default"
+fi
 
 # 探测本机 Tailscale IPv4 与局域网 IPv4, 显式写入 ICE candidates(否则跨 4G/Tailscale 可能建连超时)
 CANDIDATES=""
