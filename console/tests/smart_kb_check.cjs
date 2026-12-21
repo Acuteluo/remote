@@ -67,6 +67,7 @@ function fnSrc(marker, fromIdx = 0) {
     S: { smartKb: true },
     streamMode: true,
     remoteTextCursor: false,
+    desktopIme: { detach() {} },
     kbOpen: false,
     kbPinned: false,
     vvKbShown: false,

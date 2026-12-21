@@ -51,6 +51,7 @@ function extractBlock(markerStart, markerEnd) {
 
   const ctx = {
     kb,
+    desktopIme: { enabled: false, active: false },
     composing: false,
     kbLast: '',
     compGuardTimer: 0,

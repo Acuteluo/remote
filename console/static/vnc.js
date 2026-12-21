@@ -25,6 +25,7 @@ import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
 import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=14';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=4';
+import { createDesktopIme } from '/static/desktop_ime.js?v=1';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=4';
 
 const $ = (id) => document.getElementById(id);
@@ -32,6 +33,11 @@ const statusEl = $('vnc-status');
 const overlayMsg = $('vnc-overlay-msg');
 const overlay = $('vnc-overlay');
 const kb = $('vnc-kb');
+function inputPanelOpen() {
+  return [$('clip-panel'), $('set-panel')].some(panel => panel && panel.style.display !== 'none');
+}
+const desktopIme = createDesktopIme(kb, () =>
+  fsOn() && canSend() && !kbOpen && !inputPanelOpen());
 
 // 顶栏状态文字统一从这里走。
 // **连上以后不显示**"已连接": 那是默认状态, 顶栏位置紧张, 没必要一直占着
@@ -248,6 +254,7 @@ function connect(force) {
   streamLastBtnMask = 0;
   remoteTextCursor = false;
   connected = false;
+  desktopIme.release();
   networkError = '';
   if ((S.engine === 'stream' || S.engine === 'webrtc') && (webrtcReady || StreamClient.supported())) {
     connectStream();
@@ -341,6 +348,7 @@ function connect(force) {
     if (rfb !== r) return;
     if (window.LoadTip) LoadTip.step('建立连接');
     connected = true;
+    desktopIme.focus();
     // 先按真实鼠标位置摆好 ○; 拿不到再退回居中(virtInit)
     virtInitFromServer().then((ok) => { if (!ok && !virt.ok) virtInit(); });
     openTimeChannel();
@@ -358,6 +366,7 @@ function connect(force) {
   r.addEventListener('disconnect', (e) => {
     if (rfb !== r) return;
     connected = false;
+    desktopIme.release();
     resetDragLock(false);
     releaseHold();          // 断连时必须松开按住的 Alt, 否则远端修饰键卡死
     const clean = e.detail && e.detail.clean;
@@ -436,6 +445,7 @@ function connectStream() {
       if (window.LoadTip) LoadTip.step('建立连接');
       connected = true;
       if (firstConnect) {
+        desktopIme.focus();
         connectedAt = Date.now();
         everConnected = true;
         clearTimeout(discoTimer);
@@ -506,6 +516,7 @@ function connectStream() {
       if (streamCli !== cli) return;
       const uptimeMs = connectedAt ? Date.now() - connectedAt : 0;
       connected = false;
+      desktopIme.release();
       resetDragLock(false);
       releaseHold();
       clearTimeout(discoTimer);
@@ -954,7 +965,7 @@ const SPECIAL = {
   left: [0xff51, 'ArrowLeft'], right: [0xff53, 'ArrowRight'],
   home: [0xff50, 'Home'], end: [0xff57, 'End'],
   pgup: [0xff55, 'PageUp'], pgdn: [0xff56, 'PageDown'],
-  prtsc: [0xff61, 'PrintScreen'],
+  prtsc: [0xff61, 'PrintScreen'], insert: [0xff63, 'Insert'],
 };
 
 // 粘滞修饰键: 按一次点亮, 下一次按键带上它, 用完自动熄灭
@@ -1199,6 +1210,8 @@ kb.addEventListener('compositionstart', () => {
   clearTimeout(compGuardTimer);
   clearTimeout(emptyResetTimer);
   emptyResetTimer = 0;
+  // 桌面输入法选词可以停留很久，不能把未确认的拼音当成最终文本。
+  if (desktopIme.enabled) return;
   compGuardTimer = setTimeout(() => {
     if (!composing) return;
     composing = false;
@@ -1222,7 +1235,7 @@ kb.addEventListener('input', (e) => {
 kb.addEventListener('keydown', (e) => {
   const hasMod = !!(e.ctrlKey || e.altKey || e.metaKey);
   if (!hasMod && (composing || e.isComposing || e.keyCode === 229)) return;
-  if (e.key === 'Escape' && fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 1500);
+  if (!desktopIme.active && e.key === 'Escape' && fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 1500);
   // 蓝牙键盘在「键盘锁定」状态下按 Ctrl+C/V/A、Alt+Tab、Shift+方向键、F1-F12 等快捷键直接转发
   // 即使中文输入法激活(keyCode=229/composing), 带 Ctrl/Alt/Meta 修饰键的组合仍优先转发
   if (canSend()) {
@@ -1237,7 +1250,7 @@ kb.addEventListener('keydown', (e) => {
   const map = { Enter: 'enter', Backspace: 'backspace', Escape: 'esc', Tab: 'tab',
     ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
     Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pgup', PageDown: 'pgdn',
-    PrintScreen: 'prtsc' };
+    PrintScreen: 'prtsc', Insert: 'insert' };
   const name = map[e.key];
   if (name) {
     const hasPos = typeof kb.selectionStart === 'number';
@@ -1432,6 +1445,7 @@ function focusKbNow() {
   }
 }
 function setKb(open, pinned = false) {
+  desktopIme.detach();
   if (!open) cancelPendingKbClose();
   kbOpen = open;
   kbPinned = open ? !!pinned : false;
@@ -1487,15 +1501,21 @@ function dismissKbForInteraction(e) {
 }
 document.addEventListener('pointerdown', dismissKbForInteraction, { capture: true });
 document.addEventListener('wheel', (e) => { if (!kbPinned) dismissKbForInteraction(e); }, { capture: true, passive: true });
-kb.addEventListener('focus', () => { kbOpen = true; syncKbBtn(); });
+kb.addEventListener('focus', () => {
+  if (desktopIme.active) return;
+  kbOpen = true;
+  syncKbBtn();
+});
 kb.addEventListener('blur', () => {
-  const inFsKbGuard = fsOn() && performance.now() < fsKbGuardUntil;
+  // 切换应用时浏览器仍可能保留元素焦点，回来后继续使用自动输入模式。
+  if (desktopIme.active && document.activeElement === kb) return;
+  const wasDesktop = desktopIme.active;
+  desktopIme.detach();
+  const inFsKbGuard = !wasDesktop && fsOn() && performance.now() < fsKbGuardUntil;
   if (kbPinned || inFsKbGuard) {
     // 蓝牙鼠标/点画面偶发抢走焦点, 或 iPadOS 退出原生全屏过渡动画短暂失焦时,
     // 立刻把焦点拉回 #vnc-kb, 防止 iPad 蓝牙键盘断输入
-    const cp = $('clip-panel'), sp = $('set-panel');
-    const panelOpen = (cp && cp.style.display !== 'none') || (sp && sp.style.display !== 'none');
-    if (!panelOpen && !document.hidden) {
+    if (!inputPanelOpen() && !document.hidden) {
       setTimeout(() => {
         if ((kbPinned || (kbOpen && performance.now() < fsKbGuardUntil)) && document.activeElement !== kb) {
           try { kb.focus({ preventScroll: true }); } catch (e) { kb.focus(); }
@@ -1517,7 +1537,7 @@ kb.addEventListener('blur', () => {
   emptyResetTimer = 0;
   if (composing) {
     composing = false;
-    kbSync();
+    if (!wasDesktop) kbSync();
   }
   kb.value = '';
   kbLast = '';
@@ -1526,10 +1546,7 @@ kb.addEventListener('blur', () => {
 // 蓝牙 / 物理外接键盘自动识别: 无需点「键盘」按钮(不弹出手机软键盘), 直接敲键即达远端
 attachHardwareKeyboard({
   isConnected: () => canSend(),
-  isBlocked: () => {
-    const cp = $('clip-panel'), sp = $('set-panel');
-    return (cp && cp.style.display !== 'none') || (sp && sp.style.display !== 'none');
-  },
+  isBlocked: inputPanelOpen,
   sendKey: (ks, code, down) => { if (canSend()) rfb.sendKey(ks, code, down); },
   sendKeySequence: (evs, e) => {
     if (e && e.key === 'Escape' && fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 1500);
@@ -2440,15 +2457,23 @@ async function clipRun(label, path, body, done) {
   }
 }
 
+// 面板按钮和面板内的关闭键共用同一套焦点切换。另一个面板还开着时不会抢焦点。
+function setInputPanel(panel, button, show) {
+  panel.style.display = show ? 'block' : 'none';
+  button.classList.toggle('on', show);
+  if (show) desktopIme.release();
+  else desktopIme.focus();
+}
+
 $('vnc-clipbtn').addEventListener('click', () => {
-  const p = $('clip-panel');
-  const show = p.style.display === 'none';
-  p.style.display = show ? 'block' : 'none';
-  // 面板开着就把按钮点亮(和键盘/触控板/设置按钮一致)
-  $('vnc-clipbtn').classList.toggle('on', p.style.display === 'block');
+  const panel = $('clip-panel');
+  const show = panel.style.display === 'none';
+  setInputPanel(panel, $('vnc-clipbtn'), show);
   if (show) clipStatus('可读取/写入远端剪贴板');
 });
-$('clip-close').addEventListener('click', () => { $('clip-panel').style.display = 'none'; });
+$('clip-close').addEventListener('click', () => {
+  setInputPanel($('clip-panel'), $('vnc-clipbtn'), false);
+});
 
 $('clip-get').addEventListener('click', async () => {
   clipStatus('读取中…');
@@ -2791,10 +2816,9 @@ const initialPresets = refreshStreamInfo();
 
 $('vnc-setbtn').addEventListener('click', () => {
   const p = $('set-panel');
-  p.style.display = p.style.display === 'none' ? 'block' : 'none';
-  // 持久性的开关要能看出"现在是开着的": 和剪贴板/键盘那些一样点亮(主题色铺满)
-  $('vnc-setbtn').classList.toggle('on', p.style.display === 'block');
-  if (p.style.display === 'block') {
+  const show = p.style.display === 'none';
+  setInputPanel(p, $('vnc-setbtn'), show);
+  if (show) {
     refreshDockState(); refreshVolume(); refreshBrightness(); refreshStreamInfo();
     trafficStart();
   } else {
@@ -2846,7 +2870,10 @@ if (elReset) {
     elReset.textContent = '重启超时, 点此重试';
   });
 }
-$('set-close').addEventListener('click', () => { $('set-panel').style.display = 'none'; trafficStop(); });
+$('set-close').addEventListener('click', () => {
+  setInputPanel($('set-panel'), $('vnc-setbtn'), false);
+  trafficStop();
+});
 
 document.querySelectorAll('#set-panel .seg.q button').forEach((b) => {
   b.addEventListener('click', () => {
@@ -3519,7 +3546,7 @@ let fsHideTimer = 0;
 
 function fsFocusWrap() {
   const wrap = $('screen-wrap');
-  if (kbOpen || kbPinned || !wrap) return;
+  if (kbOpen || kbPinned || !wrap || desktopIme.focus()) return;
   if (!wrap.hasAttribute('tabindex')) wrap.setAttribute('tabindex', '-1');
   try { wrap.focus({ preventScroll: true }); } catch (e) {}
 }
@@ -3608,6 +3635,7 @@ async function fsEnter() {
 }
 
 function fsExit() {
+  desktopIme.release();
   fsFake = false;
   fsKbGuardUntil = 0;
   fsUnlockKeyboard();
@@ -4256,7 +4284,7 @@ if ($('vnc-fs-tap')) {
     });
 
     // 蓝牙鼠标点击画面时若键盘处于手动锁定状态, 阻止浏览器把焦点从 #vnc-kb 移走;
-    // 未开软键盘但在全屏下点击时, 确保 #screen-wrap 保持焦点以持续接收蓝牙/外接键盘快捷键。
+    // 全屏点击恢复输入焦点，触屏设备仍聚焦画面容器以免弹出软键盘。
     // 同时拦住外接鼠标侧键(3/4 后退前进)防止误触发浏览器页面跳转。
     el.addEventListener('mousedown', (e) => {
       if (e.button === 3 || e.button === 4) { e.preventDefault(); return; }
@@ -4305,6 +4333,8 @@ if ($('vnc-fs-tap')) {
       const pt = fsClientToRemote(e.clientX, e.clientY, false, true);
       if (!pt) return;
       e.preventDefault();
+      // pointerdown 已阻止默认行为，浏览器可能不再派发 mousedown。
+      if (isFsLayer && e.pointerType === 'mouse') desktopIme.focus();
       activeBtn = btnBit(e.button);
       activePid = e.pointerId;
       activeMods = eventMods(e);
