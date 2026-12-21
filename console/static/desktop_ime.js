@@ -1,3 +1,14 @@
+// 漏收 compositionend 时，只接受浏览器明确标为非组合的后续事件。
+// 部分浏览器在选词边界仍发 229 或组合文本事件，不能据此提前提交拼音。
+export function resumesDesktopInput(event) {
+  if (event.isComposing !== false) return false;
+  if (event.type === 'keydown') {
+    return event.keyCode !== 229 && event.key !== 'Process' && event.key !== 'Dead';
+  }
+  return event.type === 'input' && !!event.inputType &&
+    !['insertCompositionText', 'deleteCompositionText', 'deleteByComposition'].includes(event.inputType);
+}
+
 // 桌面全屏需要可编辑焦点才能让本机输入法选词。复用移动端的文本框和发送队列，
 // 但自动聚焦不等于用户打开了软键盘，也不应触发 iPad 的全屏保护。
 export function createDesktopIme(input, canFocus) {

@@ -25,7 +25,7 @@ import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
 import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=14';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
 import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=4';
-import { createDesktopIme } from '/static/desktop_ime.js?v=1';
+import { createDesktopIme, resumesDesktopInput } from '/static/desktop_ime.js?v=2';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=4';
 
 const $ = (id) => document.getElementById(id);
@@ -1205,8 +1205,7 @@ function kbSync(opts) {
 
 kb.addEventListener('compositionstart', () => {
   composing = true;
-  // 兜底: 浏览器/输入法没给 compositionend 时 composing 会永久卡在 true,
-  // 之后所有按键都被当"组合中间态"丢掉 —— 表现就是键盘突然没反应。
+  // 手机保留原有的超时保护，桌面端由下一次明确的非组合事件恢复。
   clearTimeout(compGuardTimer);
   clearTimeout(emptyResetTimer);
   emptyResetTimer = 0;
@@ -1228,11 +1227,21 @@ kb.addEventListener('compositionend', () => {
   kbSync();
 });
 
+// 浏览器已结束选词，页面却没收到 compositionend。先同步已确认的文本，
+// 再处理本次按键，避免方向键或回车先于文字抵达远端。
+function recoverDesktopComposition(e) {
+  if (!composing || !desktopIme.enabled || !resumesDesktopInput(e)) return;
+  composing = false;
+  if (e.type === 'keydown') kbSync();
+}
+
 kb.addEventListener('input', (e) => {
+  recoverDesktopComposition(e);
   if (composing || (e && (e.isComposing || e.inputType === 'insertCompositionText'))) return;
   kbSync({ allowDeleteEmpty: !!(e && DELETE_INPUT_TYPES.has(e.inputType)) });
 });
 kb.addEventListener('keydown', (e) => {
+  recoverDesktopComposition(e);
   const hasMod = !!(e.ctrlKey || e.altKey || e.metaKey);
   if (!hasMod && (composing || e.isComposing || e.keyCode === 229)) return;
   if (!desktopIme.active && e.key === 'Escape' && fsOn()) fsKbGuardUntil = Math.max(fsKbGuardUntil, performance.now() + 1500);
@@ -1444,6 +1453,14 @@ function focusKbNow() {
     try { kb.focus({ preventScroll: true }); } catch (err) { kb.focus(); }
   }
 }
+function discardDesktopDraft() {
+  // blur 可能同步触发 compositionend，先清空本地草稿和差分基准。
+  composing = false;
+  kb.value = '';
+  kbLast = '';
+  clearTimeout(emptyResetTimer);
+  emptyResetTimer = 0;
+}
 function setKb(open, pinned = false) {
   desktopIme.detach();
   if (!open) cancelPendingKbClose();
@@ -1455,6 +1472,7 @@ function setKb(open, pinned = false) {
   if (open) {
     try { kb.focus({ preventScroll: true }); } catch (e) { kb.focus(); }
   } else {
+    if (desktopIme.enabled) discardDesktopDraft();
     kb.blur();
   }
   syncKbBtn();
@@ -1508,15 +1526,16 @@ kb.addEventListener('focus', () => {
 });
 kb.addEventListener('blur', () => {
   // 切换应用时浏览器仍可能保留元素焦点，回来后继续使用自动输入模式。
-  if (desktopIme.active && document.activeElement === kb) return;
-  const wasDesktop = desktopIme.active;
+  if (desktopIme.enabled && document.activeElement === kb) return;
+  if (desktopIme.enabled && composing) discardDesktopDraft();
   desktopIme.detach();
-  const inFsKbGuard = !wasDesktop && fsOn() && performance.now() < fsKbGuardUntil;
+  const inFsKbGuard = !desktopIme.enabled && fsOn() && performance.now() < fsKbGuardUntil;
   if (kbPinned || inFsKbGuard) {
     // 蓝牙鼠标/点画面偶发抢走焦点, 或 iPadOS 退出原生全屏过渡动画短暂失焦时,
     // 立刻把焦点拉回 #vnc-kb, 防止 iPad 蓝牙键盘断输入
     if (!inputPanelOpen() && !document.hidden) {
       setTimeout(() => {
+        if (document.hidden || inputPanelOpen()) return;
         if ((kbPinned || (kbOpen && performance.now() < fsKbGuardUntil)) && document.activeElement !== kb) {
           try { kb.focus({ preventScroll: true }); } catch (e) { kb.focus(); }
         }
@@ -1537,7 +1556,7 @@ kb.addEventListener('blur', () => {
   emptyResetTimer = 0;
   if (composing) {
     composing = false;
-    if (!wasDesktop) kbSync();
+    kbSync();
   }
   kb.value = '';
   kbLast = '';
