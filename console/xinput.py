@@ -264,12 +264,13 @@ def _ime_guard_enter(env):
     `-c` 之后状态**有没有发生变化**。没变就当它没生效, 也不去做还原 ——
     否则会把输入法状态越改越乱。
     """
-    if not shutil.which("fcitx-remote"):
+    cmd = shutil.which("fcitx-remote") or shutil.which("fcitx5-remote")
+    if not cmd:
         return None
 
     def state():
         try:
-            return subprocess.run(["fcitx-remote"], env=env, capture_output=True,
+            return subprocess.run([cmd], env=env, capture_output=True,
                                   timeout=2).returncode
         except (OSError, subprocess.SubprocessError):
             return None
@@ -280,7 +281,7 @@ def _ime_guard_enter(env):
 
     def try_switch(flag):
         try:
-            subprocess.run(["fcitx-remote", flag], env=env, capture_output=True,
+            subprocess.run([cmd, flag], env=env, capture_output=True,
                            timeout=2)
         except (OSError, subprocess.SubprocessError):
             return before
@@ -305,8 +306,11 @@ def _ime_guard_enter(env):
 def _ime_guard_exit(env, changed):
     if not changed:
         return
+    cmd = shutil.which("fcitx-remote") or shutil.which("fcitx5-remote")
+    if not cmd:
+        return
     try:
-        subprocess.run(["fcitx-remote", "-o"], env=env, capture_output=True, timeout=3)
+        subprocess.run([cmd, "-o"], env=env, capture_output=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -451,7 +455,7 @@ def _focus_info():
     cls = comm = name = ""
     try:
         r = subprocess.run(
-            ["xprop", "-id", wid, "WM_CLASS", "_NET_WM_PID", "WM_NAME"],
+            ["xprop", "-id", wid, "WM_CLASS", "_NET_WM_PID", "_NET_WM_NAME", "WM_NAME"],
             env=x_env(), capture_output=True, text=True, timeout=5)
         out = r.stdout or ""
     except (OSError, subprocess.SubprocessError):
@@ -466,9 +470,11 @@ def _focus_info():
                 comm = f.read().strip().lower()
         except (OSError, ValueError):
             pass
-    m_name = re.search(r'WM_NAME\([^)]*\)\s*=\s*"(.*)"', out)
-    if m_name:
-        name = m_name.group(1).strip().lower()
+    m_net_name = re.search(r'_NET_WM_NAME\([^)]*\)\s*=\s*"(.*)"', out)
+    m_name = re.search(r'(?<!_NET_)WM_NAME\([^)]*\)\s*=\s*"(.*)"', out)
+    raw_name = (m_net_name.group(1) if m_net_name else "") or (m_name.group(1) if m_name else "")
+    if raw_name:
+        name = raw_name.strip().lower()
     return cls, comm, name
 
 def _focus_key():
@@ -480,16 +486,19 @@ def _focus_key():
     """
     return _focus_class() or _focus_comm()
 
+def _is_terminal_window(cls, comm, name):
+    """按类名、进程名与窗口标题判断焦点窗口是否为终端。"""
+    for ident in (cls, comm):
+        if ident and any(h in ident for h in TERMINAL_HINTS):
+            return True
+    return bool(name) and any(h in name for h in TERMINAL_NAME_HINTS)
+
 def _focus_is_terminal():
     """当前焦点窗口是不是终端。终端不响应 Ctrl+V, 得换粘贴键。
 
     先按标识(类名/进程名)判; 判不出来(有些终端打包后类名很怪)再看窗口标题兜底。
     """
-    cls, comm, name = _focus_info()
-    key = cls or comm
-    if key and any(h in key for h in TERMINAL_HINTS):
-        return True
-    return bool(name) and any(h in name for h in TERMINAL_NAME_HINTS)
+    return _is_terminal_window(*_focus_info())
 
 _clip_restore_timer = None
 
@@ -608,21 +617,39 @@ def _paste_raw(text, combo="ctrl+v", backspaces=0):
         _clip_restore_timer.start()
     return res
 
-def _resolve_mode(mode):
+def _is_plain_ascii_type(text):
+    """短纯可见 ASCII 文本(无换行/控制符): 直接用 xdotool type 键入。
+
+    1) 纯 ASCII 不触发 XChangeKeyboardMapping, 不会踩 GTK/Qt/Electron 的 keymap 缓存坑;
+    2) 绝不会发 Ctrl+V / Ctrl+Shift+V, 彻底避免在 IDE 内置终端(VS Code/Antigravity/Cursor)、
+       网页终端(/term)或未识别终端里打出 ^V 导致无法输入;
+    3) 不触发终端 bracketed paste, 也不污染用户剪贴板;
+    4) _type_raw 已有 fcitx-remote 输入法门禁, 不会在中文态下被截胡。
+    """
+    if not text or len(text) > 60:
+        return False
+    return all(0x20 <= ord(c) < 0x7F for c in text)
+
+def _resolve_mode(mode, text=""):
     """把 'auto' 解析成具体方式。
 
-    优先级: 当前窗口手动选过的 > 全局设置 > 终端识别 > 默认粘贴。
+    优先级: 当前窗口手动选过的 > 全局设置 > 短纯 ASCII 直敲 > 终端识别 > 默认粘贴。
     一次 _focus_info() 取齐类名/进程名/标题, 避免单次打字反复起子进程。
     """
     cls, comm, name = _focus_info()
     key = cls or comm
     saved = (load_config().get("modeByClass") or {}).get(key)
     if saved in ("type", "paste", "term"):
+        if saved == "term" and _is_plain_ascii_type(text):
+            return "type"
         return saved
     if mode in ("type", "paste", "term"):
+        if mode == "term" and _is_plain_ascii_type(text):
+            return "type"
         return mode
-    is_term = (bool(key) and any(h in key for h in TERMINAL_HINTS)) or (
-        bool(name) and any(h in name for h in TERMINAL_NAME_HINTS))
+    if _is_plain_ascii_type(text):
+        return "type"
+    is_term = _is_terminal_window(cls, comm, name)
     return "term" if is_term else "paste"
 
 def _paste_combo(mode):
@@ -640,6 +667,8 @@ TERMINAL_HINTS = ("xterm", "gnome-terminal", "konsole", "kitty", "alacritty",
                   "guake", "xtermjs", "foot", "wezterm", "deepin-terminal",
                   "lxterminal", "mate-terminal", "sakura", "qterminal",
                   "yakuake", "tilda", "hyper", "tabby", "contour", "blackbox",
+                  "ghostty", "rio", "urxvt", "rxvt", "zutty", "st-256color",
+                  "terminology", "roxterm", "mlterm", "waveterm", "warp",
                   "terminal", "console")
 
 TERMINAL_NAME_HINTS = ("terminal", "终端", "bash", "zsh", "fish", "tty", "sh -")

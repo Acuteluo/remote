@@ -410,7 +410,8 @@ def deliver_text(text, req_mode=None, backspaces=0):
     自动配对 “” / () 或英文自动纠错, 避免退格和粘贴走不同通道发生乱序)。
     """
     mode = _resolve_mode(
-        req_mode if req_mode in ("type", "paste", "term") else _type_mode())
+        req_mode if req_mode in ("type", "paste", "term") else _type_mode(),
+        text=text)
     bs_kw = {"backspaces": backspaces} if backspaces > 0 else {}
     if mode == "type":
         ok, msg = type_text(text, **bs_kw)

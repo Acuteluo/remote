@@ -48,10 +48,37 @@ const CODE_KEY_MAP = {
 
 const MOD_KEYS = new Set(['Control', 'Alt', 'Shift', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock']);
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit',
+]);
+
+function isElementHidden(el) {
+  if (!el || typeof el !== 'object') return false;
+  if (el.hidden || el.disabled) return true;
+  // 若元素本身或祖先已隐藏(例如关闭设置/剪贴板面板后 Safari 仍残留 activeElement),
+  // 不应继续阻塞外接键盘。注意 #vnc-kb 靠 off-screen(opacity:0) 隐藏, display 并非 none。
+  for (let cur = el; cur && (cur.nodeType === undefined || cur.nodeType === 1); cur = cur.parentElement) {
+    if (cur.hidden) return true;
+    if (cur.style && cur.style.display === 'none') return true;
+    if (typeof getComputedStyle === 'function' && cur.nodeType === 1) {
+      try {
+        const cs = getComputedStyle(cur);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+      } catch (e) {}
+    }
+  }
+  return false;
+}
+
 export function isEditableTarget(el) {
-  if (!el) return false;
+  if (!el || isElementHidden(el)) return false;
   const tag = (el.tagName || '').toUpperCase();
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  if (tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable) return true;
+  if (tag === 'INPUT') {
+    const type = String(el.type || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  return false;
 }
 
 export function keysymForKey(key, code = '') {
@@ -141,8 +168,29 @@ export function attachHardwareKeyboard(opts) {
     if (MOD_KEYS.has(e.key)) return;
 
     const hasMod = !isAltGraphChar(e) && !!(e.ctrlKey || e.altKey || e.metaKey);
-    // 中文输入法激活时按 Ctrl/Alt/Meta 快捷键常带 keyCode=229, 带修饰键时仍需放行转发
-    if (!hasMod && (e.isComposing || e.keyCode === 229)) return;
+    const imeLike = !hasMod && (e.isComposing || e.keyCode === 229 || e.key === 'Process');
+    if (imeLike) {
+      // 走到这里时没有任何可编辑元素获焦: 若用户本机输入法处于中文态, 浏览器仍会对非编辑区
+      // 派发 keyCode=229/Process。功能键直接按物理键位放行; 字符键交给上层接管到 #vnc-kb,
+      // 避免外接键盘突然进入“静默丢键黑洞”、只能靠手动开关键盘恢复。
+      const codeSpec = SPECIAL_KEY_MAP[e.code] || (e.code === 'NumpadEnter' ? SPECIAL_KEY_MAP.Enter : null);
+      if (codeSpec) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        if (!detected) { detected = true; opts.onDetected?.(); }
+        const [ks, code] = codeSpec;
+        const evs = [];
+        if (e.shiftKey) evs.push([0xffe1, 'ShiftLeft', true]);
+        evs.push([ks, code, true], [ks, code, false]);
+        if (e.shiftKey) evs.push([0xffe1, 'ShiftLeft', false]);
+        if (opts.sendKeySequence) opts.sendKeySequence(evs, e);
+        else for (const [k, c, d] of evs) opts.sendKey(k, c, d);
+        return;
+      }
+      if (!detected) { detected = true; opts.onDetected?.(); }
+      opts.onImeKey?.(e);
+      return;
+    }
 
     const spec = SPECIAL_KEY_MAP[e.key] || (hasMod && SPECIAL_KEY_MAP[e.code]);
 

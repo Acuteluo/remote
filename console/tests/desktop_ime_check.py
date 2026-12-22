@@ -90,6 +90,35 @@ def check(browser, touch):
     focus = "document.activeElement.id"
     if touch:
         assert page.evaluate(focus) != "vnc-kb"
+        # 触屏设备外接键盘: 关闭剪贴板面板后不应残留焦点阻塞外接键盘
+        page.evaluate("document.getElementById('vnc-clipbtn').click(); document.getElementById('clip-text').focus()")
+        page.evaluate("document.getElementById('clip-close').click()")
+        assert page.evaluate(focus) != "clip-text"
+        page.keyboard.type("ls")
+        page.wait_for_timeout(200)
+        assert sent == ["ls"], sent
+        # 无编辑焦点时本机中文输入法按键: Enter 直接放行, 字符键自动接管焦点到 #vnc-kb
+        page.evaluate("""() => {
+          const evEnter = new KeyboardEvent('keydown', { key: 'Process', code: 'Enter', bubbles: true, cancelable: true });
+          Object.defineProperty(evEnter, 'keyCode', { value: 229 });
+          window.dispatchEvent(evEnter);
+        }""")
+        assert page.evaluate("keys.slice(-2).map(k => k[1])") == ["Enter", "Enter"]
+        page.evaluate("""() => {
+          const evA = new KeyboardEvent('keydown', { key: 'Process', code: 'KeyA', bubbles: true, cancelable: true });
+          Object.defineProperty(evA, 'keyCode', { value: 229 });
+          window.dispatchEvent(evA);
+        }""")
+        assert page.evaluate(focus) == "vnc-kb"
+        # 触屏设备外接键盘下漏收 compositionend 也应立即由下次非组合输入恢复
+        session = page.context.new_cdp_session(page)
+        page.evaluate("""window.addEventListener('compositionend',
+            e => e.stopImmediatePropagation(), { capture: true, once: true })""")
+        session.send("Input.imeSetComposition", dict(text="pin", selectionStart=3, selectionEnd=3))
+        session.send("Input.imeSetComposition", dict(text="", selectionStart=0, selectionEnd=0))
+        page.keyboard.type("ok")
+        page.wait_for_timeout(200)
+        assert sent == ["ls", "ok"], sent
     else:
         assert page.evaluate(focus) == "vnc-kb"
         session = page.context.new_cdp_session(page)

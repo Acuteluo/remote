@@ -63,4 +63,22 @@ with patch.object(xinput, '_clip_restore_timer') as timer, patch.object(xinput, 
     assert xinput._clip_generation == old_generation + 1
     put.assert_called_once_with('chosen')
 print('PASS explicit clipboard write cancels pending automatic restore')
+
+# 短纯 ASCII 在 auto/term 模式下直走 type, 绝不在 IDE 内置终端/网页终端/未识别终端里发 Ctrl+V(^V)
+with patch.object(xinput, 'load_config', return_value={'modeByClass': {'gnome-terminal': 'term'}}):
+    with patch.object(xinput, '_focus_info', return_value=('antigravity', 'antigravity', 'terminal')):
+        assert xinput._resolve_mode('auto', 'ls -la') == 'type'
+        assert xinput._resolve_mode('auto', '你好') == 'term'
+    with patch.object(xinput, '_focus_info', return_value=('antigravity', 'antigravity', 'editor')):
+        assert xinput._resolve_mode('auto', 'ls -la') == 'type'
+        assert xinput._resolve_mode('auto', '你好') == 'paste'
+        assert xinput._resolve_mode('paste', 'ls -la') == 'paste'
+    with patch.object(xinput, '_focus_info', return_value=('gnome-terminal', 'gnome-terminal-', 'bash')):
+        assert xinput._resolve_mode('auto', 'git status') == 'type'
+        assert xinput._resolve_mode('auto', '你好') == 'term'
+    with patch.object(xinput, '_focus_info', return_value=('com.mitchellh.ghostty', 'ghostty', 'zsh')):
+        assert xinput._resolve_mode('auto', '你好') == 'term'
+    with patch.object(xinput, '_focus_info', return_value=('custom', 'custom', '终端')):
+        assert xinput._resolve_mode('auto', '你好') == 'term'
+print('PASS plain ASCII uses direct typing without Ctrl+V and modern terminals are detected')
 xinput._XIN_Q.put(None)

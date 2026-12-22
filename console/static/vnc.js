@@ -24,7 +24,7 @@
 import { RFB, releaseCapture } from '/static/vendor/novnc-bundle.js';
 import { StreamClient, LowLatencyAudioPlayer, detectStreamMode } from '/static/stream.js?v=14';
 import { WebRTCClient } from '/static/webrtc.js?v=2';
-import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=4';
+import { attachHardwareKeyboard, dispatchShortcutKey } from '/static/hw_keyboard.js?v=5';
 import { createDesktopIme, resumesDesktopInput } from '/static/desktop_ime.js?v=2';
 import { createSmartKeyboardToggle } from '/static/smart_kb.js?v=4';
 
@@ -1229,8 +1229,10 @@ kb.addEventListener('compositionend', () => {
 
 // 浏览器已结束选词，页面却没收到 compositionend。先同步已确认的文本，
 // 再处理本次按键，避免方向键或回车先于文字抵达远端。
+// 覆盖所有设备(含触屏/iPad 外接蓝牙键盘)，避免输入法异常中断后 composing 卡死。
 function recoverDesktopComposition(e) {
-  if (!composing || !desktopIme.enabled || !resumesDesktopInput(e)) return;
+  if (!composing || !resumesDesktopInput(e)) return;
+  clearTimeout(compGuardTimer);
   composing = false;
   if (e.type === 'keydown') kbSync();
 }
@@ -1525,15 +1527,27 @@ kb.addEventListener('focus', () => {
   syncKbBtn();
 });
 kb.addEventListener('blur', () => {
-  // 切换应用时浏览器仍可能保留元素焦点，回来后继续使用自动输入模式。
-  if (desktopIme.enabled && document.activeElement === kb) return;
+  // 切换应用时浏览器仍可能保留元素焦点，回来后继续使用自动输入模式，但先清掉残留组合态。
+  if (desktopIme.enabled && document.activeElement === kb) {
+    if (composing) discardDesktopDraft();
+    return;
+  }
   if (desktopIme.enabled && composing) discardDesktopDraft();
   desktopIme.detach();
   const inFsKbGuard = !desktopIme.enabled && fsOn() && performance.now() < fsKbGuardUntil;
   if (kbPinned || inFsKbGuard) {
     // 蓝牙鼠标/点画面偶发抢走焦点, 或 iPadOS 退出原生全屏过渡动画短暂失焦时,
-    // 立刻把焦点拉回 #vnc-kb, 防止 iPad 蓝牙键盘断输入
+    // 立刻把焦点拉回 #vnc-kb, 防止 iPad 蓝牙键盘断输入; 若失焦时正处于组合态则先收尾。
     if (!inputPanelOpen() && !document.hidden) {
+      if (composing) {
+        clearTimeout(compGuardTimer);
+        clearTimeout(emptyResetTimer);
+        emptyResetTimer = 0;
+        composing = false;
+        kbSync();
+        kb.value = '';
+        kbLast = '';
+      }
       setTimeout(() => {
         if (document.hidden || inputPanelOpen()) return;
         if ((kbPinned || (kbOpen && performance.now() < fsKbGuardUntil)) && document.activeElement !== kb) {
@@ -1562,7 +1576,19 @@ kb.addEventListener('blur', () => {
   kbLast = '';
 });
 
+// 窗口失焦或切后台时清理残留组合态, 防止切回页面后 composing 永久卡在 true
+function resetStuckCompositionOnLeave() {
+  if (!composing) return;
+  clearTimeout(compGuardTimer);
+  discardDesktopDraft();
+}
+window.addEventListener('blur', resetStuckCompositionOnLeave);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) resetStuckCompositionOnLeave();
+});
+
 // 蓝牙 / 物理外接键盘自动识别: 无需点「键盘」按钮(不弹出手机软键盘), 直接敲键即达远端
+let imeHandoffHintShown = false;
 attachHardwareKeyboard({
   isConnected: () => canSend(),
   isBlocked: inputPanelOpen,
@@ -1572,6 +1598,20 @@ attachHardwareKeyboard({
     sendOrderedKeys(evs);
   },
   sendText: (text) => sendText(text),
+  onImeKey: () => {
+    // 无可编辑焦点时收到本机输入法事件(keyCode=229/Process), 必来自物理/外接键盘;
+    // 自动把焦点切到 #vnc-kb 承接本机输入法, 避免后续按键全部被静默吞掉。
+    if (desktopIme.focus()) return;
+    if (!kbOpen) {
+      setKb(true, true);
+      if (!imeHandoffHintShown) {
+        imeHandoffHintShown = true;
+        showPadToast('检测到本机输入法，已自动接管外接键盘输入');
+      }
+    } else if (document.activeElement !== kb) {
+      focusKbNow();
+    }
+  },
   onDetected: () => {
     extKbSeen = true;
     const autoHid = syncAutoDrawCursor();
@@ -2477,7 +2517,14 @@ async function clipRun(label, path, body, done) {
 }
 
 // 面板按钮和面板内的关闭键共用同一套焦点切换。另一个面板还开着时不会抢焦点。
+function blurPanelFocus(panel) {
+  const active = document.activeElement;
+  if (panel && active && panel.contains(active) && typeof active.blur === 'function') {
+    active.blur();
+  }
+}
 function setInputPanel(panel, button, show) {
+  if (!show) blurPanelFocus(panel);
   panel.style.display = show ? 'block' : 'none';
   button.classList.toggle('on', show);
   if (show) desktopIme.release();
@@ -3618,6 +3665,8 @@ async function fsEnter() {
   // 进全屏前先收起浮层: 设置/剪贴板面板在 #screen-wrap 内部, 不收起会一直盖在全屏画面上,
   // 看上去就像"卡在全屏里出不来"。
   const sp0 = $('set-panel'), cp0 = $('clip-panel');
+  blurPanelFocus(sp0);
+  blurPanelFocus(cp0);
   if (sp0) sp0.style.display = 'none';
   if (cp0) cp0.style.display = 'none';
   if ($('vnc-setbtn')) $('vnc-setbtn').classList.remove('on');
@@ -3683,6 +3732,8 @@ function auditFs(what) { /* 只在前端记录, 不打扰服务端 */ }
 function hideFloatPanels() {
   trafficStop();
   const sp = $('set-panel'), cp = $('clip-panel');
+  blurPanelFocus(sp);
+  blurPanelFocus(cp);
   if (sp && sp.style.display !== 'none') sp.style.display = 'none';
   if (cp && cp.style.display !== 'none') cp.style.display = 'none';
   if ($('vnc-setbtn')) $('vnc-setbtn').classList.remove('on');
