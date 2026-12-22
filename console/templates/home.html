@@ -8,6 +8,10 @@
 <title>MEOW控制台 · {{host}}</title>
 <link rel="icon" href="/static/vendor/favicon.svg">
 <link rel="stylesheet" href="/static/app.css">
+<!-- 主页六个模块入口的矿石/晶体/科技皮肤; 回退只需删除这一行。 -->
+<link rel="stylesheet" href="/static/home-modules.css">
+<!-- 主页动态效果(标题/告警/信息条/卡片/数值); 回退删掉本行和末尾对应 script 即可。 -->
+<link rel="stylesheet" href="/static/home-fx.css">
 </head>
 <body class="home-page">
 <div class="topbar">
@@ -177,5 +181,6 @@
 <script src="/static/link-state.js"></script>
 <script src="/static/home.js"></script>
 <script src="/static/traffic.js"></script>
+<script src="/static/home-fx.js"></script>
 </body>
 </html>

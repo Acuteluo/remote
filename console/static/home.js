@@ -464,21 +464,55 @@ function markChartReady() {
   chartReady = true;
   if (window.LoadTip) LoadTip.step('曲线');
 }
+function rgba(hex, a) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return `rgba(77,163,255,${a})`;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
 function drawHist() {
   const cv = $('cpu-hist');
   const ctx = cv.getContext('2d');
   markChartReady();
   const W = cv.width, H = cv.height;
   ctx.clearRect(0, 0, W, H);
+  // 静态参考线，方便读 CPU 曲线高度
+  ctx.save();
+  ctx.strokeStyle = 'rgba(127,209,255,.08)';
+  ctx.lineWidth = 1;
+  for (const p of [25, 50, 75]) {
+    const y = Math.round(H - p / 100 * (H - 4) - 2) + .5;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+  ctx.restore();
   if (hist.length < 2) return;
   const span = hist.length - 1;
-  ctx.strokeStyle = ACC_COLOR;
-  ctx.lineWidth = 2; ctx.beginPath();
-  hist.forEach((v, i) => {
-    const x = i / span * W, y = H - Math.min(100, v) / 100 * (H - 4) - 2;
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  });
+  const pts = hist.map((v, i) => [
+    i / span * W,
+    H - Math.min(100, v) / 100 * (H - 4) - 2,
+  ]);
+  // 曲线下方渐变填充
+  const fill = ctx.createLinearGradient(0, 0, 0, H);
+  fill.addColorStop(0, rgba(ACC_COLOR, .26));
+  fill.addColorStop(1, rgba(ACC_COLOR, 0));
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath();
+  ctx.fillStyle = fill; ctx.fill();
+  // 曲线：从主题色过渡到青绿色，并带一点静态辉光
+  const line = ctx.createLinearGradient(0, 0, W, 0);
+  line.addColorStop(0, rgba(ACC_COLOR, .85));
+  line.addColorStop(.55, ACC_COLOR);
+  line.addColorStop(1, '#8cf0c7');
+  ctx.save();
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+  ctx.strokeStyle = line; ctx.lineWidth = 2;
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.shadowColor = rgba(ACC_COLOR, .5); ctx.shadowBlur = 6;
   ctx.stroke();
+  ctx.restore();
 }
 
 // 电源按钮

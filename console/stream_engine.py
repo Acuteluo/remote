@@ -20,6 +20,7 @@
 
 import ctypes
 import ctypes.util
+import fcntl
 import json
 import os
 import queue
@@ -1261,9 +1262,18 @@ def probe_cam_max_fps(dev, size="1280x720"):
     return max_fps
 
 
+def _cam_snapshot_args(fd):
+    """第二个输出: 顺带以 1fps 往管道写 JPEG, 供历史图集复用正在看的画面。
+
+    只在实时摄像头会话里加, 帧率很低(1fps), 对主视频流几无影响; """
+    return ["-map", "0:v", "-an", "-c:v", "mjpeg", "-q:v", "4", "-r", "1",
+            "-f", "mjpeg", "pipe:%d" % fd]
+
+
 def build_cam_h264_attempts(ffmpeg_bin, dev, size="640x480", fps=15,
                             fmt="annexb", vaapi=True, input_fps=30,
-                            vaapi_dev="/dev/dri/renderD128", codec="h264"):
+                            vaapi_dev="/dev/dri/renderD128", codec="h264",
+                            snapshot_fd=None):
     """构建摄像头 H.264 硬件编码命令候选列表(优先 USB MJPEG 输入省带宽, 兜底原生格式)。
 
     复用远程桌面的 Intel VAAPI High Profile VBR / libx264 zerolatency 管线,
@@ -1328,9 +1338,10 @@ def build_cam_h264_attempts(ffmpeg_bin, dev, size="640x480", fps=15,
                "-f", "v4l2"]
     tail = ["-video_size", size, "-framerate", str(in_fps), "-i", dev,
             *enc, *mux]
+    extra = _cam_snapshot_args(snapshot_fd) if snapshot_fd is not None else []
     return [
-        [*base_in, "-input_format", "mjpeg", *tail],
-        [*base_in, *tail],
+        [*base_in, "-input_format", "mjpeg", *tail, *extra],
+        [*base_in, *tail, *extra],
     ]
 
 
@@ -1357,6 +1368,8 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
     stop = threading.Event()
     frame_q = VideoQueue(12, reset_on_init=False)
     proc = None
+    snap_state = {"jpg": None, "ts": 0}
+    snap_stream = None
 
     with cam_lock:
         cam_release_fn()
@@ -1386,14 +1399,39 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
         used_codec = "h264"
         first_item = None
         for cmd, attempt_codec, attempt_vaapi in plan:
+            snap_r = snap_w = None
+            try:
+                snap_r, snap_w = os.pipe()
+                try:
+                    # 720p JPEG 单帧就可能 ~80KB, 把管道扩到 512KB, 避免 probe
+                    # 首帧期间第二路输出写满管道把主输出也堵住(deadlock)
+                    fcntl.fcntl(snap_w, 1031, 512 * 1024)   # F_SETPIPE_SZ
+                except OSError:
+                    pass
+                run_cmd = [*cmd, *_cam_snapshot_args(snap_w)]
+            except OSError:
+                snap_r = snap_w = None
+                run_cmd = cmd
             try:
                 p = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     env=x_env_fn(), bufsize=65536, preexec_fn=_set_pdeathsig,
+                    pass_fds=(snap_w,) if snap_w is not None else (),
                 )
             except OSError as e:
+                for _fd in (snap_r, snap_w):
+                    if _fd is not None:
+                        try:
+                            os.close(_fd)
+                        except OSError:
+                            pass
                 last_err = f"{e.__class__.__name__}: {e}"
                 continue
+            if snap_w is not None:
+                try:
+                    os.close(snap_w)
+                except OSError:
+                    pass
 
             # 尝试读取首个单元(INIT 或 KEY), 验证设备与编码器都正常出流
             probe_q = queue.Queue(maxsize=4)
@@ -1415,6 +1453,15 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
             if first_item is not None:
                 proc = p
                 used_codec, used_vaapi = attempt_codec, attempt_vaapi
+                if snap_r is not None:
+                    try:
+                        snap_stream = os.fdopen(snap_r, "rb")
+                    except OSError:
+                        try:
+                            os.close(snap_r)
+                        except OSError:
+                            pass
+                snap_r = None
                 # 后台持续排空 stderr, 防止长时间采集写满 64KB 管道导致 ffmpeg 阻塞
                 def _drain_err(pipe=p.stderr):
                     try:
@@ -1425,6 +1472,11 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
                 threading.Thread(target=_drain_err, daemon=True).start()
                 break
 
+            if snap_r is not None:
+                try:
+                    os.close(snap_r)
+                except OSError:
+                    pass
             try:
                 p.kill()
             except OSError:
@@ -1451,6 +1503,7 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
 
         cam_session["proc"] = proc
         cam_session["stop"] = stop
+        cam_session["snapshot"] = snap_state
 
     if audit_fn:
         _enc_name = ("hevc_vaapi" if used_codec == "hevc"
@@ -1541,12 +1594,27 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
                 break
         stop.set()
 
+    def _snap_read():
+        """把实时 ffmpeg 第二个输出(1fps JPEG)记下来, 供历史图集直接取用。"""
+        if snap_stream is None:
+            return
+        try:
+            from media import _jpeg_frames
+            for jpg in _jpeg_frames(snap_stream):
+                snap_state["jpg"] = jpg
+                snap_state["ts"] = int(time.time() * 1000)
+        except Exception:
+            pass
+
     threads = [
         threading.Thread(target=_cap, name="cam-h264-cap", daemon=True),
         threading.Thread(target=_tx, name="cam-h264-tx", daemon=True),
         threading.Thread(target=_rx, name="cam-h264-rx", daemon=True),
         threading.Thread(target=_watch, name="cam-h264-watch", daemon=True),
     ]
+    if snap_stream is not None:
+        threads.append(threading.Thread(target=_snap_read, name="cam-h264-snap",
+                                        daemon=True))
     for th in threads:
         th.start()
 
@@ -1565,10 +1633,16 @@ def ws_cam_h264_bridge(ws, ffmpeg_bin, dev, size, fps, fmt,
                 pass
         for th in threads:
             th.join(timeout=2)
+        try:
+            if snap_stream is not None:
+                snap_stream.close()
+        except Exception:
+            pass
         with cam_lock:
             if cam_session.get("proc") is proc:
                 cam_session["proc"] = None
                 cam_session["stop"] = None
+                cam_session["snapshot"] = None
         try:
             ws.close()
         except OSError:

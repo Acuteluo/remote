@@ -113,7 +113,7 @@ def _cam_attempts(dev, size, fps):
         [*common, *tail],
     ]
 
-def _cam_start(dev, size, fps, first_timeout=4.0):
+def _cam_start(dev, size, fps, first_timeout=4.0, on_frame=None):
     """起一个 ffmpeg 并等到拿到第一帧。返回 (proc, queue, err)。"""
     q = queue.Queue(maxsize=64)          # 有上限: 客户端卡住时别让帧堆爆内存
     last_err = ""
@@ -136,7 +136,13 @@ def _cam_start(dev, size, fps, first_timeout=4.0):
                     # 那不是网络延时, 不该算进用户看到的"画面多久以前"。
                     # 口径: 从这里开始计时, 即**采集侧**时刻(比传感器真正曝光晚
                     # 一个"驱动+编码"的量, 实测 ~7ms)。
-                    q.put((int(time.time() * 1000), f))
+                    ts = int(time.time() * 1000)
+                    if on_frame is not None:
+                        try:
+                            on_frame(ts, f)
+                        except Exception:
+                            pass
+                    q.put((ts, f))
             except (OSError, ValueError):
                 pass
             finally:
@@ -182,7 +188,9 @@ def _cam_start(dev, size, fps, first_timeout=4.0):
 
 _cam_lock = threading.Lock()
 
-_cam_session = {"proc": None, "stop": None}      # 同一时刻只允许一个采集会话
+# snapshot: 正在采集时由会话持续更新的最新一帧 JPEG ({"jpg": bytes, "ts": ms}),
+# 供历史图集在摄像头已被打开时直接取当前画面(不重新开设备、也不打断/关闭采集)。
+_cam_session = {"proc": None, "stop": None, "snapshot": None}
 
 def _cam_release_current(timeout=3.0):
     """让上一个会话收工, 并等它**真的**把设备放开。
@@ -212,6 +220,7 @@ def _cam_release_current(timeout=3.0):
         audit("cam", f"踢掉上一个采集会话 (pid={proc.pid})")
     _cam_session["proc"] = None
     _cam_session["stop"] = None
+    _cam_session["snapshot"] = None
 
 def _cam_hint(err):
     """把 ffmpeg 的英文报错翻成人能看懂的原因。"""
@@ -265,6 +274,10 @@ def ws_cam_bridge(ws, dev=None, size=None, fps=None):
         dev = devs[0]                     # 指定的不存在就用第一个能采集的
 
     stop = threading.Event()
+    snap = {"jpg": None, "ts": 0}
+    def _on_frame(ts, f):
+        snap["jpg"] = f
+        snap["ts"] = ts
     with _cam_lock:
         # 摄像头是独占的: 先让上一个会话彻底放开设备再开新的, 否则必然 busy。
         # 刷新页面 / 自动重连 / 从后台切回来都会走到这里。
@@ -272,12 +285,13 @@ def ws_cam_bridge(ws, dev=None, size=None, fps=None):
         # 曝光模式是设备状态, 会被上一个用摄像头的程序留下来 —— 手动 + 短曝光
         # 就是一片黑。每次开采集都拨回自动。
         _cam_auto_exposure(dev)
-        proc, frames, err = _cam_start(dev, size, fps)
+        proc, frames, err = _cam_start(dev, size, fps, on_frame=_on_frame)
         if proc is None:
             _cam_send_err(ws, "打开摄像头失败: " + _cam_hint(err))
             return
         _cam_session["proc"] = proc
         _cam_session["stop"] = stop
+        _cam_session["snapshot"] = snap
 
     audit("cam", f"摄像头开始采集 {dev} {size}@{fps}fps (pid={proc.pid})")
     try:
@@ -410,6 +424,7 @@ def ws_cam_bridge(ws, dev=None, size=None, fps=None):
             if _cam_session.get("proc") is proc:
                 _cam_session["proc"] = None
                 _cam_session["stop"] = None
+                _cam_session["snapshot"] = None
         try:
             ws.close()
         except OSError:
@@ -1284,4 +1299,3 @@ AUDIO_FILTER = ("[0:a]aresample=async=1:first_pts=0,apad[p];"
 V4L2_CAP_VIDEO_CAPTURE = 0x00000001
 
 V4L2_CAP_DEVICE_CAPS = 0x80000000
-

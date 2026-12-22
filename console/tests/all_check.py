@@ -62,7 +62,9 @@ def main():
              "/vnc": ["vnc-rate", "vnc-audio", "set-panel", "set-vol", "vnc-shot",
                       "vnc-clients", "vnc-reset"],
              "/cam": ["cam-img", "cam-switch", "cam-video-sw", "cam-mic-sw",
-                      "cam-level", "cam-level-db", "cam-lag-v", "cam-lag-a"],
+                      "cam-level", "cam-level-db", "cam-lag-v", "cam-lag-a",
+                      "cam-gallery-btn"],
+             "/cam/gallery": ["gal-groups", "gal-viewer", "gal-refresh"],
              "/term": ["terminal"],
              "/log": ["log-cats", "log-list", "log-refresh"]}
     for p, ids in pages.items():
@@ -94,7 +96,7 @@ def main():
     print("【3】接口可用性（已登录）")
     for p in ("/api/health", "/api/config", "/api/dock", "/api/screen",
               "/api/clipboard", "/api/vnc/clients", "/api/log?n=50", "/api/audio/mics",
-              "/api/volume"):
+              "/api/volume", "/api/cam/history"):
         st, body, _ = req(p, ck)
         good = False
         note = ""

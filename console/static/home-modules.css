@@ -1,0 +1,422 @@
+/* ================================================================ 主页六个模块入口：水晶 / 矿石 / 棱镜主题皮肤
+   设计参考：Crystal Core（faceted geometry + prismatic dispersion + inner refraction）
+   与 CSS glass shards（多面玻璃碎片 + mix-blend-mode: screen 高光）。
+   所有样式独立在本文件，不改 app.css 原有规则。
+   回退方法：删掉 templates/home.html 里引用本文件的 <link> 一行即可恢复原样。 */
+
+.home-page .quick { gap: 13px; }
+@media (min-width: 560px) {
+  /* 6 个入口排成两行三列，比 4+2 更整齐 */
+  .home-page .quick { grid-template-columns: repeat(3, 1fr); }
+}
+
+/* ---------------------------------------------------------------- 公共底座：棱镜描边 + 磨砂晶面 + 玻璃碎片 */
+.home-page .quick > a {
+  --c1: #9fe8ff;
+  --c2: #4da3ff;
+  --rim1: #7fd1ff;
+  --rim2: #4da3ff;
+  --rim3: #b69aff;
+  --glow: rgba(120,200,255,.32);
+  --delay: 0s;
+  --ir: -6deg;
+  --shard: polygon(20% 0, 100% 25%, 75% 100%, 0 70%);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  min-height: 128px;
+  padding: 16px 15px 15px;
+  gap: 3px;
+  color: #eef7ff;
+  border: 0;
+  border-radius: 18px;
+  background: linear-gradient(130deg, var(--rim1), var(--rim2) 25%,
+              var(--rim3) 50%, var(--rim2) 75%, var(--rim1));
+  box-shadow: none;
+  transform: translateZ(0);
+  filter: drop-shadow(0 10px 14px rgba(0,0,0,.34));
+  transition: transform .26s cubic-bezier(.2,.8,.3,1), filter .26s ease,
+              border-color .26s ease, box-shadow .26s ease;
+}
+.home-page .quick > a > * { position: relative; z-index: 3; }
+.home-page .quick > a:active { transform: scale(.96); }
+
+/* 内层：水晶切面表面。inset 1.5px + 继承形状 => 外圈留出一条棱镜色散描边 */
+.home-page .quick > a::before {
+  content: ""; position: absolute; inset: 1.5px; z-index: 0; pointer-events: none;
+  clip-path: inherit; border-radius: inherit;
+  background: var(--card);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.14),
+              inset 1px 0 0 rgba(255,255,255,.08),
+              inset -1px 0 0 rgba(255,255,255,.05);
+}
+
+/* 斜向高光扫过（折射光斑），每张卡错开时间 */
+.home-page .quick > a::after {
+  content: ""; position: absolute; top: -60%; bottom: -60%; left: -70%; width: 38%;
+  z-index: 2; pointer-events: none; opacity: 0; mix-blend-mode: screen;
+  background: linear-gradient(100deg, transparent 0%, rgba(255,255,255,.12) 32%,
+              var(--c1) 50%, rgba(255,255,255,.20) 68%, transparent 100%);
+  transform: translateX(0) skewX(-18deg);
+  animation: mod-sheen 8.5s ease-in-out infinite;
+  animation-delay: var(--delay, 0s);
+}
+@keyframes mod-sheen {
+  0%, 64% { opacity: 0; transform: translateX(0) skewX(-18deg); }
+  68% { opacity: .62; }
+  82% { opacity: .62; transform: translateX(430%) skewX(-18deg); }
+  86%, 100% { opacity: 0; transform: translateX(430%) skewX(-18deg); }
+}
+
+/* 右下角半透明玻璃碎片（screen 混合，模拟晶体反光） */
+.home-page .quick > a .de::before {
+  content: ""; position: absolute; right: -18px; bottom: -24px; width: 126px; height: 126px;
+  z-index: -1; pointer-events: none; opacity: .26; mix-blend-mode: screen;
+  clip-path: var(--shard, polygon(20% 0, 100% 25%, 75% 100%, 0 70%));
+  background: linear-gradient(135deg, var(--c1), transparent 46%, var(--c2));
+  animation: shard-breathe 8s ease-in-out infinite alternate;
+  animation-delay: var(--delay, 0s);
+}
+@keyframes shard-breathe {
+  from { opacity: .16; }
+  to { opacity: .34; }
+}
+
+/* 图标晶体底座 */
+.home-page .quick > a .ic {
+  position: relative; isolation: isolate; overflow: hidden;
+  width: 46px; height: 46px;
+  display: flex; align-items: center; justify-content: center;
+  margin-bottom: 8px;
+  font-size: 22px; line-height: 1; flex: 0 0 auto;
+  transform-origin: center center;
+  transition: transform .32s cubic-bezier(.2,.9,.3,1.3), filter .32s ease;
+}
+.home-page .quick > a .ic::before,
+.home-page .quick > a .ic::after {
+  content: ""; position: absolute; z-index: -1; pointer-events: none;
+}
+
+/* 标题：左侧晶粒 + 文字渐变 + 右侧微闪 */
+.home-page .quick > a .ti {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 15px; font-weight: 700; letter-spacing: .5px;
+}
+.home-page .quick > a .ti::before {
+  content: ""; width: 6px; height: 6px; flex: 0 0 auto;
+  transform: rotate(45deg); background: var(--c1);
+  box-shadow: 0 0 8px var(--glow);
+}
+.home-page .quick > a .ti::after {
+  content: ""; width: 7px; height: 7px; margin-left: auto; flex: 0 0 auto;
+  transform: rotate(45deg); opacity: .65;
+  background: linear-gradient(135deg, #fff, var(--c1));
+  box-shadow: 0 0 10px var(--glow);
+  animation: twinkle 4.8s ease-in-out infinite;
+  animation-delay: var(--delay, 0s);
+}
+@keyframes twinkle {
+  0%, 100% { opacity: .32; transform: rotate(45deg) scale(.78); }
+  50% { opacity: .95; transform: rotate(45deg) scale(1.12); }
+}
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .home-page .quick > a .ti {
+    background: linear-gradient(90deg, #fff 10%, var(--c1));
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent; color: transparent;
+  }
+}
+.home-page .quick > a .de {
+  font-size: 11.5px; line-height: 1.5; color: #9fb4ca; letter-spacing: .15px;
+}
+
+/* ---------------------------------------------------------------- 1) 终端：黑曜石 · 电路矩阵
+   八角切边 + 六边形青绿晶核 + 电路点阵 + 终端光标 */
+.home-page .quick > a[href="/term"] {
+  --c1: #49ffe0; --c2: #147dff;
+  --rim1: #19ffd0; --rim2: #0b6cff; --rim3: #9dffef;
+  --glow: rgba(18,255,205,.36); --delay: 0s; --ir: 0deg;
+  --shard: polygon(10% 0, 100% 20%, 78% 100%, 0 72%);
+  clip-path: polygon(7% 0, 93% 0, 100% 16%, 100% 84%, 93% 100%, 7% 100%, 0 84%, 0 16%);
+}
+.home-page .quick > a[href="/term"]::before {
+  background:
+    linear-gradient(132deg, rgba(160,255,240,.13) 0 15%, transparent 15.5% 33%,
+      rgba(18,255,205,.07) 33.5% 48%, transparent 48.5%),
+    linear-gradient(rgba(18,255,205,.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(18,255,205,.08) 1px, transparent 1px),
+    radial-gradient(120% 100% at 100% 0%, rgba(18,255,205,.22), transparent 48%),
+    linear-gradient(145deg, #04161a, #06101b 55%, #091b2b);
+  background-size: auto, 16px 16px, 16px 16px, auto, auto;
+  box-shadow: inset 0 1px 0 rgba(200,255,245,.24),
+              inset 1px 0 0 rgba(18,255,205,.20),
+              inset -1px 0 0 rgba(31,125,255,.18),
+              inset 0 0 28px rgba(18,255,205,.07);
+}
+.home-page .quick > a[href="/term"] .ic {
+  clip-path: polygon(25% 4%, 75% 4%, 100% 50%, 75% 96%, 25% 96%, 0 50%);
+  background: linear-gradient(145deg, #0e4641, #052024 58%, #0b3a46);
+  color: #9dffe8;
+  filter: drop-shadow(0 0 9px rgba(18,255,205,.40));
+}
+.home-page .quick > a[href="/term"] .ic::before {
+  inset: 0;
+  background: linear-gradient(130deg, rgba(255,255,255,.22), transparent 35%, rgba(18,255,205,.18));
+  opacity: .6;
+}
+.home-page .quick > a[href="/term"] .ic::after {
+  width: 12px; height: 2px; right: 7px; bottom: 8px;
+  background: #9dffe8; opacity: .7;
+  animation: term-blink 1.4s steps(1) infinite;
+}
+.home-page .quick > a[href="/term"] .de::after {
+  content: " ▍"; color: #18ffcd;
+  animation: term-blink 1.15s steps(1) infinite;
+}
+@keyframes term-blink { 50% { opacity: 0; } }
+
+/* ---------------------------------------------------------------- 2) 远程桌面：全息蓝晶屏
+   斜切六角屏形 + 扫描线 + 晶面折光 + 屏内下扫光束 */
+.home-page .quick > a[href="/vnc"] {
+  --c1: #7fe6ff; --c2: #7b61ff;
+  --rim1: #3b82ff; --rim2: #8b6cff; --rim3: #66f2ff;
+  --glow: rgba(77,163,255,.40); --delay: .7s; --ir: -4deg;
+  --shard: polygon(0 0, 100% 0, 68% 100%);
+  clip-path: polygon(0 0, 88% 0, 100% 12%, 100% 100%, 12% 100%, 0 88%);
+}
+.home-page .quick > a[href="/vnc"]::before {
+  background:
+    linear-gradient(115deg, rgba(120,200,255,.14) 0 12%, transparent 12.5% 28%,
+      rgba(150,110,255,.10) 28.5% 44%, transparent 44.5%),
+    repeating-linear-gradient(0deg, rgba(160,230,255,.08) 0 1px, transparent 1px 4px),
+    radial-gradient(120% 130% at 100% 0%, rgba(77,163,255,.28), transparent 52%),
+    radial-gradient(90% 120% at 0% 100%, rgba(123,97,255,.22), transparent 58%),
+    linear-gradient(150deg, #071526, #08111f 55%, #0b1830);
+  box-shadow: inset 0 1px 0 rgba(200,240,255,.25),
+              inset 1px 0 0 rgba(95,240,255,.22),
+              inset -1px 0 0 rgba(123,97,255,.20),
+              inset 0 0 30px rgba(77,163,255,.08);
+}
+.home-page .quick > a[href="/vnc"] .ic {
+  border-radius: 13px;
+  border: 1px solid rgba(95,240,255,.50);
+  background: linear-gradient(135deg, rgba(77,163,255,.34), rgba(123,97,255,.16) 60%, rgba(95,240,255,.12));
+  box-shadow: 0 0 18px rgba(77,163,255,.28), inset 0 0 12px rgba(95,240,255,.14);
+}
+.home-page .quick > a[href="/vnc"] .ic::after {
+  left: 5px; right: 5px; top: 0; height: 9px;
+  background: linear-gradient(180deg, transparent, rgba(150,240,255,.55), transparent);
+  animation: vnc-scan 2.8s linear infinite;
+}
+@keyframes vnc-scan {
+  0%, 8% { transform: translateY(2px); opacity: 0; }
+  15% { opacity: 1; }
+  55% { opacity: 1; }
+  68%, 100% { transform: translateY(38px); opacity: 0; }
+}
+
+/* ---------------------------------------------------------------- 3) 采集模块：紫晶棱镜透镜
+   大圆角晶体 + 旋转光圈叶片 + 双环镜头反光 */
+.home-page .quick > a[href="/cam"] {
+  --c1: #f0b9ff; --c2: #ff6bd5;
+  --rim1: #ff6bd5; --rim2: #a46bff; --rim3: #7fd1ff;
+  --glow: rgba(190,110,255,.44); --delay: 1.4s; --ir: 8deg;
+  --shard: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+  border-radius: 42px 13px 42px 13px;
+}
+.home-page .quick > a[href="/cam"]::before {
+  background:
+    linear-gradient(150deg, rgba(255,255,255,.10) 0 10%, transparent 10.5% 30%,
+      rgba(255,140,230,.08) 30.5% 42%, transparent 42.5%),
+    radial-gradient(circle at 86% 112%, rgba(255,107,214,.18) 0 18%, transparent 19%),
+    radial-gradient(circle at 86% 112%, transparent 0 28%, rgba(190,130,255,.14) 28.5% 29.5%, transparent 30%),
+    radial-gradient(135% 120% at 12% 0%, rgba(176,107,255,.32), transparent 52%),
+    linear-gradient(150deg, #160b27, #0c0e1d 62%, #1a0d25);
+  box-shadow: inset 0 1px 0 rgba(245,220,255,.24),
+              inset 1px 0 0 rgba(255,120,220,.20),
+              inset -1px 0 0 rgba(127,209,255,.20),
+              inset 0 0 30px rgba(176,107,255,.08);
+}
+.home-page .quick > a[href="/cam"] .ic {
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 35% 30%, rgba(255,255,255,.35) 0, transparent 28%),
+    radial-gradient(circle, #2a1548 0 48%, #12091f 72%);
+  border: 1px solid rgba(221,178,255,.55);
+  box-shadow: 0 0 0 4px rgba(176,107,255,.11), 0 0 20px rgba(190,90,255,.36);
+}
+.home-page .quick > a[href="/cam"] .ic::before {
+  inset: 4px; border-radius: 50%;
+  background: repeating-conic-gradient(from 0deg,
+    rgba(255,255,255,.18) 0deg 10deg, transparent 10deg 30deg);
+  opacity: .38;
+  animation: cam-iris 14s linear infinite;
+}
+.home-page .quick > a[href="/cam"] .ic::after {
+  inset: 0; border-radius: 50%;
+  background: radial-gradient(circle at 32% 26%, rgba(255,255,255,.5) 0, transparent 16%);
+  opacity: .7;
+}
+@keyframes cam-iris { to { transform: rotate(360deg); } }
+
+/* ---------------------------------------------------------------- 4) 文件管理：琥珀矿石
+   不规则矿石切面 + 斜向矿脉 + 六边形琥珀晶体 */
+.home-page .quick > a[href*=":8330"] {
+  --c1: #ffd88f; --c2: #ff933e;
+  --rim1: #ffb347; --rim2: #ff7a3c; --rim3: #ffe7a8;
+  --glow: rgba(255,180,84,.40); --delay: 2.1s; --ir: -8deg;
+  --shard: polygon(0 20%, 100% 0, 85% 100%, 18% 84%);
+  clip-path: polygon(4% 6%, 82% 0, 100% 16%, 97% 84%, 82% 100%, 8% 97%, 0 80%, 2% 18%);
+}
+.home-page .quick > a[href*=":8330"]::before {
+  background:
+    linear-gradient(112deg, transparent 34%, rgba(255,205,125,.20) 34% 36%,
+      transparent 36% 48%, rgba(255,196,107,.10) 48% 50%, transparent 50% 64%,
+      rgba(255,225,160,.08) 64% 66%, transparent 66%),
+    linear-gradient(150deg, rgba(255,220,150,.12) 0 18%, transparent 18.5% 40%,
+      rgba(255,150,60,.08) 40.5% 54%, transparent 54.5%),
+    radial-gradient(95% 105% at 100% 100%, rgba(255,180,84,.26), transparent 56%),
+    radial-gradient(85% 100% at 0% 0%, rgba(255,120,70,.13), transparent 55%),
+    linear-gradient(135deg, #1a1206, #0f0b06 56%, #1b1308);
+  box-shadow: inset 0 1px 0 rgba(255,235,200,.24),
+              inset 1px 0 0 rgba(255,180,84,.22),
+              inset -1px 0 0 rgba(255,120,70,.18),
+              inset 0 0 28px rgba(255,180,84,.08);
+}
+.home-page .quick > a[href*=":8330"] .ic {
+  clip-path: polygon(50% 0, 93% 25%, 93% 75%, 50% 100%, 7% 75%, 7% 25%);
+  background: linear-gradient(145deg, #ffd68c, #b9741e 58%, #5a3208);
+  color: #1a1004;
+  filter: drop-shadow(0 0 9px rgba(255,180,84,.38));
+}
+.home-page .quick > a[href*=":8330"] .ic::before {
+  inset: 0;
+  background: linear-gradient(125deg, rgba(255,255,255,.32) 0 12%,
+    transparent 13% 44%, rgba(255,255,255,.16) 45% 52%, transparent 53%);
+  opacity: .7;
+}
+.home-page .quick > a[href*=":8330"] .ic::after {
+  width: 26px; height: 26px; right: -4px; top: -4px;
+  background: radial-gradient(circle, rgba(255,245,200,.5), transparent 65%);
+}
+
+/* ---------------------------------------------------------------- 5) DSH 助手：翡翠神经晶格
+   斜切晶片 + 点阵晶格 + 菱形晶体 + 脉冲光点 */
+.home-page .quick > a[href="/dsh"] {
+  --c1: #8cffd0; --c2: #3fd7ff;
+  --rim1: #25d58c; --rim2: #7effc0; --rim3: #3fd7ff;
+  --glow: rgba(62,207,142,.40); --delay: 2.8s; --ir: 4deg;
+  --shard: polygon(20% 0, 100% 30%, 60% 100%, 0 70%);
+  clip-path: polygon(4% 0, 100% 0, 96% 100%, 0 100%);
+}
+.home-page .quick > a[href="/dsh"]::before {
+  background:
+    radial-gradient(rgba(126,255,190,.30) 1px, transparent 1.5px),
+    linear-gradient(115deg, transparent 52%, rgba(126,255,190,.11) 53% 54%,
+      transparent 55% 68%, rgba(80,220,255,.08) 69% 70%, transparent 71%),
+    radial-gradient(120% 130% at 85% 0%, rgba(62,207,142,.28), transparent 52%),
+    linear-gradient(150deg, #061713, #08131a 58%, #0a1c16);
+  background-size: 15px 15px, auto, auto, auto;
+  box-shadow: inset 0 1px 0 rgba(210,255,235,.24),
+              inset 1px 0 0 rgba(126,255,190,.20),
+              inset -1px 0 0 rgba(80,220,255,.18),
+              inset 0 0 28px rgba(62,207,142,.08);
+}
+.home-page .quick > a[href="/dsh"] .ic {
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+  background: linear-gradient(145deg, #36f0a8, #0d7a55 58%, #063a2a);
+  color: #04150f; font-size: 20px;
+  filter: drop-shadow(0 0 10px rgba(62,207,142,.42));
+}
+.home-page .quick > a[href="/dsh"] .ic::before {
+  inset: 6px;
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+  background: linear-gradient(135deg, rgba(255,255,255,.25), transparent 50%);
+  opacity: .45;
+}
+.home-page .quick > a[href="/dsh"] .ic::after {
+  width: 8px; height: 8px; border-radius: 50%; top: 9px; right: 10px;
+  background: #c8ffe9; box-shadow: 0 0 10px #7effc0;
+  animation: dsh-pulse 2.6s ease-in-out infinite;
+}
+@keyframes dsh-pulse {
+  0%, 100% { opacity: .35; transform: scale(.75); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+/* ---------------------------------------------------------------- 6) 主题色：极光棱彩
+   椭圆晶面 + 彩虹色散描边 + 旋转极光 + 彩环晶体 */
+.home-page .quick > a[href="/theme"] {
+  --c1: #ffb8f0; --c2: #b69aff;
+  --rim1: #ff6bcb; --rim2: #ffd479; --rim3: #4da3ff;
+  --glow: rgba(182,154,255,.44); --delay: 3.5s; --ir: 20deg;
+  --shard: polygon(50% 0, 100% 38%, 82% 100%, 18% 96%, 0 44%);
+  border-radius: 36px 12px 36px 12px;
+  background: linear-gradient(115deg, #ff6bcb, #ffd479 22%, #7ee787 42%,
+              #4da3ff 62%, #b69aff 82%, #ff6bcb);
+}
+.home-page .quick > a[href="/theme"]::before {
+  background:
+    linear-gradient(140deg, rgba(255,255,255,.10) 0 12%, transparent 12.5% 30%,
+      rgba(255,180,240,.08) 30.5% 44%, transparent 44.5% 64%,
+      rgba(140,220,255,.08) 64.5% 78%, transparent 78.5%),
+    radial-gradient(120% 130% at 20% 0%, rgba(255,107,203,.20), transparent 48%),
+    linear-gradient(150deg, #12101d, #0d1018 55%, #130f1c);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.24),
+              inset 1px 0 0 rgba(255,150,220,.22),
+              inset -1px 0 0 rgba(127,209,255,.22),
+              inset 0 0 30px rgba(182,154,255,.09);
+}
+/* 主题卡用整张旋转极光代替普通斜向扫光 */
+.home-page .quick > a[href="/theme"]::after {
+  inset: auto; left: -48%; top: -48%; width: 196%; height: 196%;
+  opacity: .55; mix-blend-mode: screen;
+  background: conic-gradient(from 0deg, transparent 0 8%, rgba(255,107,203,.18) 12%,
+    transparent 18% 30%, rgba(77,163,255,.18) 34%, transparent 40% 58%,
+    rgba(126,231,135,.16) 62%, transparent 68% 84%, rgba(255,212,121,.16) 88%, transparent 94%);
+  transform: none;
+  animation: theme-aurora 16s linear infinite;
+}
+.home-page .quick > a[href="/theme"] .ic {
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 50% 50%, #10111d 0 49%, transparent 51%),
+    conic-gradient(from 210deg, #ff6bcb, #ffd479, #7ee787, #4da3ff, #b69aff, #ff6bcb);
+  box-shadow: 0 0 20px rgba(182,154,255,.30);
+}
+.home-page .quick > a[href="/theme"] .ic::before {
+  inset: 0; border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent, rgba(255,255,255,.55),
+    transparent 30%, rgba(255,255,255,.35) 55%, transparent 80%);
+  -webkit-mask-image: radial-gradient(circle, transparent 0 44%, #000 46% 100%);
+  mask-image: radial-gradient(circle, transparent 0 44%, #000 46% 100%);
+  opacity: .4;
+  animation: theme-aurora 9s linear infinite;
+}
+@keyframes theme-aurora { to { transform: rotate(360deg); } }
+
+/* ---------------------------------------------------------------- 悬停 / 小屏 / 减少动效 */
+@media (hover: hover) {
+  .home-page .quick > a:hover {
+    transform: translateY(-4px) scale(1.012);
+    filter: drop-shadow(0 16px 20px rgba(0,0,0,.42)) drop-shadow(0 0 18px var(--glow)) brightness(1.06);
+  }
+  .home-page .quick > a:hover .ic { transform: scale(1.12) rotate(var(--ir, -6deg)); }
+  .home-page .quick > a:hover .ti::after { animation-duration: 1.6s; }
+}
+
+@media (max-width: 380px) {
+  .home-page .quick { gap: 10px; }
+  .home-page .quick > a { min-height: 114px; padding: 14px 12px 12px; }
+  .home-page .quick > a .ic { width: 40px; height: 40px; font-size: 20px; margin-bottom: 6px; }
+  .home-page .quick > a .ti { font-size: 14px; }
+  .home-page .quick > a .de { font-size: 11px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-page .quick > a::after,
+  .home-page .quick > a .ic::before,
+  .home-page .quick > a .ic::after,
+  .home-page .quick > a .ti::after { animation: none !important; }
+  .home-page .quick > a .de::before,
+  .home-page .quick > a .de::after { animation: none !important; }
+}

@@ -154,6 +154,36 @@
   @keyframes cam-blink{50%{opacity:.3}}
   .cam-note{margin-top:10px;font-size:12.5px;color:var(--dim);line-height:1.75}
   .cam-err{color:#ff8a8a}
+
+  /* 底部「历史图集」入口: 独立于实时采集开关, 随时可点进去看定时拍下的照片。
+     做成带渐变描边 + 叠放相片图标的卡片, 和上方的普通开关区分开。 */
+  .cam-gallery-btn{position:relative;display:flex;align-items:center;gap:12px;
+    margin-top:14px;padding:13px 13px 13px 14px;border-radius:17px;
+    color:var(--fg);border:1px solid transparent;
+    background:
+      radial-gradient(120% 140% at 8% 0%,rgba(77,163,255,.16),transparent 48%) padding-box,
+      linear-gradient(135deg,#111b26,#0c141d 62%,#101b27) padding-box,
+      linear-gradient(120deg,rgba(127,209,255,.75),rgba(140,240,199,.45) 48%,rgba(255,180,84,.6)) border-box;
+    box-shadow:0 8px 20px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.04)}
+  .cam-gallery-btn:active{box-shadow:0 2px 8px rgba(0,0,0,.3),inset 0 2px 6px rgba(0,0,0,.25)}
+  .cam-gallery-ico{flex:0 0 auto;width:48px;height:48px;display:flex;
+    align-items:center;justify-content:center;color:#bfe4ff;
+    border-radius:15px 11px 16px 10px;border:1px solid rgba(127,209,255,.32);
+    background:linear-gradient(135deg,#1d3d5b,#13283e 58%,#1b3a59);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.1),0 4px 10px rgba(0,0,0,.28)}
+  .cam-gallery-ico svg{width:35px;height:35px;display:block}
+  .cam-gallery-tx{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+  .cam-gallery-tx b{display:flex;align-items:center;gap:7px;font-size:15px;
+    letter-spacing:.3px;white-space:nowrap}
+  .cam-gallery-tag{font-size:10.5px;font-weight:700;line-height:1.5;color:#07131f;
+    padding:1px 7px;border-radius:999px;letter-spacing:.2px;white-space:nowrap;
+    background:linear-gradient(120deg,#7fd1ff,#8cf0c7)}
+  .cam-gallery-tx small{font-size:11.5px;color:var(--dim);line-height:1.45}
+  .cam-gallery-go{flex:0 0 auto;width:32px;height:32px;display:flex;
+    align-items:center;justify-content:center;border-radius:50%;color:#bfe4ff;
+    font-size:21px;line-height:1;padding-bottom:2px;
+    background:rgba(127,209,255,.12);border:1px solid rgba(127,209,255,.28)}
+  .cam-gallery-btn:active .cam-gallery-go{background:rgba(127,209,255,.24)}
 </style>
 </head>
 <body>
@@ -259,13 +289,35 @@
 
   <div class="cam-note">
     <b>画面和麦克风默认都是关的</b>——点上面的开关才开始采集，再点一次立刻停。<br>
+    服务端会在每个小时的 00 / 20 / 40 分自动拍一张存进「历史图集」（最多保留 100 张）：<br>
+    正在看实时画面时直接取当前画面、不关摄像头；没开时才短暂打开、等约 5 秒自动曝光稳定后拍一张，拍完立刻关闭。<br>
     画面从电脑摄像头采集后直接推送到手机，<b>电脑屏幕上不会弹出任何窗口</b>。<br>
-    没人观看、或离开本页时采集会立即停止（摄像头指示灯也会熄灭）。<br>
+    没人观看实时画面、或离开本页时实时采集会立即停止（摄像头指示灯也会熄灭）。<br>
     双指可缩放/拖动，双击复位。<br>
     「收音电平」实时显示电脑麦克风的音量（dBFS，0 是满刻度）；旁边
     <b>画面/声音</b>两个读数表示你正在看的画面、正在听的声音是<b>多久以前</b>采到的。
   </div>
   <div class="cam-note cam-err" id="cam-err"></div>
+
+  <a class="cam-gallery-btn" id="cam-gallery-btn" href="/cam/gallery">
+    <span class="cam-gallery-ico" aria-hidden="true">
+      <svg viewBox="0 0 32 32" fill="none">
+        <rect x="4" y="11" width="16" height="13" rx="3" transform="rotate(-9 12 17.5)"
+              fill="rgba(127,209,255,.16)" stroke="currentColor" stroke-width="1.4" opacity=".75"/>
+        <rect x="9" y="8" width="18" height="14" rx="3" fill="#0e1925"
+              stroke="currentColor" stroke-width="1.6"/>
+        <circle cx="14" cy="12.5" r="1.7" fill="#ffd479"/>
+        <path d="M11.5 19.5l4.2-4.2 2.8 2.8 2.5-2.5 3 3"
+              stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+              stroke-linejoin="round"/>
+      </svg>
+    </span>
+    <span class="cam-gallery-tx">
+      <b>历史图集 <span class="cam-gallery-tag">每 20 分钟</span></b>
+      <small>每小时 00 / 20 / 40 分自动拍摄 · 最多保留 100 张</small>
+    </span>
+    <span class="cam-gallery-go" aria-hidden="true">›</span>
+  </a>
 </div>
 
 <script type="module" src="/static/cam.js"></script>

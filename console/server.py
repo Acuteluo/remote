@@ -712,6 +712,7 @@ from media import _CAM_SIZES as _CAM_SIZES, _page_seen as _page_seen  # noqa: E4
 
 
 from media import _cam_auto_exposure as _cam_auto_exposure, cam_devices as cam_devices, cam_label as cam_label, _cam_release_current as _cam_release_current, ws_cam_bridge as ws_cam_bridge, _cam_send_err as _cam_send_err, audio_sources as audio_sources, audio_unmute as audio_unmute, _default_sink_name as _default_sink_name, audio_pick_source_cached as audio_pick_source_cached, audio_pick_source as audio_pick_source, audio_list_mics_cached as audio_list_mics_cached, audio_list_mics as audio_list_mics, audio_out_mode as audio_out_mode, _restore_pre_silent_volume as _restore_pre_silent_volume, silent_sink_ensure as silent_sink_ensure, silent_sink_release as silent_sink_release, audio_hub_lag as audio_hub_lag, audio_chunk_capture_ms as audio_chunk_capture_ms, audio_since_set as audio_since_set, audio_since_get as audio_since_get, _hub_detach as _hub_detach, _hub_ensure as _hub_ensure, _audio_hint as _audio_hint, _audio_release_current as _audio_release_current, _cam_lock as _cam_lock, _cam_session as _cam_session, _audio_session as _audio_session, _mics_cache as _mics_cache  # noqa: E402  (拆分自本文件, 见 media.py)
+import cam_history  # noqa: E402  (定时历史图集, 见 cam_history.py)
 
 
 
@@ -1905,6 +1906,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 devs_json=json.dumps(pairs),
                 # 只有一个摄像头就别显示切换按钮了, 没什么可切的
                 sw_hidden="display:none" if len(devs) <= 1 else ""))
+        elif path == "/cam/gallery":
+            # 采集模块 -> 历史图集(缩略图墙 + 点开大图); 图片本体/列表走 /api/cam/history*
+            self._html(200, render("gallery.html", user=user,
+                                   host=COLLECTOR.hostname))
         elif path == "/theme":
             # 主题色: 圆盘取色页。颜色本身走 /api/theme, 这里只给页面和默认值。
             self._html(200, render("theme.html", user=user,
@@ -2163,6 +2168,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # 本地时钟上 —— 摄像头页那个"画面是多少毫秒以前的"就是这么算的
             # (见 cam.js 的 syncClock / frameAge)。
             self._json({"ok": True, "s": int(time.time() * 1000)})
+        elif path == "/api/cam/history":
+            # 历史图集列表 + 下次自动拍摄时间 + 上次结果
+            self._json(cam_history.api_state(),
+                       extra={"Cache-Control": "no-store"})
+        elif path == "/api/cam/history/img":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            name = (q.get("name") or [""])[0]
+            thumb = (q.get("thumb") or ["0"])[0] not in ("", "0")
+            p = cam_history.image_path(name, thumb=thumb)
+            if not p:
+                self._json({"ok": False, "err": "图片不存在"}, code=404)
+            else:
+                try:
+                    with open(p, "rb") as f:
+                        body = f.read()
+                except OSError:
+                    self._json({"ok": False, "err": "图片不存在"}, code=404)
+                else:
+                    self._reply(200, body, "image/jpeg",
+                                extra={"Cache-Control": "private, max-age=3600"})
         elif path == "/api/selfcheck":
             # 一键自检(主页最下面那个按钮)。服务端这半边查的是"机器本身"。
             # 会**短暂试采一次麦克风**(约 0.9 秒) —— "设备在"不等于"采得到声音"。
@@ -2744,6 +2769,9 @@ def main():
     # 并把真实的 x11vnc 重启掉。测试实例都改过 state.PORT, 用它区分最省事。
     if state.PORT == DEFAULT_PORT:
         threading.Thread(target=_vnc_janitor, daemon=True).start()
+        # 历史图集定时拍摄(每小时的 00/20/40 分): 同样只在正式实例里跑,
+        # 隔离测试实例不该去开真摄像头、也不该往线上图集目录里写图。
+        cam_history.start(audit)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

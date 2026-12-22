@@ -64,7 +64,7 @@ m._audio_cmd = lambda kind, src: [
     '-ac', '1', '-ar', '24000', '-c:a', 'libmp3lame', '-b:a', '48k',
     '-f', 'mp3', '-',
 ]
-m.PORT = {port}
+m.state.PORT = {port}
 
 # 4) 把"前端心跳超时"压到几秒, 自检里就能快速验完(生产是 20s)
 m.CAM_PING_EVERY = 1.0
